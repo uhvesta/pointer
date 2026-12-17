@@ -1,0 +1,9 @@
+*
+!README.md
+!port/assets/
+!port/AppIcon.png
+!port/AppIcon.ico
+!site
+site/node_modules
+site/out
+site/.tanstack

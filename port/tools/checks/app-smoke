@@ -1,0 +1,65 @@
+#!/bin/bash
+# Starts the packaged RSCode.app (port/tools/macos/package-app) from outside the checkout on a copy of
+# port/fixtures/workspace with notes.txt, without VSCODE_GPUI_EXTENSIONS, so every file comes from the bundle, and
+# checks the extension host started from the bundled bun and activated the eager built-ins (vscode.git needs a trusted
+# workspace, so trust is off as in port/tools/linux/smoke) and that README.md activates the markdown built-ins
+# (issue 23: the bundle lacked markdown-language-features' devDependency @vscode/hubrpc) and that the html, css and json
+# language servers load (issue 134). It also checks that the bundle includes all seven nonempty terminal shell
+# integration scripts (issue 160). It then runs port/fixtures/extensions/encoding-guess-tests with
+# files.autoGuessEncoding on. Run on the Studio.
+set -uo pipefail
+repo=$PWD
+source port/tools/lib/vscode-src.sh
+APP=${APP:-$PWD/native/target/RSCode.app}
+source port/tools/infra/gui-lock.sh
+dir=$(mktemp -d)
+cp -R port/fixtures/workspace "$dir/workspace"
+mkdir -p "$dir/user-data/User" && echo '{"workbench.startupEditor":"none"}' >"$dir/user-data/User/settings.json"
+cd "$dir" || exit 1
+env -u VSCODE_GPUI_EXTENSIONS PATH=/usr/bin:/bin "$APP/Contents/MacOS/rscode" "$dir/workspace" "$dir/workspace/notes.txt" "$dir/workspace/README.md" --user-data-dir "$dir/user-data" --disable-workspace-trust >"$dir/log" 2>&1 &
+pid=$!
+for _ in $(seq 40); do grep -q "eager extensions activated" "$dir/log" && break; sleep 1; done
+sleep 2
+host=$(pgrep -P "$pid" | head -1)
+echo "host: $(ps -o comm= -p "$host" 2>/dev/null)"
+kill "$pid"; wait "$pid" 2>/dev/null
+grep -E "eager extensions activated|failed|error" "$dir/log" | head -5
+grep -qE "eager extensions activated: (.*, )?vscode\.git(, |$)" "$dir/log" && code=0 || code=1
+! grep -q "activating .* failed" "$dir/log" || code=1
+
+# Issue 160: prepare_terminal_launch reads these from the bundle. Without the zsh scripts,
+# ZDOTDIR points at a folder with no .zshrc and the user's startup files never run.
+scripts=$APP/Contents/Resources/app/src/vs/workbench/contrib/terminal/common/scripts
+for script in shellIntegration-{rc,profile,env,login}.zsh shellIntegration-bash.sh shellIntegration.fish shellIntegration.ps1; do
+  [[ -s "$scripts/$script" ]] || { echo "missing shell integration script: $script"; code=1; }
+done
+
+# Issue 134: the language servers resolve their packages from server/node_modules. --no-install: bun would fetch a
+# missing package from npm instead. A server that loads exits 1 with no output at the end of stdin; 124 is a hang.
+for lang in html css json; do
+  server=$APP/Contents/Resources/app/extensions/$lang-language-features/server/out/node/${lang}ServerMain.js
+  out=$(timeout 5 "$APP/Contents/MacOS/bun" --no-install "$server" --stdio </dev/null 2>&1)
+  [[ $? != 124 && -z $out ]] || { echo "$lang language server did not load: $out"; code=1; }
+done
+
+fixtures=$VSCODE_SRC/src/vs/workbench/services/textfile/test/node/encoding/fixtures
+cp "$fixtures/some.shiftjis.txt" "$fixtures/some.cp1252.txt" "$dir/workspace/"
+echo '{"workbench.startupEditor":"none","files.autoGuessEncoding":true}' >"$dir/user-data/User/settings.json"
+tests=$repo/port/fixtures/extensions/encoding-guess-tests
+env -u VSCODE_GPUI_EXTENSIONS PATH=/usr/bin:/bin timeout 120 "$APP/Contents/MacOS/rscode" "$dir/workspace" --user-data-dir "$dir/user-data" --skip-welcome \
+  --extensionDevelopmentPath="$tests" --extensionTestsPath="$tests/tests" >"$dir/guess-log" 2>&1
+guess=$?
+grep -E '^(ok|FAILED) ' "$dir/guess-log" || tail -20 "$dir/guess-log"
+echo "encoding guess: exit $guess"
+[[ $guess == 0 ]] || code=1
+# Exercise the packaged TypeScript extension through the host, including the native SDK's standard library.
+printf 'const word = "hello";\nword.toUpperCase();\nconst bad: number = word;\n' >"$dir/workspace/tsrs-smoke.ts"
+tests=$repo/port/fixtures/extensions/tsrs-tests
+env -u VSCODE_GPUI_EXTENSIONS PATH=/usr/bin:/bin timeout 90 "$APP/Contents/MacOS/rscode" "$dir/workspace" --user-data-dir "$dir/user-data" --skip-welcome --disable-workspace-trust \
+  --extensionDevelopmentPath="$tests" --extensionTestsPath="$tests/tests" >"$dir/tsrs-log" 2>&1
+tsrs=$?
+grep '^ok tsrs' "$dir/tsrs-log" || tail -30 "$dir/tsrs-log"
+[[ $tsrs == 0 ]] || code=1
+rm -rf "$dir"
+echo "app smoke: exit $code"
+exit $code
