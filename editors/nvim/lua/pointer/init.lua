@@ -106,7 +106,7 @@ local function schedule_trigger()
   if debounce_timer then
     debounce_timer:stop()
   else
-    debounce_timer = vim.uv.new_timer()
+    debounce_timer = (vim.uv or vim.loop).new_timer()
   end
   debounce_timer:start(config.debounce_ms, 0, vim.schedule_wrap(function()
     M.trigger("automatic")

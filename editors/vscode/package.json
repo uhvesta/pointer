@@ -1,0 +1,43 @@
+{
+  "name": "pointer-vscode",
+  "displayName": "Pointer — Next Edit Prediction",
+  "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Ollama, OpenAI, llama.cpp).",
+  "version": "0.1.0",
+  "publisher": "uhvesta",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Machine Learning", "Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./src/extension.mjs",
+  "type": "module",
+  "contributes": {
+    "commands": [
+      { "command": "pointer.trigger", "title": "Pointer: Trigger Next Edit Prediction" },
+      { "command": "pointer.acceptOrJump", "title": "Pointer: Accept Edit or Jump" },
+      { "command": "pointer.dismiss", "title": "Pointer: Dismiss Prediction" },
+      { "command": "pointer.switchBackend", "title": "Pointer: Switch Backend" },
+      { "command": "pointer.status", "title": "Pointer: Show Status" }
+    ],
+    "configuration": {
+      "title": "Pointer",
+      "properties": {
+        "pointer.daemonPath": {
+          "type": "string",
+          "default": "pointerd",
+          "description": "Path to the pointerd binary."
+        },
+        "pointer.backend": {
+          "type": "string",
+          "default": "",
+          "description": "Optional backend override (e.g. copilot-sdk, ollama-qwen, openai, gemini-neon)."
+        },
+        "pointer.configPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to pointer config JSON."
+        }
+      }
+    }
+  }
+}

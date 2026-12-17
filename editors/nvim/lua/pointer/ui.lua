@@ -28,10 +28,11 @@ function M.render_prediction(bufnr, pred)
       and edit.range.start.column == edit.range["end"].column
 
     if is_insertion and #new_lines == 1 then
-      -- Classic inline ghost text.
+      -- Classic inline ghost text (`inline` on Neovim 0.10+, `overlay` fallback on 0.9).
+      local virt_pos = vim.fn.has("nvim-0.10") == 1 and "inline" or "overlay"
       vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, start_col, {
         virt_text = { { new_lines[1], "Comment" } },
-        virt_text_pos = "inline",
+        virt_text_pos = virt_pos,
         hl_mode = "combine",
       })
     else

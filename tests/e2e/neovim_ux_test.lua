@@ -1,0 +1,213 @@
+-- Live Headless Neovim E2E UX Test Suite for pointer.nvim + real pointerd!
+--
+-- Invoked by `tests/e2e/run_all.mjs` via:
+--   nvim --headless -u NONE -l tests/e2e/neovim_ux_test.lua
+--
+-- Exercises:
+--   1. Real Neovim buffers, extmarks (`pointer_nep` namespace), and `vim.diagnostic.set`
+--   2. Real `pointerd --stdio` spawned via `vim.fn.jobstart`
+--   3. Real Copilot SDK simulator (`copilot-sdk`) & Gemini Neon HTTP subagent (`gemini-neon`)
+--   4. Full 3-file Cursor-Flow Tab -> Tab -> Tab cross-file refactor (`types.rs` -> `button.rs` -> `form.rs`)
+--   5. Real Neovim buffer switching + cursor jump + virtual-line diff preview + buffer mutation
+--   6. Zero-latency forward stability when typing ahead in `calc.rs`
+--   7. Live `:PointerBackend gemini-neon` hot-swap inside Neovim
+
+local repo_root = vim.env.POINTER_REPO_ROOT
+local work_dir = vim.env.POINTER_WORK_DIR
+local pointerd_bin = vim.env.POINTER_DAEMON_BIN
+local config_path = vim.env.POINTER_CONFIG_PATH
+
+assert(repo_root and work_dir and pointerd_bin and config_path, "missing required POINTER_* env vars")
+
+vim.opt.rtp:prepend(repo_root .. "/editors/nvim")
+vim.cmd.cd(work_dir)
+
+local pointer = require("pointer")
+local rpc = require("pointer.rpc")
+
+local function wait_for(predicate, timeout_ms, label)
+  local ok = vim.wait(timeout_ms or 4000, predicate, 20)
+  if not ok then
+    error("TIMEOUT waiting for: " .. (label or "condition"))
+  end
+end
+
+local function ns_extmarks(bufnr)
+  local ns = vim.api.nvim_get_namespaces()["pointer_nep"]
+  if not ns then return {} end
+  return vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })
+end
+
+local results = {
+  editor = "neovim",
+  nvim_version = tostring(vim.version().major) .. "." .. tostring(vim.version().minor) .. "." .. tostring(vim.version().patch),
+  scenarios = {},
+}
+
+local function record(name, passed, details)
+  table.insert(results.scenarios, { name = name, passed = passed, details = details })
+  assert(passed, "FAILED scenario [" .. name .. "]: " .. vim.inspect(details))
+end
+
+-- Setup pointer.nvim with real pointerd binary and E2E config
+pointer.setup({
+  cmd = { pointerd_bin, "--stdio", "--config", config_path },
+  backend = "copilot-sdk",
+  debounce_ms = 25,
+  auto_trigger = false, -- driven explicitly & deterministically in UX script
+})
+
+wait_for(function() return rpc.is_running() end, 2000, "pointerd running")
+
+-- Open all 3 project files so cross-file context graph knows the workspace
+vim.cmd.edit("src/button.rs")
+local button_buf = vim.api.nvim_get_current_buf()
+vim.cmd.edit("src/form.rs")
+local form_buf = vim.api.nvim_get_current_buf()
+vim.cmd.edit("src/types.rs")
+local types_buf = vim.api.nvim_get_current_buf()
+
+-- Give didOpen notifications a moment to flush
+vim.wait(80)
+
+-- === Scenario 1: Cross-File Refactor (Tab -> Tab -> Tab) with Copilot SDK ===
+local t0 = (vim.uv or vim.loop).hrtime()
+
+-- User edits src/types.rs to add `pub aria_label: String,`
+vim.api.nvim_buf_set_lines(types_buf, 0, -1, false, {
+  "pub struct ButtonProps {",
+  "    pub label: String,",
+  "    pub aria_label: String,",
+  "}",
+})
+vim.api.nvim_win_set_cursor(0, { 3, 26 })
+rpc.notify("pointer/didChange", {
+  uri = "src/types.rs",
+  text = table.concat(vim.api.nvim_buf_get_lines(types_buf, 0, -1, false), "\n"),
+  version = 2,
+})
+
+-- Compiler/LSP reports missing field `aria_label` in button.rs and form.rs
+local diag_ns = vim.api.nvim_create_namespace("rust_analyzer_sim")
+vim.diagnostic.set(diag_ns, button_buf, {
+  {
+    lnum = 3,
+    col = 4,
+    end_lnum = 3,
+    end_col = 15,
+    severity = vim.diagnostic.severity.ERROR,
+    message = "missing field `aria_label` in initializer of `ButtonProps`",
+    code = "E0063",
+  },
+})
+vim.diagnostic.set(diag_ns, form_buf, {
+  {
+    lnum = 3,
+    col = 4,
+    end_lnum = 3,
+    end_col = 15,
+    severity = vim.diagnostic.severity.ERROR,
+    message = "missing field `aria_label` in initializer of `ButtonProps`",
+    code = "E0063",
+  },
+})
+vim.wait(80)
+
+-- Trigger prediction in src/types.rs -> should render cross-file jump hint extmark to src/button.rs!
+pointer.trigger("automatic")
+wait_for(function() return pointer.has_prediction() end, 4000, "jump prediction in types.rs")
+
+local marks1 = ns_extmarks(types_buf)
+local jump_hint_text = marks1[1] and marks1[1][4] and marks1[1][4].virt_text and marks1[1][4].virt_text[1][1] or ""
+record("nvim_cross_file_jump_hint_rendered", jump_hint_text:find("src/button.rs:4", 1, true) ~= nil, {
+  virt_text = jump_hint_text,
+})
+
+-- User presses <Tab> (`pointer.accept_or_jump()`) -> Neovim jumps to src/button.rs line 4!
+local jumped = pointer.accept_or_jump()
+assert(jumped, "expected Tab to perform cross-file jump")
+local cur_file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
+local cur_pos = vim.api.nvim_win_get_cursor(0)
+record("nvim_tab_jumped_across_files", cur_file == "src/button.rs" and cur_pos[1] == 4, {
+  file = cur_file,
+  line = cur_pos[1],
+})
+
+-- After jumping, pointer.nvim automatically triggers prediction at src/button.rs -> renders diff virt_lines!
+wait_for(function() return pointer.has_prediction() end, 4000, "edit prediction in button.rs")
+local marks2 = ns_extmarks(vim.api.nvim_get_current_buf())
+local has_diff_preview = marks2[1] and marks2[1][4] and marks2[1][4].virt_lines and #marks2[1][4].virt_lines > 0
+record("nvim_multiline_diff_preview_rendered", has_diff_preview == true, {
+  virt_lines_count = has_diff_preview and #marks2[1][4].virt_lines or 0,
+})
+
+-- User presses <Tab> -> applies aria_label edit in src/button.rs AND chains next jump to src/form.rs!
+vim.diagnostic.reset(diag_ns, vim.api.nvim_get_current_buf())
+assert(pointer.accept_or_jump(), "expected Tab to accept edit in button.rs")
+local button_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+record("nvim_tab_applied_edit_in_button_rs", button_after:find('aria_label: "Save Changes".into()', 1, true) ~= nil, {
+  content = button_after,
+})
+
+-- Chained after_accept jump to src/form.rs!
+wait_for(function() return pointer.has_prediction() end, 4000, "chained jump to form.rs")
+assert(pointer.accept_or_jump(), "expected Tab to jump to form.rs")
+local cur_file2 = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
+record("nvim_tab_chain_jumped_to_form_rs", cur_file2 == "src/form.rs", { file = cur_file2 })
+
+-- Wait for edit in form.rs and accept with Tab!
+wait_for(function() return pointer.has_prediction() end, 4000, "edit prediction in form.rs")
+assert(pointer.accept_or_jump(), "expected Tab to accept edit in form.rs")
+local form_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+local flow_ms = math.floor(((vim.uv or vim.loop).hrtime() - t0) / 1e6)
+record("nvim_3file_cursor_flow_complete", form_after:find('aria_label: "Cancel Action".into()', 1, true) ~= nil, {
+  total_flow_ms = flow_ms,
+})
+
+-- === Scenario 2: Live Backend Hot-Swap to Gemini Neon + Inline Ghost Text + 0ms Forward Stability ===
+vim.cmd("PointerBackend gemini-neon")
+vim.wait(100)
+
+vim.cmd.edit("src/calc.rs")
+local calc_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_win_set_cursor(0, { 2, 20 })
+vim.wait(60)
+
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "inline ghost text from gemini-neon")
+local calc_marks = ns_extmarks(calc_buf)
+local ghost_text = calc_marks[1] and calc_marks[1][4] and calc_marks[1][4].virt_text and calc_marks[1][4].virt_text[1][1] or ""
+record("nvim_gemini_neon_inline_ghost_text", ghost_text == "ute_total(items);", {
+  ghost_text = ghost_text,
+})
+
+-- User types ahead (`ute_`) -> 0ms speculative prefix hit!
+vim.api.nvim_buf_set_lines(calc_buf, 1, 2, false, { "    let total = compute_" })
+vim.api.nvim_win_set_cursor(0, { 2, 24 })
+rpc.notify("pointer/didChange", {
+  uri = "src/calc.rs",
+  text = table.concat(vim.api.nvim_buf_get_lines(calc_buf, 0, -1, false), "\n"),
+  version = 2,
+})
+vim.wait(40)
+
+local spec_done = false
+local spec_pred = nil
+rpc.request("pointer/predict", {
+  uri = "src/calc.rs",
+  position = { line = 1, column = 24 },
+  trigger = "automatic",
+}, function(_, res)
+  spec_pred = res
+  spec_done = true
+end)
+wait_for(function() return spec_done end, 2000, "speculative hit")
+record("nvim_zero_latency_forward_stability", spec_pred and spec_pred.from_cache == true and spec_pred.latency_ms == 0, {
+  from_cache = spec_pred and spec_pred.from_cache,
+  latency_ms = spec_pred and spec_pred.latency_ms,
+  remaining = spec_pred and spec_pred.action.edits[1].new_text,
+})
+
+rpc.stop()
+io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
+vim.cmd("qa!")

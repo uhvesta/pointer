@@ -87,7 +87,7 @@ impl Default for OnlineCalibrator {
             weights: [1.2, 0.7, 0.65, 0.5, 0.4, 0.2, -0.15, 0.5],
             bias: 0.25,
             threshold: 0.25,
-            learning_rate: 0.08,
+            learning_rate: 0.25,
             accept_ema: 0.5,
             accepted_count: 0,
             rejected_count: 0,
