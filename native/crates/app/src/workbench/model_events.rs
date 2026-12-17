@@ -144,8 +144,14 @@ impl Workbench {
         self.standalone_color_picker_cursor_changed(cx);
         self.linked_editing_editor_changed(change, true, cx);
         match change {
-            Some(change) => self.inline_completions_edited(change, source, cx),
-            None => self.inline_completions_cursor_moved(cx),
+            Some(change) => {
+                self.inline_completions_edited(change, source, cx);
+                self.pointer_edited(cx);
+            }
+            None => {
+                self.inline_completions_cursor_moved(cx);
+                self.pointer_cursor_moved(cx);
+            }
         }
     }
 

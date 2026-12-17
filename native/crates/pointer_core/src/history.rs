@@ -1,0 +1,417 @@
+//! Algorithm 1: Incremental Difference Detection & Instant Difference Merge
+//! (adapted from the NES framework, arXiv:2508.02473, and Supermaven's streaming edit log).
+//!
+//! Instead of diffing entire files on every keystroke or flooding prompts with noisy
+//! single-character diffs, overlapping or nearby edits in the same file are merged into
+//! a single cohesive active hunk (`active`). When the developer moves to a disjoint
+//! region or another file, `active` is flushed to the bounded ring buffer `history`.
+//!
+//! Each hunk is rendered in NES's high-density line-numbered diff format:
+//! ```text
+//! 12-| fn foo(x: i32) {
+//! 12+| fn foo(x: i32, y: i32) {
+//! 13 |     x + 1
+//! ```
+
+use std::collections::{BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::DocumentUri;
+
+/// A single cohesive edit hunk in a document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditHunk {
+    pub uri: DocumentUri,
+    /// 0-indexed first line of the hunk in the pre-edit document.
+    pub start_line: usize,
+    /// Original lines before this cohesive edit began.
+    pub old_lines: Vec<String>,
+    /// Current lines after the latest merged edit in this region.
+    pub new_lines: Vec<String>,
+    /// Context lines immediately preceding `start_line` (for readability in diffs).
+    pub context_before: Vec<String>,
+    /// Context lines immediately following the hunk.
+    pub context_after: Vec<String>,
+    /// Monotonic sequence number for recency ordering.
+    pub sequence: u64,
+}
+
+impl EditHunk {
+    /// End line (exclusive) in the post-edit document.
+    pub fn post_end_line(&self) -> usize {
+        self.start_line + self.new_lines.len()
+    }
+
+    /// True if this hunk is a no-op (e.g. user typed something and then deleted it back).
+    pub fn is_noop(&self) -> bool {
+        self.old_lines == self.new_lines
+    }
+
+    /// Format this hunk in NES high-density line-numbered diff format (1-indexed line numbers).
+    pub fn format_nes_diff(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("--- {}\n", self.uri));
+        let before_start = self.start_line.saturating_sub(self.context_before.len());
+        for (i, line) in self.context_before.iter().enumerate() {
+            let ln = before_start + i + 1;
+            out.push_str(&format!("{ln} | {line}\n"));
+        }
+        for (i, line) in self.old_lines.iter().enumerate() {
+            let ln = self.start_line + i + 1;
+            out.push_str(&format!("{ln}-| {line}\n"));
+        }
+        for (i, line) in self.new_lines.iter().enumerate() {
+            let ln = self.start_line + i + 1;
+            out.push_str(&format!("{ln}+| {line}\n"));
+        }
+        let after_start = self.start_line + self.new_lines.len();
+        for (i, line) in self.context_after.iter().enumerate() {
+            let ln = after_start + i + 1;
+            out.push_str(&format!("{ln} | {line}\n"));
+        }
+        out
+    }
+
+    /// Extract identifiers that were added, removed, or changed in this hunk.
+    /// These drive cross-file intent inference and jump candidate ranking.
+    pub fn changed_symbols(&self) -> BTreeSet<String> {
+        let old_syms = extract_identifiers(&self.old_lines);
+        let new_syms = extract_identifiers(&self.new_lines);
+        old_syms.symmetric_difference(&new_syms).cloned().collect()
+    }
+}
+
+/// Configuration for the incremental edit history tracker.
+#[derive(Clone, Debug)]
+pub struct EditHistoryConfig {
+    /// Maximum number of flushed historical hunks to retain.
+    /// Ablations in arXiv:2508.02473 show 3-5 is optimal for location and 3-7 for edits.
+    pub max_history: usize,
+    /// Two edits in the same file within `merge_radius` lines are merged into one hunk.
+    pub merge_radius: usize,
+    /// Number of surrounding unchanged context lines to store per hunk.
+    pub context_lines: usize,
+}
+
+impl Default for EditHistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_history: 6,
+            merge_radius: 3,
+            context_lines: 1,
+        }
+    }
+}
+
+/// Tracks cross-file edit trajectories using Incremental Difference Detection
+/// and Instant Difference Merge.
+#[derive(Clone, Debug)]
+pub struct EditHistory {
+    config: EditHistoryConfig,
+    active: Option<EditHunk>,
+    history: VecDeque<EditHunk>,
+    next_seq: u64,
+}
+
+impl Default for EditHistory {
+    fn default() -> Self {
+        Self::new(EditHistoryConfig::default())
+    }
+}
+
+impl EditHistory {
+    pub fn new(config: EditHistoryConfig) -> Self {
+        Self {
+            config,
+            active: None,
+            history: VecDeque::new(),
+            next_seq: 1,
+        }
+    }
+
+    /// Record a transition from `pre_lines` to `post_lines` in `uri`.
+    pub fn record_edit(&mut self, uri: &str, pre_lines: &[String], post_lines: &[String]) {
+        let Some(delta) = compute_localized_hunk(uri, pre_lines, post_lines, self.config.context_lines, self.next_seq) else {
+            return;
+        };
+        self.next_seq += 1;
+
+        if let Some(active) = &mut self.active
+            && active.uri == delta.uri
+            && hunks_overlap_or_adjacent(active, &delta, self.config.merge_radius)
+        {
+            merge_into_active(active, &delta, pre_lines, post_lines, self.config.context_lines);
+            if active.is_noop() {
+                self.active = None;
+            }
+            return;
+        }
+
+        self.flush_active();
+        self.active = Some(delta);
+    }
+
+    /// Flush the currently active hunk into the historical ring buffer.
+    pub fn flush_active(&mut self) {
+        if let Some(hunk) = self.active.take()
+            && !hunk.is_noop()
+        {
+            self.history.push_back(hunk);
+            while self.history.len() > self.config.max_history {
+                self.history.pop_front();
+            }
+        }
+    }
+
+    /// Return up to `limit` most recent hunks in chronological order (oldest -> newest),
+    /// including the currently active hunk if non-empty.
+    pub fn recent_hunks(&self, limit: usize) -> Vec<&EditHunk> {
+        let mut all: Vec<&EditHunk> = self.history.iter().collect();
+        if let Some(active) = &self.active
+            && !active.is_noop()
+        {
+            all.push(active);
+        }
+        let start = all.len().saturating_sub(limit);
+        all[start..].to_vec()
+    }
+
+    /// Collect all changed symbols across the last `limit` hunks (for cross-file search).
+    pub fn recent_changed_symbols(&self, limit: usize) -> BTreeSet<String> {
+        let mut symbols = BTreeSet::new();
+        for hunk in self.recent_hunks(limit) {
+            symbols.extend(hunk.changed_symbols());
+        }
+        symbols
+    }
+
+    /// Format the last `limit` hunks into a single NES-formatted trajectory string.
+    pub fn format_trajectory(&self, limit: usize) -> String {
+        let hunks = self.recent_hunks(limit);
+        if hunks.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for hunk in hunks {
+            out.push_str(&hunk.format_nes_diff());
+        }
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.history.clear();
+    }
+}
+
+/// Compute the minimal localized changed line span between `pre` and `post`.
+fn compute_localized_hunk(
+    uri: &str,
+    pre: &[String],
+    post: &[String],
+    context_lines: usize,
+    sequence: u64,
+) -> Option<EditHunk> {
+    let prefix = pre.iter().zip(post.iter()).take_while(|(a, b)| a == b).count();
+    if prefix == pre.len() && prefix == post.len() {
+        return None;
+    }
+
+    let pre_rem = &pre[prefix..];
+    let post_rem = &post[prefix..];
+    let suffix = pre_rem
+        .iter()
+        .rev()
+        .zip(post_rem.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let pre_end = pre.len() - suffix;
+    let post_end = post.len() - suffix;
+
+    let ctx_before_start = prefix.saturating_sub(context_lines);
+    let context_before = post[ctx_before_start..prefix].to_vec();
+    let ctx_after_end = (post_end + context_lines).min(post.len());
+    let context_after = post[post_end..ctx_after_end].to_vec();
+
+    Some(EditHunk {
+        uri: uri.to_owned(),
+        start_line: prefix,
+        old_lines: pre[prefix..pre_end].to_vec(),
+        new_lines: post[prefix..post_end].to_vec(),
+        context_before,
+        context_after,
+        sequence,
+    })
+}
+
+fn hunks_overlap_or_adjacent(active: &EditHunk, incoming: &EditHunk, radius: usize) -> bool {
+    let a_start = active.start_line.saturating_sub(radius);
+    let a_end = active.post_end_line().saturating_add(radius);
+    let b_start = incoming.start_line;
+    let b_end = incoming.start_line + incoming.old_lines.len().max(1);
+    b_start <= a_end && b_end >= a_start
+}
+
+/// Merge `incoming` (which transformed `pre_lines` -> `post_lines`) into `active`,
+/// preserving `active`'s original pre-edit baseline while expanding bounds if needed.
+fn merge_into_active(
+    active: &mut EditHunk,
+    incoming: &EditHunk,
+    pre_lines: &[String],
+    post_lines: &[String],
+    context_lines: usize,
+) {
+    let old_start = active.start_line;
+    let old_post_end = active.post_end_line();
+    let inc_start = incoming.start_line;
+    let inc_pre_end = incoming.start_line + incoming.old_lines.len();
+    let inc_post_end = incoming.start_line + incoming.new_lines.len();
+
+    let merged_start = old_start.min(inc_start);
+    let merged_pre_end = old_post_end.max(inc_pre_end);
+    let line_delta = incoming.new_lines.len() as isize - incoming.old_lines.len() as isize;
+    let merged_post_end = ((merged_pre_end as isize) + line_delta).max(inc_post_end as isize) as usize;
+
+    // Reconstruct the original pre-edit lines covering `[merged_start, merged_pre_end)`:
+    // - Lines before `old_start` were unchanged before `incoming`, so they live in `pre_lines`.
+    // - Lines in `[old_start, old_post_end)` were originally `active.old_lines`.
+    // - Lines after `old_post_end` up to `merged_pre_end` were unchanged before `incoming`.
+    let mut new_old_lines = Vec::new();
+    if merged_start < old_start {
+        let end = old_start.min(pre_lines.len());
+        new_old_lines.extend_from_slice(&pre_lines[merged_start..end]);
+    }
+    new_old_lines.extend_from_slice(&active.old_lines);
+    if merged_pre_end > old_post_end {
+        let start = old_post_end.min(pre_lines.len());
+        let end = merged_pre_end.min(pre_lines.len());
+        new_old_lines.extend_from_slice(&pre_lines[start..end]);
+    }
+
+    let clamped_post_end = merged_post_end.min(post_lines.len());
+    let clamped_start = merged_start.min(clamped_post_end);
+    let new_post_lines = post_lines[clamped_start..clamped_post_end].to_vec();
+
+    // Trim any common prefix/suffix that cancelled out after merging.
+    let trim_prefix = new_old_lines
+        .iter()
+        .zip(new_post_lines.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let trim_suffix = new_old_lines[trim_prefix..]
+        .iter()
+        .rev()
+        .zip(new_post_lines[trim_prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let final_start = clamped_start + trim_prefix;
+    let final_old = new_old_lines[trim_prefix..new_old_lines.len() - trim_suffix].to_vec();
+    let final_new = new_post_lines[trim_prefix..new_post_lines.len() - trim_suffix].to_vec();
+    let final_post_end = (final_start + final_new.len()).min(post_lines.len());
+
+    let ctx_before_start = final_start.saturating_sub(context_lines);
+    active.start_line = final_start;
+    active.old_lines = final_old;
+    active.new_lines = final_new;
+    active.context_before = post_lines[ctx_before_start..final_start.min(post_lines.len())].to_vec();
+    active.context_after = post_lines[final_post_end..(final_post_end + context_lines).min(post_lines.len())].to_vec();
+    active.sequence = incoming.sequence;
+}
+
+/// Extract meaningful code identifiers (length >= 3, not common keywords) from lines.
+pub fn extract_identifiers(lines: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in lines {
+        let mut current = String::new();
+        for ch in line.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else {
+                push_if_identifier(&mut out, &mut current);
+            }
+        }
+        push_if_identifier(&mut out, &mut current);
+    }
+    out
+}
+
+fn push_if_identifier(out: &mut BTreeSet<String>, token: &mut String) {
+    if token.len() >= 3
+        && !token.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && !is_common_keyword(token)
+    {
+        out.insert(std::mem::take(token));
+    } else {
+        token.clear();
+    }
+}
+
+fn is_common_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "let" | "var" | "const" | "pub" | "fn" | "def" | "class" | "struct" | "enum" | "impl"
+            | "trait" | "type" | "interface" | "return" | "if" | "else" | "for" | "while"
+            | "match" | "switch" | "case" | "break" | "continue" | "import" | "from" | "export"
+            | "use" | "mod" | "async" | "await" | "true" | "false" | "null" | "None" | "Some"
+            | "Ok" | "Err" | "self" | "Self" | "this" | "super" | "new" | "mut" | "ref" | "str"
+            | "string" | "number" | "boolean" | "void" | "int" | "float" | "bool" | "usize"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(ToOwned::to_owned).collect()
+    }
+
+    #[test]
+    fn merges_consecutive_edits_in_same_region() {
+        let mut history = EditHistory::default();
+        let v0 = lines("fn greet(name: &str) {\n    println!(\"hi {name}\");\n}");
+        let v1 = lines("fn greet(name: &str, loud) {\n    println!(\"hi {name}\");\n}");
+        let v2 = lines("fn greet(name: &str, loud: bool) {\n    println!(\"hi {name}\");\n}");
+
+        history.record_edit("src/lib.rs", &v0, &v1);
+        history.record_edit("src/lib.rs", &v1, &v2);
+
+        let hunks = history.recent_hunks(5);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_lines, vec!["fn greet(name: &str) {"]);
+        assert_eq!(hunks[0].new_lines, vec!["fn greet(name: &str, loud: bool) {"]);
+        assert!(hunks[0].changed_symbols().contains("loud"));
+    }
+
+    #[test]
+    fn flushes_when_switching_files_and_formats_nes_diff() {
+        let mut history = EditHistory::default();
+        let a0 = lines("struct Props {\n    label: String,\n}");
+        let a1 = lines("struct Props {\n    label: String,\n    aria_label: String,\n}");
+        history.record_edit("src/types.rs", &a0, &a1);
+
+        let b0 = lines("fn render(p: Props) {\n    draw(p.label);\n}");
+        let b1 = lines("fn render(p: Props) {\n    draw_accessible(p.label, p.aria_label);\n}");
+        history.record_edit("src/button.rs", &b0, &b1);
+
+        let hunks = history.recent_hunks(5);
+        assert_eq!(hunks.len(), 2);
+        let formatted = history.format_trajectory(5);
+        assert!(formatted.contains("--- src/types.rs"));
+        assert!(formatted.contains("3+|     aria_label: String,"));
+        assert!(formatted.contains("--- src/button.rs"));
+    }
+
+    #[test]
+    fn cancels_out_noop_edits() {
+        let mut history = EditHistory::default();
+        let v0 = lines("let x = 1;");
+        let v1 = lines("let x = 12;");
+        history.record_edit("a.rs", &v0, &v1);
+        history.record_edit("a.rs", &v1, &v0);
+        assert!(history.recent_hunks(5).is_empty());
+    }
+}

@@ -46,6 +46,8 @@ onig = { version = "6.5", default-features = false }
 search = { path = "../search" }
 textmate = { path = "../textmate" }
 treesitter = { path = "../treesitter" }
+pointer_core = { path = "../pointer_core" }
+pointer_backends = { path = "../pointer_backends" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 url = "2"
 

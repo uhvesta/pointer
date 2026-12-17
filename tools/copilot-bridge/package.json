@@ -1,0 +1,10 @@
+{
+  "name": "pointer-copilot-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent stdio JSON bridge between Pointer and @github/copilot-sdk",
+  "dependencies": {
+    "@github/copilot-sdk": "latest"
+  }
+}

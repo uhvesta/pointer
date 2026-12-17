@@ -1,0 +1,373 @@
+//! JSON-RPC 2.0 protocol handler for `pointerd`.
+//!
+//! Supports both LSP-style `Content-Length` framing and line-delimited JSON-RPC,
+//! making integration trivial from Neovim, Emacs, Helix, or custom editor plugins.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use pointer_backends::{BackendRegistry, PointerConfig};
+use pointer_core::{
+    Diagnostic, EngineConfig, FeedbackOutcome, PointerEngine, Position, TriggerKind,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Deserialize)]
+pub struct RpcRequest {
+    #[serde(default)]
+    pub jsonrpc: Option<String>,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+/// Shared daemon state (allows multiple Unix socket connections to share one warm workspace).
+pub struct DaemonState {
+    pub engine: PointerEngine,
+    pub registry: BackendRegistry,
+    pub shutdown: bool,
+}
+
+impl DaemonState {
+    pub fn from_config(config: &PointerConfig) -> Result<Self> {
+        let registry = BackendRegistry::from_config(config)?;
+        let engine = PointerEngine::new(registry.active(), EngineConfig::default());
+        Ok(Self {
+            engine,
+            registry,
+            shutdown: false,
+        })
+    }
+}
+
+/// Framing mode detected on input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    ContentLength,
+    JsonLines,
+}
+
+/// Read one JSON-RPC message from `reader`, auto-detecting `Content-Length:` vs raw JSON lines.
+pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<(RpcRequest, Framing)>> {
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        let n = reader.read_line(&mut first_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = first_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            let req: RpcRequest = serde_json::from_str(trimmed)?;
+            return Ok(Some((req, Framing::JsonLines)));
+        }
+        // LSP Content-Length header framing.
+        let mut content_length: Option<usize> = parse_content_length(trimmed);
+        loop {
+            let mut header = String::new();
+            let h = reader.read_line(&mut header)?;
+            if h == 0 {
+                return Ok(None);
+            }
+            let h_trimmed = header.trim();
+            if h_trimmed.is_empty() {
+                break;
+            }
+            if let Some(len) = parse_content_length(h_trimmed) {
+                content_length = Some(len);
+            }
+        }
+        let len = content_length.unwrap_or(0);
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let req: RpcRequest = serde_json::from_slice(&buf)?;
+        return Ok(Some((req, Framing::ContentLength)));
+    }
+}
+
+fn parse_content_length(line: &str) -> Option<usize> {
+    let (k, v) = line.split_once(':')?;
+    if k.eq_ignore_ascii_case("content-length") {
+        v.trim().parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Write one JSON-RPC response using the same framing the client used.
+pub fn write_response<W: Write>(writer: &mut W, resp: &RpcResponse, framing: Framing) -> Result<()> {
+    let payload = serde_json::to_string(resp)?;
+    match framing {
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n{}", payload.len(), payload)?;
+        }
+        Framing::JsonLines => {
+            writeln!(writer, "{payload}")?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Dispatch a single JSON-RPC request against `state`.
+/// Returns `None` for notifications (requests without an `id`).
+pub fn handle_request(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> Option<RpcResponse> {
+    let id = req.id.clone();
+    let result = dispatch(state, &req.method, req.params);
+    let id = id?;
+    Some(match result {
+        Ok(val) => RpcResponse::ok(id, val),
+        Err(err) => RpcResponse::err(id, -32000, err.to_string()),
+    })
+}
+
+fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Result<Value> {
+    let mut guard = state.lock().expect("daemon mutex");
+    match method {
+        "pointer/initialize" => {
+            if let Some(config_path) = params["config_path"].as_str() {
+                let cfg = PointerConfig::load_from_path(Path::new(config_path))?;
+                let reg = BackendRegistry::from_config(&cfg)?;
+                guard.engine.set_backend(reg.active());
+                guard.registry = reg;
+            } else if let Some(root) = params["workspace_root"].as_str() {
+                let cfg = PointerConfig::load_default(Some(Path::new(root)));
+                let reg = BackendRegistry::from_config(&cfg)?;
+                guard.engine.set_backend(reg.active());
+                guard.registry = reg;
+            }
+            if let Some(backend_name) = params["backend"].as_str() {
+                let b = guard.registry.switch(backend_name)?;
+                guard.engine.set_backend(b);
+            }
+            Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "active_backend": guard.registry.active_name(),
+                "available_backends": guard.registry.list(),
+            }))
+        }
+        "pointer/didOpen" => {
+            let uri = req_str(&params, "uri")?;
+            let language_id = params["language_id"].as_str().unwrap_or("plaintext").to_owned();
+            let text = params["text"].as_str().unwrap_or_default();
+            let version = params["version"].as_u64().unwrap_or(1);
+            guard.engine.did_open(uri, language_id, text, version);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/didChange" => {
+            let uri = req_str(&params, "uri")?;
+            let text = params["text"].as_str().unwrap_or_default();
+            let version = params["version"].as_u64().unwrap_or(1);
+            guard.engine.did_change(&uri, text, version);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/didClose" => {
+            let uri = req_str(&params, "uri")?;
+            guard.engine.did_close(&uri);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/didMoveCursor" => {
+            let uri = req_str(&params, "uri")?;
+            let pos: Position = serde_json::from_value(params["position"].clone())?;
+            guard.engine.did_move_cursor(&uri, pos);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/didUpdateDiagnostics" => {
+            let uri = req_str(&params, "uri")?;
+            let diags: Vec<Diagnostic> = serde_json::from_value(params["diagnostics"].clone())?;
+            guard.engine.did_update_diagnostics(&uri, diags);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/predict" => {
+            let uri = req_str(&params, "uri")?;
+            let pos: Position = serde_json::from_value(params["position"].clone())?;
+            let trigger: TriggerKind = if params["trigger"].is_null() {
+                TriggerKind::Automatic
+            } else {
+                serde_json::from_value(params["trigger"].clone())?
+            };
+            let prediction = guard.engine.predict(&uri, pos, trigger)?;
+            Ok(serde_json::to_value(prediction)?)
+        }
+        "pointer/feedback" => {
+            let id = req_str(&params, "id")?;
+            let outcome: FeedbackOutcome = serde_json::from_value(params["outcome"].clone())?;
+            guard.engine.record_feedback(&id, outcome);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/switchBackend" => {
+            let name = req_str(&params, "name")?;
+            let backend = guard.registry.switch(&name)?;
+            guard.engine.set_backend(backend);
+            Ok(json!({
+                "active_backend": guard.registry.active_name(),
+                "available_backends": guard.registry.list(),
+            }))
+        }
+        "pointer/status" => {
+            let status = guard.engine.status();
+            Ok(json!({
+                "status": status,
+                "available_backends": guard.registry.list(),
+            }))
+        }
+        "pointer/shutdown" => {
+            guard.shutdown = true;
+            Ok(json!({ "ok": true }))
+        }
+        other => anyhow::bail!("unknown method: {other}"),
+    }
+}
+
+fn req_str(params: &Value, key: &str) -> Result<String> {
+    params[key]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing required string parameter `{key}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pointer_backends::MockBackend;
+    use pointer_core::PromptFormat;
+
+    #[test]
+    fn end_to_end_jsonrpc_cross_file_tab_chain() {
+        let cfg = PointerConfig::default();
+        let mut daemon = DaemonState::from_config(&cfg).unwrap();
+        let mock = Arc::new(MockBackend::new(
+            "test-mock",
+            PromptFormat::StructuredJson,
+            r#"{"action":"edit","rewritten_region":"pub struct ButtonProps {\n    pub label: String,\n    pub aria_label: String,\n}","next_jump":{"uri":"src/button.rs","line":3,"column":4,"reason":"add aria_label to ButtonProps initializer"}}"#,
+        ));
+        daemon.registry.register(mock.clone());
+        daemon.engine.set_backend(mock);
+        let state = Arc::new(Mutex::new(daemon));
+
+        // 1. Open both files
+        handle_request(
+            &state,
+            RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(1)),
+                method: "pointer/didOpen".into(),
+                params: json!({
+                    "uri": "src/types.rs",
+                    "language_id": "rust",
+                    "text": "pub struct ButtonProps {\n    pub label: String,\n}",
+                    "version": 1
+                }),
+            },
+        );
+        handle_request(
+            &state,
+            RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(2)),
+                method: "pointer/didOpen".into(),
+                params: json!({
+                    "uri": "src/button.rs",
+                    "language_id": "rust",
+                    "text": "fn make() -> ButtonProps {\n    ButtonProps {\n        label: \"ok\".into(),\n    }\n}",
+                    "version": 1
+                }),
+            },
+        );
+
+        // 2. Predict edit in types.rs
+        let resp = handle_request(
+            &state,
+            RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(3)),
+                method: "pointer/predict".into(),
+                params: json!({
+                    "uri": "src/types.rs",
+                    "position": { "line": 1, "column": 22 },
+                    "trigger": "explicit"
+                }),
+            },
+        )
+        .unwrap();
+        let pred = resp.result.unwrap();
+        assert_eq!(pred["action"]["kind"], "edit");
+        let pred_id = pred["id"].as_str().unwrap().to_owned();
+
+        // 3. Accept -> next AfterAccept predict immediately returns the cross-file jump with 0ms latency!
+        handle_request(
+            &state,
+            RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(4)),
+                method: "pointer/feedback".into(),
+                params: json!({ "id": pred_id, "outcome": "accepted" }),
+            },
+        );
+        let jump_resp = handle_request(
+            &state,
+            RpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(5)),
+                method: "pointer/predict".into(),
+                params: json!({
+                    "uri": "src/types.rs",
+                    "position": { "line": 2, "column": 27 },
+                    "trigger": "after_accept"
+                }),
+            },
+        )
+        .unwrap();
+        let jump = jump_resp.result.unwrap();
+        assert_eq!(jump["action"]["kind"], "jump");
+        assert_eq!(jump["action"]["target"]["uri"], "src/button.rs");
+        assert_eq!(jump["from_cache"], true);
+    }
+}

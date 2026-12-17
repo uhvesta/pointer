@@ -1,0 +1,20 @@
+[package]
+name = "pointer_daemon"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Editor-agnostic JSON-RPC 2.0 daemon (pointerd) for Neovim, Helix, Emacs, and external editors"
+
+[[bin]]
+name = "pointerd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pointer_backends = { path = "../pointer_backends" }
+pointer_core = { path = "../pointer_core" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,188 @@
+use serde::{Deserialize, Serialize};
+
+/// Canonical document identifier (file path or URI, e.g. `file:///path/to/foo.rs` or `src/foo.rs`).
+pub type DocumentUri = String;
+
+/// Zero-indexed line and character-column position inside a document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl Position {
+    pub const fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
+/// Half-open range `[start, end)` in a document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+impl Range {
+    pub const fn new(start: Position, end: Position) -> Self {
+        Self { start, end }
+    }
+
+    pub const fn empty_at(pos: Position) -> Self {
+        Self { start: pos, end: pos }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+}
+
+/// A single text replacement against a document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEdit {
+    pub range: Range,
+    pub new_text: String,
+}
+
+impl TextEdit {
+    pub fn new(range: Range, new_text: impl Into<String>) -> Self {
+        Self { range, new_text: new_text.into() }
+    }
+
+    /// True if this edit only inserts text at a single position (classic ghost text).
+    pub fn is_pure_insertion(&self) -> bool {
+        self.range.is_empty() && !self.new_text.is_empty()
+    }
+}
+
+/// Diagnostic severity aligned with LSP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Information,
+    Hint,
+}
+
+/// A compiler/LSP diagnostic attached to a document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// How a prediction request was triggered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    #[default]
+    Automatic,
+    Explicit,
+    AfterAccept,
+    CursorMove,
+}
+
+/// A predicted cursor jump target (either in the current file or another file).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpTarget {
+    pub uri: DocumentUri,
+    pub position: Position,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Preview snippet of the target line(s) for UI hints (e.g. Neovim virtual text / RSCode status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// The kind of prediction returned to an editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PredictionAction {
+    /// Insert or replace text in the active document (single-line ghost text or multi-line inline edit).
+    Edit {
+        uri: DocumentUri,
+        edits: Vec<TextEdit>,
+        /// Optional follow-up jump target after accepting this edit (enables Tab -> Tab -> Tab chains).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_jump: Option<JumpTarget>,
+    },
+    /// Jump the cursor to another location in the same file or a different file before editing.
+    Jump {
+        target: JumpTarget,
+    },
+    /// Explicit abstention (the `-keep` outcome from NES / online RL calibration).
+    Keep,
+}
+
+/// A complete prediction returned by `PointerEngine`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prediction {
+    pub id: String,
+    pub action: PredictionAction,
+    /// Estimated probability of acceptance in `[0.0, 1.0]` from the online calibrator.
+    pub confidence: f32,
+    /// Name of the backend that produced this prediction.
+    pub backend: String,
+    /// Document version at which the prediction was computed.
+    pub document_version: u64,
+    /// End-to-end latency in milliseconds (0 for speculative cache hits).
+    pub latency_ms: u64,
+    /// Whether this prediction came from the zero-latency speculative prefix cache.
+    pub from_cache: bool,
+}
+
+/// Feedback reported by the editor when the user acts on a prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackOutcome {
+    Accepted,
+    PartialAccepted,
+    Rejected,
+    Ignored,
+}
+
+/// Prompt encoding strategy supported by backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptFormat {
+    /// Cursor Tab / Zed Zeta editable-region rewrite format (best for fine-tuned edit models and Predicted Outputs).
+    #[default]
+    EditRegion,
+    /// Structured JSON prompt for general-purpose chat/instruct models (GPT, Claude, Gemini, Qwen-Instruct, Copilot SDK).
+    StructuredJson,
+    /// Classic Fill-in-the-Middle (FIM) for completion models (Codestral, Qwen-Coder-Base, StarCoder).
+    Fim,
+}
+
+/// A compiled prompt ready to be sent to any `PredictionBackend`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompiledPrompt {
+    pub format: PromptFormat,
+    /// System instructions (stable prefix for KV-cache reuse).
+    pub system: String,
+    /// Main user/completion prompt (ordered stable-to-volatile for KV-cache reuse).
+    pub prompt: String,
+    /// Optional FIM suffix when `format == PromptFormat::Fim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    /// Original text of the editable region, passed to backends that support Speculative Edits / Predicted Outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_draft: Option<String>,
+    /// Stop sequences for completion endpoints.
+    #[serde(default)]
+    pub stop: Vec<String>,
+    /// Maximum output tokens to request.
+    pub max_tokens: u32,
+}
+
+/// Raw text completion returned by a backend before diff extraction & calibration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendCompletion {
+    pub text: String,
+    pub backend_name: String,
+    pub latency_ms: u64,
+}

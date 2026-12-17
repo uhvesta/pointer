@@ -221,6 +221,7 @@ mod code_actions;
 mod code_lens;
 mod color_detector;
 mod inline_completions;
+mod pointer;
 mod language_detection;
 pub mod snippet_actions;
 mod emmet;
@@ -487,6 +488,7 @@ pub struct Workbench {
     disassembly_view: disassembly_view::DisassemblyView,
     color_detector: color_detector::ColorDetector,
     inline_completions: inline_completions::InlineCompletions,
+    pointer: pointer::PointerController,
     language_detection: language_detection::LanguageDetection,
     rename: rename::Rename,
     links: links::Links,
@@ -951,6 +953,7 @@ impl Workbench {
             disassembly_view: disassembly_view::DisassemblyView::new(cx),
             color_detector: Default::default(),
             inline_completions: Default::default(),
+            pointer: pointer::PointerController::new(),
             language_detection: Default::default(),
             rename: rename::Rename::new(cx),
             links: links::Links::default(),
@@ -1172,6 +1175,7 @@ impl Workbench {
         workbench.register_color_detector();
         workbench.register_standalone_color_picker();
         workbench.register_inline_completions();
+        workbench.register_pointer_commands();
         workbench.register_language_detection();
         workbench.register_rename();
         workbench.register_links();
@@ -1429,6 +1433,7 @@ impl Workbench {
         self.update_debug_inline_values(cx);
         self.color_detector_model_changed(cx);
         self.inline_completions_model_changed(cx);
+        self.pointer_model_changed(cx);
         self.language_detection_model_changed(cx);
         self.links_model_changed(cx);
         self.linked_editing_reinitialize(true, cx);
