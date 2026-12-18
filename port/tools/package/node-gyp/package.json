@@ -1,6 +1,0 @@
-{
-	"private": true,
-	"dependencies": {
-		"node-gyp": "12.4.0"
-	}
-}

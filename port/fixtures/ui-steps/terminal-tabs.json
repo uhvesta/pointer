@@ -1,8 +1,0 @@
-[
- { "wait": 4000 },
- { "hotkey": ["ctrl", "`"] },
- { "wait": 3000 },
- { "hotkey": ["cmd", "\\"] },
- { "wait": 3000 },
- { "shot": "terminal-tabs" }
-]

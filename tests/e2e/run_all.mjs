@@ -24,7 +24,7 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const pointerdBin = path.join(repoRoot, "native/target/debug/pointerd");
+const pointerdBin = path.join(repoRoot, "target/debug/pointerd");
 
 function createSampleWorkspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pointer-ux-ws-"));
@@ -49,15 +49,15 @@ function createSampleWorkspace() {
 }
 
 async function main() {
-  console.log("=== [1/3] Running RSCode / Rust E2E UX Suite (Copilot SDK + Gemini Neon + pointerd) ===");
+  console.log("=== [1/3] Running Core / Daemon E2E UX Suite (Copilot SDK + Gemini Neon + pointerd) ===");
   execFileSync(
     "cargo",
-    ["test", "--manifest-path", "native/Cargo.toml", "-p", "pointer_daemon", "--test", "ux_e2e"],
+    ["test", "-p", "pointer_daemon", "--test", "ux_e2e"],
     { cwd: repoRoot, stdio: "inherit" }
   );
   execFileSync(
     "cargo",
-    ["build", "--manifest-path", "native/Cargo.toml", "-p", "pointer_daemon"],
+    ["build", "-p", "pointer_daemon"],
     { cwd: repoRoot, stdio: "inherit" }
   );
 

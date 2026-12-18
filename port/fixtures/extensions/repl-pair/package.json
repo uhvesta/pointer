@@ -1,9 +1,0 @@
-{
-	"name": "repl-pair",
-	"publisher": "port",
-	"version": "0.0.1",
-	"main": "./extension.js",
-	"activationEvents": ["onStartupFinished"],
-	"enabledApiProposals": ["notebookReplDocument"],
-	"engines": { "vscode": "^1.90.0" }
-}
