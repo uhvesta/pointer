@@ -261,6 +261,50 @@ export function createPointerExtension(vscode) {
     );
 
     disposables.push(
+      vscode.commands.registerCommand("pointer.acceptWord", async () => {
+        if (!activePrediction?.id) return null;
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) return null;
+        const res = await client.request("pointer/partialAccept", {
+          id: activePrediction.id,
+          granularity: "word",
+        });
+        if (!res?.accepted_edit) return null;
+        const e = res.accepted_edit;
+        await editor.edit((eb) => {
+          eb.replace(
+            new vscode.Range(
+              new vscode.Position(e.range.start.line, e.range.start.column),
+              new vscode.Position(e.range.end.line, e.range.end.column)
+            ),
+            e.new_text
+          );
+        });
+        activePrediction = res.remaining_prediction || null;
+        updateJumpHint(activePrediction);
+        return res;
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.prefetch", async () => {
+        return client.request("pointer/prefetch", {});
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.configure", async (patch) => {
+        return client.request("pointer/configure", patch || {});
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.exportTrajectories", async (outPath) => {
+        return client.request("pointer/exportTrajectories", { path: outPath });
+      })
+    );
+
+    disposables.push(
       vscode.commands.registerCommand("pointer.status", async () => {
         return client.request("pointer/status", {});
       })

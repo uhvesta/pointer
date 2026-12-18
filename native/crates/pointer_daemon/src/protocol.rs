@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::{
-    Diagnostic, EngineConfig, FeedbackOutcome, PointerEngine, Position, TriggerKind,
+    Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position,
+    TriggerKind, TuningPatch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -183,6 +184,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 guard.engine.set_backend(reg.active());
                 guard.registry = reg;
             }
+            if let Some(root) = params["workspace_root"].as_str() {
+                guard.engine.index_workspace(Path::new(root));
+            }
+            if let Some(cal_path) = params["calibrator_path"].as_str() {
+                let _ = guard.engine.load_calibrator(Path::new(cal_path));
+            }
             if let Some(backend_name) = params["backend"].as_str() {
                 let b = guard.registry.switch(backend_name)?;
                 guard.engine.set_backend(b);
@@ -191,6 +198,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 "version": env!("CARGO_PKG_VERSION"),
                 "active_backend": guard.registry.active_name(),
                 "available_backends": guard.registry.list(),
+                "indexed_files": guard.engine.status().indexed_files,
             }))
         }
         "pointer/didOpen" => {
@@ -219,6 +227,13 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             guard.engine.did_move_cursor(&uri, pos);
             Ok(json!({ "ok": true }))
         }
+        "pointer/didView" => {
+            let uri = req_str(&params, "uri")?;
+            let start_line = params["start_line"].as_u64().unwrap_or(0) as usize;
+            let end_line = params["end_line"].as_u64().unwrap_or(start_line as u64 + 30) as usize;
+            guard.engine.did_view(&uri, start_line, end_line);
+            Ok(json!({ "ok": true }))
+        }
         "pointer/didUpdateDiagnostics" => {
             let uri = req_str(&params, "uri")?;
             let diags: Vec<Diagnostic> = serde_json::from_value(params["diagnostics"].clone())?;
@@ -236,11 +251,56 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             let prediction = guard.engine.predict(&uri, pos, trigger)?;
             Ok(serde_json::to_value(prediction)?)
         }
+        "pointer/partialAccept" => {
+            let id = req_str(&params, "id")?;
+            let granularity: PartialAcceptGranularity = if params["granularity"].is_null() {
+                PartialAcceptGranularity::Word
+            } else {
+                serde_json::from_value(params["granularity"].clone())?
+            };
+            match guard.engine.partial_accept(&id, granularity) {
+                Some((accepted_edit, remaining_prediction)) => Ok(json!({
+                    "accepted_edit": accepted_edit,
+                    "remaining_prediction": remaining_prediction,
+                })),
+                None => Ok(json!({
+                    "accepted_edit": null,
+                    "remaining_prediction": null,
+                })),
+            }
+        }
+        "pointer/prefetch" => {
+            let prefetched = guard.engine.prefetch_next_jump()?;
+            Ok(json!({ "prefetched": prefetched }))
+        }
         "pointer/feedback" => {
             let id = req_str(&params, "id")?;
             let outcome: FeedbackOutcome = serde_json::from_value(params["outcome"].clone())?;
             guard.engine.record_feedback(&id, outcome);
             Ok(json!({ "ok": true }))
+        }
+        "pointer/configure" => {
+            let patch: TuningPatch = serde_json::from_value(params)?;
+            guard.engine.apply_tuning(patch);
+            Ok(serde_json::to_value(guard.engine.status())?)
+        }
+        "pointer/resetCalibrator" => {
+            guard.engine.reset_calibrator();
+            Ok(serde_json::to_value(guard.engine.status())?)
+        }
+        "pointer/exportTrajectories" => {
+            let path = req_str(&params, "path")?;
+            let out_path = Path::new(&path);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::File::create(out_path)?;
+            let mut count = 0usize;
+            for rec in guard.engine.trajectories() {
+                writeln!(file, "{}", serde_json::to_string(rec)?)?;
+                count += 1;
+            }
+            Ok(json!({ "exported": count, "path": path }))
         }
         "pointer/switchBackend" => {
             let name = req_str(&params, "name")?;

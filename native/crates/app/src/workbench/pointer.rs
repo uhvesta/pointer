@@ -12,8 +12,8 @@ use std::time::Duration;
 use gpui::{Context, Task, Window};
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::{
-    EngineConfig, FeedbackOutcome, PointerEngine, Position as PointerPos, Prediction,
-    PredictionAction, TriggerKind,
+    EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine,
+    Position as PointerPos, Prediction, PredictionAction, TriggerKind, TuningPatch,
 };
 use serde_json::{Value, json};
 
@@ -37,10 +37,14 @@ pub(super) struct PointerController {
 
 impl PointerController {
     pub(super) fn new() -> Self {
-        let config = PointerConfig::load_default(std::env::current_dir().ok().as_deref());
+        let cwd = std::env::current_dir().ok();
+        let config = PointerConfig::load_default(cwd.as_deref());
         let registry = BackendRegistry::from_config(&config)
             .unwrap_or_else(|_| BackendRegistry::from_config(&PointerConfig::default()).expect("default config"));
-        let engine = PointerEngine::new(registry.active(), EngineConfig::default());
+        let mut engine = PointerEngine::new(registry.active(), EngineConfig::default());
+        if let Some(root) = cwd {
+            engine.index_workspace(&root);
+        }
         Self {
             enabled: true,
             engine: Arc::new(Mutex::new(engine)),
@@ -61,6 +65,24 @@ impl Workbench {
         self.commands.register("pointer.acceptOrJump", |workbench, _, window, cx| {
             workbench.pointer_accept_or_jump(window, cx);
             Outcome::done()
+        });
+        self.commands.register("pointer.acceptWord", |workbench, _, _, cx| {
+            workbench.pointer_accept_partial(PartialAcceptGranularity::Word, cx);
+            Outcome::done()
+        });
+        self.commands.register("pointer.acceptLine", |workbench, _, _, cx| {
+            workbench.pointer_accept_partial(PartialAcceptGranularity::Line, cx);
+            Outcome::done()
+        });
+        self.commands.register("pointer.configure", |workbench, args, _, _| {
+            if let Some(raw) = args.first()
+                && let Ok(patch) = serde_json::from_value::<TuningPatch>(raw.clone())
+                && let Ok(mut engine) = workbench.pointer.engine.lock()
+            {
+                engine.apply_tuning(patch);
+            }
+            let status = workbench.pointer.engine.lock().ok().map(|e| e.status());
+            Outcome::value(json!({ "status": status }))
         });
         self.commands.register("pointer.dismiss", |workbench, _, _, cx| {
             workbench.pointer_dismiss(true, cx);
@@ -327,6 +349,39 @@ impl Workbench {
                 self.pointer_trigger(TriggerKind::Automatic, cx);
             }
             PredictionAction::Keep => {}
+        }
+    }
+
+    pub(super) fn pointer_accept_partial(&mut self, granularity: PartialAcceptGranularity, cx: &mut Context<Self>) {
+        let Some(pred_id) = self.pointer.active_prediction.as_ref().map(|p| p.id.clone()) else { return };
+        let partial = self
+            .pointer
+            .engine
+            .lock()
+            .ok()
+            .and_then(|mut engine| engine.partial_accept(&pred_id, granularity));
+        let Some((accepted_edit, remaining)) = partial else { return };
+        self.pointer_clear_preview(cx);
+        if let Some(editor) = self.editors.active_mut() {
+            let raw = vec![(
+                Position::new(accepted_edit.range.start.line, accepted_edit.range.start.column),
+                Position::new(accepted_edit.range.end.line, accepted_edit.range.end.column),
+                accepted_edit.new_text,
+                false,
+            )];
+            let change = editor.execute_edits(raw, None, EditReason::Unknown("pointer.partialAccept"));
+            self.model_content_changed(
+                change,
+                Cursor {
+                    moved: true,
+                    source: "pointer.partialAccept",
+                    reveal: Reveal::All,
+                },
+                cx,
+            );
+        }
+        if let Some(rem) = remaining {
+            self.pointer_apply_preview(rem, cx);
         }
     }
 

@@ -1,6 +1,49 @@
 {
-  "active_backend": "ollama-qwen",
+  "active_backend": "copilot-sdk",
   "backends": [
+    {
+      "type": "copilot_sdk",
+      "name": "copilot-sdk",
+      "runtime": "node",
+      "bridge_script": "tools/copilot-bridge/index.mjs",
+      "model": "gpt-4.1",
+      "prompt_format": "structured_json"
+    },
+    {
+      "type": "gemini",
+      "name": "gemini-flash",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "api_key_env": "GEMINI_API_KEY",
+      "prompt_format": "structured_json",
+      "thinking_budget": 0,
+      "temperature": 0.0,
+      "timeout_ms": 12000
+    },
+    {
+      "type": "anthropic",
+      "name": "claude-sonnet",
+      "base_url": "https://api.anthropic.com/v1",
+      "model": "claude-sonnet-4-20250514",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "prompt_format": "structured_json",
+      "prompt_caching": true,
+      "temperature": 0.0,
+      "timeout_ms": 12000
+    },
+    {
+      "type": "open_ai_compat",
+      "name": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4.1-mini",
+      "api_key_env": "OPENAI_API_KEY",
+      "prompt_format": "structured_json",
+      "speculative_edits": true,
+      "reasoning_effort": "minimal",
+      "prompt_cache_key": "pointer-openai",
+      "timeout_ms": 12000,
+      "temperature": 0.0
+    },
     {
       "type": "ollama",
       "name": "ollama-qwen",
@@ -17,27 +60,15 @@
       "model": "local-model",
       "prompt_format": "edit_region",
       "speculative_edits": true,
+      "prompt_cache_key": "pointer-local",
       "timeout_ms": 10000,
       "temperature": 0.0
     },
     {
-      "type": "open_ai_compat",
-      "name": "openai",
-      "base_url": "https://api.openai.com/v1",
-      "model": "gpt-4.1-mini",
-      "api_key_env": "OPENAI_API_KEY",
-      "prompt_format": "structured_json",
-      "speculative_edits": true,
-      "timeout_ms": 12000,
-      "temperature": 0.0
-    },
-    {
-      "type": "copilot_sdk",
-      "name": "copilot-sdk",
-      "runtime": "node",
-      "bridge_script": "tools/copilot-bridge/index.mjs",
-      "model": "gpt-4.1",
-      "prompt_format": "structured_json"
+      "type": "dual_stage",
+      "name": "fast-loc-copilot-edit",
+      "localizer": "gemini-flash",
+      "editor": "copilot-sdk"
     },
     {
       "type": "command",

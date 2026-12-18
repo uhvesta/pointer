@@ -2,18 +2,21 @@
 //!
 //! Combines:
 //! 1. Multi-file open document snapshots & recent visit order (Supermaven stream model)
-//! 2. Changed-symbol propagation from `EditHistory` across all open buffers
-//! 3. Lightweight language-aware import/dependency neighborhood extraction
-//! 4. Diagnostic-driven intent cues (type/arity/missing-field errors across files)
-//! 5. Deterministic ranking of same-file and cross-file jump candidates
-//! 6. Prefix-cache-aware token budgeting (stable context first, volatile context last)
+//! 2. Recently viewed viewport snapshots (passive reading context when glancing at APIs/types)
+//! 3. On-disk `WorkspaceIndex` so **unopened** callers/types across the repo are discovered
+//! 4. Structural scope-aware editable window snapping (complete functions/structs/blocks)
+//! 5. Changed-symbol propagation from `EditHistory`, import neighborhood, and diagnostics
+//! 6. Deterministic ranking of same-file and cross-file jump candidates
+//! 7. Prefix-cache-aware token budgeting (stable context first, volatile context last)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::history::{EditHistory, extract_identifiers};
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, TriggerKind};
+use crate::workspace_index::WorkspaceIndex;
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -50,6 +53,16 @@ impl DocumentState {
     }
 }
 
+/// A recently viewed viewport region (Supermaven-style passive reading context).
+#[derive(Clone, Debug)]
+pub struct ViewportSnapshot {
+    pub uri: DocumentUri,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub content: String,
+    pub touched: u64,
+}
+
 /// A ranked cross-file (or distant same-file) snippet packed into the prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextSnippet {
@@ -69,12 +82,15 @@ pub struct JumpCandidate {
 }
 
 /// Parameters controlling editable window size and prompt token budget.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextConfig {
     /// Lines above cursor included in the editable region.
     pub editable_lines_above: usize,
     /// Lines below cursor included in the editable region.
     pub editable_lines_below: usize,
+    /// Snap editable bounds to enclosing function/block boundaries (up to +8 lines each side).
+    #[serde(default = "default_true")]
+    pub scope_aware_window: bool,
     /// Lines of read-only file prefix above the editable region.
     pub prefix_lines: usize,
     /// Lines of read-only file suffix below the editable region.
@@ -87,16 +103,21 @@ pub struct ContextConfig {
     pub max_jump_candidates: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             editable_lines_above: 12,
             editable_lines_below: 16,
+            scope_aware_window: true,
             prefix_lines: 60,
             suffix_lines: 40,
             history_hunks: 5,
-            cross_file_char_budget: 6_000,
-            max_jump_candidates: 6,
+            cross_file_char_budget: 7_500,
+            max_jump_candidates: 8,
         }
     }
 }
@@ -132,17 +153,29 @@ pub struct PredictionContext {
     pub changed_symbols: BTreeSet<String>,
 }
 
-/// Maintains the live workspace state of open documents for cross-file intent inference.
+/// Maintains live open documents, passive viewport history, and on-disk `WorkspaceIndex`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceContext {
     documents: HashMap<DocumentUri, DocumentState>,
+    recent_viewports: VecDeque<ViewportSnapshot>,
+    index: WorkspaceIndex,
     touch_clock: u64,
 }
 
 impl WorkspaceContext {
+    /// Scan a workspace root on disk so unopened callers and types are available for cross-file intent.
+    pub fn index_workspace(&mut self, root: &Path) {
+        self.index.index_directory(root);
+    }
+
+    pub fn indexed_file_count(&self) -> usize {
+        self.index.file_count()
+    }
+
     pub fn open_document(&mut self, uri: DocumentUri, language_id: String, text: &str, version: u64) {
         self.touch_clock += 1;
         let state = DocumentState::from_text(uri.clone(), language_id, text, version, self.touch_clock);
+        self.index.index_file_content(uri.clone(), text);
         self.documents.insert(uri, state);
     }
 
@@ -176,6 +209,7 @@ impl WorkspaceContext {
             };
             self.documents.insert(uri.to_owned(), state);
         }
+        self.index.index_file_content(uri.to_owned(), text);
     }
 
     pub fn update_cursor(&mut self, uri: &str, cursor: Position) {
@@ -183,6 +217,37 @@ impl WorkspaceContext {
         if let Some(doc) = self.documents.get_mut(uri) {
             doc.cursor = cursor;
             doc.last_touched = self.touch_clock;
+        }
+    }
+
+    /// Record a viewport region the developer recently viewed (even without editing it).
+    pub fn record_viewport(&mut self, uri: &str, start_line: usize, end_line: usize) {
+        self.touch_clock += 1;
+        let lines = self
+            .documents
+            .get(uri)
+            .map(|d| &d.lines)
+            .or_else(|| self.index.file(uri).map(|f| &f.lines));
+        let Some(lines) = lines else { return };
+        if lines.is_empty() {
+            return;
+        }
+        let s = start_line.min(lines.len() - 1);
+        let e = end_line.max(s + 1).min(lines.len()).min(s + 30);
+        let mut content = String::new();
+        for (i, line) in lines[s..e].iter().enumerate() {
+            content.push_str(&format!("{:>4} | {line}\n", s + i + 1));
+        }
+        self.recent_viewports.retain(|v| v.uri != uri);
+        self.recent_viewports.push_back(ViewportSnapshot {
+            uri: uri.to_owned(),
+            start_line: s,
+            end_line: e,
+            content,
+            touched: self.touch_clock,
+        });
+        while self.recent_viewports.len() > 8 {
+            self.recent_viewports.pop_front();
         }
     }
 
@@ -215,8 +280,12 @@ impl WorkspaceContext {
         let line_len = doc.lines.get(clamped_line).map_or(0, |l| l.chars().count());
         let clamped_cursor = Position::new(clamped_line, cursor.column.min(line_len));
 
-        let editable_start = clamped_line.saturating_sub(config.editable_lines_above);
-        let editable_end = (clamped_line + config.editable_lines_below + 1).min(doc.lines.len());
+        let mut editable_start = clamped_line.saturating_sub(config.editable_lines_above);
+        let mut editable_end = (clamped_line + config.editable_lines_below + 1).min(doc.lines.len());
+        if config.scope_aware_window && !doc.lines.is_empty() {
+            (editable_start, editable_end) = snap_editable_bounds(&doc.lines, editable_start, editable_end, 8);
+        }
+
         let editable_lines = if doc.lines.is_empty() {
             vec![String::new()]
         } else {
@@ -232,7 +301,6 @@ impl WorkspaceContext {
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
 
-        // Gather cross-file snippets & jump candidates driven by changed symbols, imports, and diagnostics.
         let (cross_file_snippets, jump_candidates) = self.gather_cross_file_signals(
             doc,
             clamped_cursor,
@@ -248,7 +316,6 @@ impl WorkspaceContext {
         for d in &doc.diagnostics {
             diagnostics.push((doc.uri.clone(), d.clone()));
         }
-        // Include high-severity cross-file errors (e.g. broken call sites after a signature change).
         let mut other_uris: Vec<&String> = self.documents.keys().filter(|u| u.as_str() != uri).collect();
         other_uris.sort();
         for other_uri in other_uris {
@@ -298,7 +365,7 @@ impl WorkspaceContext {
         let mut raw_snippets: Vec<ContextSnippet> = Vec::new();
         let mut candidates: Vec<JumpCandidate> = Vec::new();
 
-        // 1. Same-file jump candidates outside the editable window (diagnostics & changed-symbol usages).
+        // 1. Same-file jump candidates outside the editable window.
         for diag in &active.diagnostics {
             if diag.range.start.line < editable_start || diag.range.start.line >= editable_end {
                 let preview = active.lines.get(diag.range.start.line).cloned();
@@ -335,15 +402,34 @@ impl WorkspaceContext {
             }
         }
 
-        // 2. Cross-file snippets & jump candidates across all other open buffers.
+        // 2. Recently viewed viewport snapshots in other files (Supermaven passive context).
+        for vp in &self.recent_viewports {
+            if vp.uri == active.uri {
+                continue;
+            }
+            let recency_score = if vp.touched + 6 >= self.touch_clock { 65 } else { 40 };
+            raw_snippets.push(ContextSnippet {
+                uri: vp.uri.clone(),
+                start_line: vp.start_line,
+                end_line: vp.end_line,
+                content: vp.content.clone(),
+                reason: "recently viewed viewport".to_owned(),
+                score: recency_score,
+            });
+        }
+
+        // 3. Cross-file snippets & jump candidates across all other open buffers.
+        let mut open_uris: BTreeSet<String> = BTreeSet::new();
+        open_uris.insert(active.uri.clone());
+
         for (other_uri, other) in &self.documents {
             if other_uri == &active.uri {
                 continue;
             }
+            open_uris.insert(other_uri.clone());
             let import_boost = if uri_matches_imports(other_uri, imports) { 35 } else { 0 };
             let recency_boost = if other.last_touched + 10 >= self.touch_clock { 15 } else { 0 };
 
-            // Diagnostics in other files (strongest cross-file refactor signal!).
             for diag in &other.diagnostics {
                 let sev_score = match diag.severity {
                     DiagnosticSeverity::Error => 140,
@@ -362,7 +448,8 @@ impl WorkspaceContext {
                     score,
                 });
                 raw_snippets.push(make_window_snippet(
-                    other,
+                    &other.uri,
+                    &other.lines,
                     line,
                     4,
                     format!("diagnostic: {}", diag.message),
@@ -370,7 +457,6 @@ impl WorkspaceContext {
                 ));
             }
 
-            // Changed-symbol and local-symbol matches in other files.
             let mut matched_lines: BTreeMap<usize, (String, u32)> = BTreeMap::new();
             for (idx, line) in other.lines.iter().enumerate() {
                 if let Some(sym) = first_matching_symbol(line, changed_symbols) {
@@ -393,19 +479,46 @@ impl WorkspaceContext {
                 }
             }
 
-            // Coalesce nearby matched lines into clean non-overlapping windows.
             let mut last_end = 0usize;
             for (line_idx, (reason, score)) in matched_lines {
                 if line_idx < last_end {
                     continue;
                 }
-                let snip = make_window_snippet(other, line_idx, 4, reason, score);
+                let snip = make_window_snippet(&other.uri, &other.lines, line_idx, 4, reason, score);
                 last_end = snip.end_line + 1;
                 raw_snippets.push(snip);
             }
         }
 
-        // Select highest-scoring snippets within the char budget, then sort deterministically
+        // 4. Unopened workspace files on disk via `WorkspaceIndex`!
+        if !changed_symbols.is_empty() && self.index.file_count() > 0 {
+            let disk_hits = self.index.find_symbol_hits(changed_symbols, &open_uris, 16);
+            for (sym, hit) in disk_hits {
+                let Some(indexed) = self.index.file(&hit.uri) else { continue };
+                let import_boost = if uri_matches_imports(&hit.uri, imports) { 25 } else { 0 };
+                let score = 85 + import_boost;
+                let line_text = indexed.lines.get(hit.line).map(|l| l.as_str()).unwrap_or("");
+                candidates.push(JumpCandidate {
+                    target: JumpTarget {
+                        uri: hit.uri.clone(),
+                        position: Position::new(hit.line, find_symbol_col(line_text, &sym)),
+                        reason: Some(format!("workspace file references edited symbol `{sym}`")),
+                        preview: Some(line_text.trim().to_owned()),
+                    },
+                    score,
+                });
+                raw_snippets.push(make_window_snippet(
+                    &hit.uri,
+                    &indexed.lines,
+                    hit.line,
+                    3,
+                    format!("unopened workspace file uses `{sym}`"),
+                    score,
+                ));
+            }
+        }
+
+        // Select highest-scoring snippets within char budget, then sort deterministically
         // by `(uri, start_line)` so the prompt prefix stays KV-cache stable across keystrokes!
         raw_snippets.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
         let mut chosen = Vec::new();
@@ -439,16 +552,63 @@ impl WorkspaceContext {
     }
 }
 
-fn make_window_snippet(doc: &DocumentState, center: usize, radius: usize, reason: String, score: u32) -> ContextSnippet {
+/// Expand `[start, end)` by up to `max_expand` lines in each direction to align with
+/// enclosing top-level/block boundaries (`fn`, `struct`, `impl`, `def`, `class`, `}`).
+fn snap_editable_bounds(lines: &[String], start: usize, end: usize, max_expand: usize) -> (usize, usize) {
+    let mut new_start = start;
+    if start > 0 {
+        let floor = start.saturating_sub(max_expand);
+        for i in (floor..=start).rev() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("pub fn ")
+                || t.starts_with("fn ")
+                || t.starts_with("def ")
+                || t.starts_with("class ")
+                || t.starts_with("struct ")
+                || t.starts_with("pub struct ")
+                || t.starts_with("impl ")
+                || t.starts_with("function ")
+                || t.starts_with("export ")
+            {
+                new_start = if t.is_empty() { (i + 1).min(start) } else { i };
+                break;
+            }
+        }
+    }
+
+    let mut new_end = end;
+    if end < lines.len() {
+        let ceil = (end + max_expand).min(lines.len());
+        for (offset, line) in lines[end..ceil].iter().enumerate() {
+            let t = line.trim();
+            if t == "}" || t == "};" || t.is_empty() {
+                new_end = end + offset + 1;
+                break;
+            }
+        }
+    }
+
+    (new_start, new_end)
+}
+
+fn make_window_snippet(
+    uri: &str,
+    lines: &[String],
+    center: usize,
+    radius: usize,
+    reason: String,
+    score: u32,
+) -> ContextSnippet {
     let start = center.saturating_sub(radius);
-    let end = (center + radius + 1).min(doc.lines.len());
+    let end = (center + radius + 1).min(lines.len());
     let mut content = String::new();
-    for (offset, line) in doc.lines[start..end].iter().enumerate() {
+    for (offset, line) in lines[start..end].iter().enumerate() {
         let ln = start + offset + 1;
         content.push_str(&format!("{ln:>4} | {line}\n"));
     }
     ContextSnippet {
-        uri: doc.uri.clone(),
+        uri: uri.to_owned(),
         start_line: start,
         end_line: end,
         content,
@@ -482,7 +642,6 @@ fn find_symbol_col(line: &str, sym: &str) -> usize {
     line.find(sym).map_or(0, |byte_idx| line[..byte_idx].chars().count())
 }
 
-/// Extract file/module names mentioned in import/use/include statements.
 fn extract_import_tokens(lines: &[String]) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
     for line in lines.iter().take(120) {
@@ -577,7 +736,6 @@ mod tests {
             1,
         );
 
-        // Developer adds `aria_label` to ButtonProps in types.rs
         ws.update_document(
             "src/types.rs",
             "pub struct ButtonProps {\n    pub label: String,\n    pub aria_label: String,\n}\n",
@@ -585,7 +743,6 @@ mod tests {
             &mut history,
         );
 
-        // Compiler reports missing field error in button.rs
         ws.update_diagnostics(
             "src/button.rs",
             vec![Diagnostic {
@@ -596,7 +753,6 @@ mod tests {
             }],
         );
 
-        // Now build context while still in types.rs -> should discover button.rs as top cross-file jump candidate!
         let ctx = ws
             .build_context("src/types.rs", Position::new(2, 27), TriggerKind::Automatic, &history, &ContextConfig::default())
             .expect("context");
@@ -605,5 +761,46 @@ mod tests {
         assert_eq!(ctx.jump_candidates[0].target.uri, "src/button.rs");
         assert_eq!(ctx.jump_candidates[0].target.position.line, 3);
         assert!(ctx.cross_file_snippets.iter().any(|s| s.uri == "src/button.rs"));
+    }
+
+    #[test]
+    fn discovers_unopened_disk_files_and_recently_viewed_viewports() {
+        let tmp = std::env::temp_dir().join(format!("pointer-ctx-idx-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(tmp.join("src"));
+        std::fs::write(
+            tmp.join("src/unopened.rs"),
+            "pub fn use_config() {\n    let cfg = WidgetConfig { width: 10 };\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/docs.rs"),
+            "pub const DEFAULT_HEIGHT: u32 = 42;\n",
+        )
+        .unwrap();
+
+        let mut ws = WorkspaceContext::default();
+        ws.index_workspace(&tmp);
+        let mut history = EditHistory::default();
+
+        ws.open_document(
+            "src/config.rs".into(),
+            "rust".into(),
+            "pub struct WidgetConfig {\n    pub width: u32,\n}\n",
+            1,
+        );
+        ws.record_viewport("src/docs.rs", 0, 5);
+        ws.update_document(
+            "src/config.rs",
+            "pub struct WidgetConfig {\n    pub width: u32,\n    pub height: u32,\n}\n",
+            2,
+            &mut history,
+        );
+
+        let ctx = ws
+            .build_context("src/config.rs", Position::new(2, 18), TriggerKind::Automatic, &history, &ContextConfig::default())
+            .unwrap();
+
+        assert!(ctx.cross_file_snippets.iter().any(|s| s.uri == "src/docs.rs" && s.reason == "recently viewed viewport"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

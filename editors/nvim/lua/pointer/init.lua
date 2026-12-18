@@ -172,6 +172,54 @@ function M.accept_or_jump()
   return false
 end
 
+function M.accept_partial(granularity)
+  if not M.has_prediction() then
+    return false
+  end
+  local pred = active_prediction
+  local bufnr = active_bufnr or vim.api.nvim_get_current_buf()
+  rpc.request("pointer/partialAccept", {
+    id = pred.id,
+    granularity = granularity or "word",
+  }, function(err, res)
+    if err or not res or not res.accepted_edit then return end
+    local edit = res.accepted_edit
+    local lines = vim.split(edit.new_text or "", "\n", { plain = true })
+    vim.api.nvim_buf_set_text(
+      bufnr,
+      edit.range.start.line,
+      edit.range.start.column,
+      edit.range["end"].line,
+      edit.range["end"].column,
+      lines
+    )
+    if res.remaining_prediction then
+      active_prediction = res.remaining_prediction
+      ui.render_prediction(bufnr, active_prediction)
+    else
+      active_prediction = nil
+      ui.clear(bufnr)
+    end
+  end)
+  return true
+end
+
+function M.configure(patch, cb)
+  rpc.request("pointer/configure", patch, function(err, res)
+    if cb then cb(err, res) end
+  end)
+end
+
+function M.export_trajectories(path, cb)
+  rpc.request("pointer/exportTrajectories", { path = path }, function(err, res)
+    if cb then
+      cb(err, res)
+    elseif not err then
+      vim.notify(string.format("[pointer.nvim] exported %d trajectories to %s", res.exported or 0, res.path), vim.log.levels.INFO)
+    end
+  end)
+end
+
 function M.switch_backend(name)
   rpc.request("pointer/switchBackend", { name = name }, function(err, res)
     if err then

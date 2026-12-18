@@ -1,14 +1,20 @@
-//! Speculative Prefix Reuse, Minimal Diff Extraction, and Tab-Tab-Tab Chain State.
+//! Speculative Prefix Reuse, Multi-Hunk LCS Diff Extraction, Partial Acceptance
+//! (word / line), Prefetch Cache, and Tab-Tab-Tab Chain State.
 //!
-//! - `compute_region_edits`: Extracts minimal character/line `TextEdit`s from a rewritten
-//!   editable region using LCS/prefix-suffix trimming.
-//! - `SpeculativeCache`: Provides Supermaven/Cursor-style **forward stability**—when the
-//!   developer keeps typing characters that already match a predicted insertion, the cached
-//!   prediction is rebased in O(|typed|) time with 0ms latency instead of re-querying the LLM.
+//! Key capabilities matching & exceeding Cursor Tab:
+//! - `compute_region_edits`: True line-level LCS diff producing **multiple minimal disjoint
+//!   `TextEdit` hunks** inside an editable region (so editing lines 12 and 19 never clobbers
+//!   unchanged lines 13..18), with character-level refinement on single-line hunks.
+//! - `accept_next_word` & `accept_next_line`: Granular partial acceptance for ghost text.
+//! - `SpeculativeCache`: Zero-latency forward stability when typing matches a predicted prefix,
+//!   plus a **prefetch cache** keyed by `(uri, line)` so jumping to `next_jump` can display
+//!   the target edit in 0 ms!
+
+use std::collections::HashMap;
 
 use crate::types::{DocumentUri, JumpTarget, Position, Prediction, PredictionAction, Range, TextEdit};
 
-/// Compute minimal `TextEdit`s transforming `old_lines` into `new_lines`,
+/// Compute minimal, disjoint `TextEdit` hunks transforming `old_lines` into `new_lines`,
 /// anchored at `region_start_line` (0-indexed).
 pub fn compute_region_edits(
     region_start_line: usize,
@@ -19,27 +25,67 @@ pub fn compute_region_edits(
         return Vec::new();
     }
 
-    // Trim matching leading and trailing lines first.
-    let prefix = old_lines
-        .iter()
-        .zip(new_lines.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
+    // Build line-level LCS table (editable windows are typically 20-80 lines, so O(N*M) is < 50µs).
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_lines[i] == new_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
 
-    let old_rem = &old_lines[prefix..];
-    let new_rem = &new_lines[prefix..];
-    let suffix = old_rem
-        .iter()
-        .rev()
-        .zip(new_rem.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    // Walk LCS to collect matched anchor pairs `(old_idx, new_idx)`.
+    let mut anchors: Vec<(usize, usize)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            anchors.push((i, j));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    anchors.push((n, m));
 
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-    let start_line = region_start_line + prefix;
+    // Emit one minimal `TextEdit` for each changed span between consecutive unchanged anchors.
+    let mut edits = Vec::new();
+    let (mut prev_old, mut prev_new) = (0usize, 0usize);
+    for (anc_old, anc_new) in anchors {
+        if prev_old < anc_old || prev_new < anc_new {
+            let old_slice = &old_lines[prev_old..anc_old];
+            let new_slice = &new_lines[prev_new..anc_new];
+            let hunk_start_line = region_start_line + prev_old;
+            if let Some(edit) = build_hunk_edit(hunk_start_line, old_slice, new_slice, old_lines.len(), region_start_line) {
+                edits.push(edit);
+            }
+        }
+        prev_old = anc_old + 1;
+        prev_new = anc_new + 1;
+    }
 
-    // Fast path: single-line edit -> refine to exact character span so ghost text renders inline!
+    edits
+}
+
+fn build_hunk_edit(
+    start_line: usize,
+    old_mid: &[String],
+    new_mid: &[String],
+    total_old_lines: usize,
+    region_start_line: usize,
+) -> Option<TextEdit> {
+    if old_mid == new_mid {
+        return None;
+    }
+
+    // Fast path: 1 line -> 1 line -> exact character-level span!
     if old_mid.len() == 1 && new_mid.len() == 1 {
         let old_chars: Vec<char> = old_mid[0].chars().collect();
         let new_chars: Vec<char> = new_mid[0].chars().collect();
@@ -53,25 +99,43 @@ pub fn compute_region_edits(
         let start = Position::new(start_line, cp);
         let end = Position::new(start_line, old_chars.len() - cs);
         let text: String = new_chars[cp..new_chars.len() - cs].iter().collect();
-        return vec![TextEdit::new(Range::new(start, end), text)];
+        return Some(TextEdit::new(Range::new(start, end), text));
     }
 
-    // Multi-line replacement or insertion.
+    // Pure line insertion.
     if old_mid.is_empty() {
-        // Pure line insertion before `start_line` (or at end of previous line).
-        let inserted = new_mid.join("\n") + "\n";
-        let pos = Position::new(start_line, 0);
-        return vec![TextEdit::new(Range::empty_at(pos), inserted)];
+        let inserted = if start_line < region_start_line + total_old_lines {
+            format!("{}\n", new_mid.join("\n"))
+        } else {
+            format!("\n{}", new_mid.join("\n"))
+        };
+        return Some(TextEdit::new(Range::empty_at(Position::new(start_line, 0)), inserted));
     }
 
+    // Pure line deletion.
+    if new_mid.is_empty() {
+        let end_line = start_line + old_mid.len();
+        if end_line <= region_start_line + total_old_lines {
+            return Some(TextEdit::new(
+                Range::new(Position::new(start_line, 0), Position::new(end_line, 0)),
+                String::new(),
+            ));
+        }
+        let last_line = start_line + old_mid.len() - 1;
+        let last_col = old_mid.last().map_or(0, |l| l.chars().count());
+        return Some(TextEdit::new(
+            Range::new(Position::new(start_line, 0), Position::new(last_line, last_col)),
+            String::new(),
+        ));
+    }
+
+    // Multi-line replacement with common first-line prefix & last-line suffix trimmed.
     let end_line = start_line + old_mid.len() - 1;
     let end_col = old_mid.last().map_or(0, |l| l.chars().count());
     let mut start = Position::new(start_line, 0);
     let mut end = Position::new(end_line, end_col);
     let mut new_text = new_mid.join("\n");
 
-    // Trim common character prefix on the first line so single-to-multi-line completions
-    // become pure insertions at the cursor!
     if let (Some(first_old), Some(first_new)) = (old_mid.first(), new_mid.first()) {
         let cp = first_old.chars().zip(first_new.chars()).take_while(|(a, b)| a == b).count();
         if cp > 0 {
@@ -81,7 +145,6 @@ pub fn compute_region_edits(
         }
     }
 
-    // Trim common character suffix on the last line.
     if let (Some(last_old), Some(last_new)) = (old_mid.last(), new_mid.last()) {
         let old_tail_chars: Vec<char> = if start.line == end.line {
             last_old.chars().skip(start.column).collect()
@@ -103,14 +166,112 @@ pub fn compute_region_edits(
         }
     }
 
-    vec![TextEdit::new(Range::new(start, end), new_text)]
+    Some(TextEdit::new(Range::new(start, end), new_text))
 }
 
-/// Caches the active prediction for zero-latency speculative prefix reuse and Tab-Tab-Tab chains.
+/// Granularity for partial acceptance of an inline completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialAcceptGranularity {
+    Word,
+    Line,
+}
+
+/// Split a pure insertion `TextEdit` into `(accepted_part, optional_remaining_part)` at
+/// a word or line boundary. Returns `None` if the edit is not a pure insertion.
+pub fn split_partial_accept(
+    edit: &TextEdit,
+    granularity: PartialAcceptGranularity,
+) -> Option<(TextEdit, Option<TextEdit>)> {
+    if !edit.is_pure_insertion() {
+        return None;
+    }
+    let text = &edit.new_text;
+    let split_byte = match granularity {
+        PartialAcceptGranularity::Word => next_word_boundary(text),
+        PartialAcceptGranularity::Line => next_line_boundary(text),
+    };
+    if split_byte == 0 {
+        return None;
+    }
+
+    let accepted_str = &text[..split_byte];
+    let remaining_str = &text[split_byte..];
+    let accepted = TextEdit::new(edit.range, accepted_str.to_owned());
+
+    if remaining_str.is_empty() {
+        return Some((accepted, None));
+    }
+
+    let new_pos = advance_position(edit.range.start, accepted_str);
+    let remaining = TextEdit::new(Range::empty_at(new_pos), remaining_str.to_owned());
+    Some((accepted, Some(remaining)))
+}
+
+fn next_word_boundary(s: &str) -> usize {
+    let mut chars = s.char_indices().peekable();
+    // Consume leading spaces/tabs (not newlines) plus the first word or punctuation run.
+    while let Some(&(_, c)) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = chars.peek() else {
+        return s.len();
+    };
+    if first == '\n' {
+        chars.next();
+        return chars.peek().map_or(s.len(), |&(i, _)| i);
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if is_ident(first) {
+        while let Some(&(_, c)) = chars.peek() {
+            if is_ident(c) {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+    } else {
+        chars.next();
+        while let Some(&(_, c)) = chars.peek() {
+            if !is_ident(c) && !c.is_whitespace() {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+    }
+    chars.peek().map_or(s.len(), |&(i, _)| i)
+}
+
+fn next_line_boundary(s: &str) -> usize {
+    match s.find('\n') {
+        Some(idx) => idx + 1,
+        None => s.len(),
+    }
+}
+
+fn advance_position(start: Position, inserted: &str) -> Position {
+    match inserted.rfind('\n') {
+        None => Position::new(start.line, start.column + inserted.chars().count()),
+        Some(idx) => Position::new(
+            start.line + inserted.matches('\n').count(),
+            inserted[idx + 1..].chars().count(),
+        ),
+    }
+}
+
+/// Caches active predictions for zero-latency speculative prefix reuse,
+/// Tab-Tab-Tab jump chains, and prefetched post-jump predictions.
 #[derive(Clone, Debug, Default)]
 pub struct SpeculativeCache {
     active: Option<Prediction>,
     pending_jump: Option<JumpTarget>,
+    /// Prefetched predictions keyed by `uri` -> `(target_line, Prediction)`.
+    prefetched: HashMap<DocumentUri, (usize, Prediction)>,
 }
 
 impl SpeculativeCache {
@@ -132,6 +293,30 @@ impl SpeculativeCache {
 
     pub fn take_pending_jump(&mut self) -> Option<JumpTarget> {
         self.pending_jump.take()
+    }
+
+    /// Store a speculatively prefetched prediction for a future jump target.
+    pub fn store_prefetched(&mut self, uri: DocumentUri, target_line: usize, mut prediction: Prediction) {
+        prediction.from_cache = true;
+        prediction.latency_ms = 0;
+        self.prefetched.insert(uri, (target_line, prediction));
+    }
+
+    /// Consume a prefetched prediction if the user landed near `target_line` in `uri`.
+    pub fn take_prefetched(&mut self, uri: &str, cursor_line: usize) -> Option<Prediction> {
+        let matches = self
+            .prefetched
+            .get(uri)
+            .is_some_and(|(line, _)| line.abs_diff(cursor_line) <= 4);
+        if matches {
+            self.prefetched.remove(uri).map(|(_, p)| p)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_prefetched(&mut self) {
+        self.prefetched.clear();
     }
 
     /// Attempt to satisfy a prediction request for `uri` at `cursor` from the cached prediction
@@ -215,6 +400,54 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].range, Range::empty_at(Position::new(5, 8)));
         assert_eq!(edits[0].new_text, "compute_value(42);");
+    }
+
+    #[test]
+    fn extracts_multiple_disjoint_hunks_without_clobbering_middle_lines() {
+        let old: Vec<String> = [
+            "fn demo(foo: i32) {",
+            "    let a = 1;",
+            "    let b = 2;",
+            "    println!(\"{foo}\");",
+            "}",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let new: Vec<String> = [
+            "fn demo(bar: i32) {",
+            "    let a = 1;",
+            "    let b = 2;",
+            "    println!(\"{bar}\");",
+            "}",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let edits = compute_region_edits(10, &old, &new);
+        assert_eq!(edits.len(), 2, "expected 2 surgical hunks, got: {edits:?}");
+        assert_eq!(edits[0].range, Range::new(Position::new(10, 8), Position::new(10, 11)));
+        assert_eq!(edits[0].new_text, "bar");
+        assert_eq!(edits[1].range, Range::new(Position::new(13, 15), Position::new(13, 18)));
+        assert_eq!(edits[1].new_text, "bar");
+    }
+
+    #[test]
+    fn partial_accept_splits_by_word_and_line() {
+        let edit = TextEdit::new(
+            Range::empty_at(Position::new(2, 8)),
+            "compute_total(items)\n    .unwrap_or(0);",
+        );
+        let (w_acc, w_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Word).unwrap();
+        assert_eq!(w_acc.new_text, "compute_total");
+        assert_eq!(w_rem.unwrap().new_text, "(items)\n    .unwrap_or(0);");
+
+        let (l_acc, l_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Line).unwrap();
+        assert_eq!(l_acc.new_text, "compute_total(items)\n");
+        let rem = l_rem.unwrap();
+        assert_eq!(rem.range.start, Position::new(3, 0));
+        assert_eq!(rem.new_text, "    .unwrap_or(0);");
     }
 
     #[test]

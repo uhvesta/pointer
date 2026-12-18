@@ -4,7 +4,7 @@
 //! 1. `$POINTER_CONFIG` (if set)
 //! 2. `./.pointer.json` (workspace override)
 //! 3. `~/.config/pointer/config.json` (user default)
-//! 4. Built-in presets (local Ollama, llama.cpp, OpenAI, Copilot SDK, mock)
+//! 4. Built-in presets (Copilot SDK, Gemini 2.5 Flash, Claude Sonnet, Ollama, llama.cpp, OpenAI, mock)
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,11 @@ use anyhow::{Context, Result, anyhow};
 use pointer_core::{PredictionBackend, PromptFormat};
 use serde::{Deserialize, Serialize};
 
+use crate::anthropic::{AnthropicBackend, AnthropicConfig};
 use crate::command::{CommandBackend, CommandBackendConfig};
 use crate::copilot_sdk::{CopilotSdkBackend, CopilotSdkConfig};
+use crate::dual_stage::DualStageBackend;
+use crate::gemini::{GeminiBackend, GeminiConfig};
 use crate::mock::MockBackend;
 use crate::ollama::{OllamaBackend, OllamaConfig};
 use crate::openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
@@ -25,8 +28,16 @@ use crate::openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
 pub enum BackendSpec {
     OpenAiCompat(OpenAiCompatConfig),
     Ollama(OllamaConfig),
+    Gemini(GeminiConfig),
+    Anthropic(AnthropicConfig),
     CopilotSdk(CopilotSdkConfig),
     Command(CommandBackendConfig),
+    /// Decoupled Location + Edit pipeline referencing two other configured backends by name.
+    DualStage {
+        name: String,
+        localizer: String,
+        editor: String,
+    },
     Mock {
         name: String,
         #[serde(default)]
@@ -41,21 +52,29 @@ impl BackendSpec {
         match self {
             Self::OpenAiCompat(c) => &c.name,
             Self::Ollama(c) => &c.name,
+            Self::Gemini(c) => &c.name,
+            Self::Anthropic(c) => &c.name,
             Self::CopilotSdk(c) => &c.name,
             Self::Command(c) => &c.name,
+            Self::DualStage { name, .. } => name,
             Self::Mock { name, .. } => name,
         }
     }
 
-    pub fn build(&self) -> Arc<dyn PredictionBackend> {
+    pub fn build_leaf(&self) -> Option<Arc<dyn PredictionBackend>> {
         match self {
-            Self::OpenAiCompat(c) => Arc::new(OpenAiCompatBackend::new(c.clone())),
-            Self::Ollama(c) => Arc::new(OllamaBackend::new(c.clone())),
-            Self::CopilotSdk(c) => Arc::new(CopilotSdkBackend::new(c.clone())),
-            Self::Command(c) => Arc::new(CommandBackend::new(c.clone())),
-            Self::Mock { name, prompt_format, default_response } => {
-                Arc::new(MockBackend::new(name.clone(), *prompt_format, default_response.clone()))
-            }
+            Self::OpenAiCompat(c) => Some(Arc::new(OpenAiCompatBackend::new(c.clone()))),
+            Self::Ollama(c) => Some(Arc::new(OllamaBackend::new(c.clone()))),
+            Self::Gemini(c) => Some(Arc::new(GeminiBackend::new(c.clone()))),
+            Self::Anthropic(c) => Some(Arc::new(AnthropicBackend::new(c.clone()))),
+            Self::CopilotSdk(c) => Some(Arc::new(CopilotSdkBackend::new(c.clone()))),
+            Self::Command(c) => Some(Arc::new(CommandBackend::new(c.clone()))),
+            Self::Mock { name, prompt_format, default_response } => Some(Arc::new(MockBackend::new(
+                name.clone(),
+                *prompt_format,
+                default_response.clone(),
+            ))),
+            Self::DualStage { .. } => None,
         }
     }
 }
@@ -89,6 +108,8 @@ impl Default for PointerConfig {
                     speculative_edits: true,
                     timeout_ms: 10_000,
                     temperature: 0.0,
+                    reasoning_effort: None,
+                    prompt_cache_key: Some("pointer-local".to_owned()),
                 }),
                 BackendSpec::OpenAiCompat(OpenAiCompatConfig {
                     name: "openai".to_owned(),
@@ -100,6 +121,31 @@ impl Default for PointerConfig {
                     speculative_edits: true,
                     timeout_ms: 12_000,
                     temperature: 0.0,
+                    reasoning_effort: Some("minimal".to_owned()),
+                    prompt_cache_key: Some("pointer-openai".to_owned()),
+                }),
+                BackendSpec::Gemini(GeminiConfig {
+                    name: "gemini-flash".to_owned(),
+                    base_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
+                    model: "gemini-2.5-flash".to_owned(),
+                    api_key_env: Some("GEMINI_API_KEY".to_owned()),
+                    api_key: None,
+                    prompt_format: PromptFormat::StructuredJson,
+                    thinking_budget: 0,
+                    cached_content: None,
+                    temperature: 0.0,
+                    timeout_ms: 12_000,
+                }),
+                BackendSpec::Anthropic(AnthropicConfig {
+                    name: "claude-sonnet".to_owned(),
+                    base_url: "https://api.anthropic.com/v1".to_owned(),
+                    model: "claude-sonnet-4-20250514".to_owned(),
+                    api_key_env: Some("ANTHROPIC_API_KEY".to_owned()),
+                    api_key: None,
+                    prompt_format: PromptFormat::StructuredJson,
+                    prompt_caching: true,
+                    temperature: 0.0,
+                    timeout_ms: 12_000,
                 }),
                 BackendSpec::CopilotSdk(CopilotSdkConfig {
                     name: "copilot-sdk".to_owned(),
@@ -161,8 +207,25 @@ pub struct BackendRegistry {
 impl BackendRegistry {
     pub fn from_config(config: &PointerConfig) -> Result<Self> {
         let mut backends = BTreeMap::new();
+        // Pass 1: leaf backends.
         for spec in &config.backends {
-            backends.insert(spec.name().to_owned(), spec.build());
+            if let Some(b) = spec.build_leaf() {
+                backends.insert(spec.name().to_owned(), b);
+            }
+        }
+        // Pass 2: composite DualStage backends.
+        for spec in &config.backends {
+            if let BackendSpec::DualStage { name, localizer, editor } = spec {
+                let loc = backends
+                    .get(localizer)
+                    .ok_or_else(|| anyhow!("DualStage `{name}` references unknown localizer `{localizer}`"))?
+                    .clone();
+                let ed = backends
+                    .get(editor)
+                    .ok_or_else(|| anyhow!("DualStage `{name}` references unknown editor `{editor}`"))?
+                    .clone();
+                backends.insert(name.clone(), Arc::new(DualStageBackend::new(name.clone(), loc, ed)));
+            }
         }
         if !backends.contains_key(&config.active_backend) {
             return Err(anyhow!(
@@ -216,6 +279,8 @@ mod tests {
         let mut reg = BackendRegistry::from_config(&cfg).unwrap();
         assert_eq!(reg.active_name(), "ollama-qwen");
         assert!(reg.list().contains(&"copilot-sdk".to_owned()));
+        assert!(reg.list().contains(&"gemini-flash".to_owned()));
+        assert!(reg.list().contains(&"claude-sonnet".to_owned()));
         assert!(reg.list().contains(&"openai".to_owned()));
         assert!(reg.list().contains(&"llamacpp".to_owned()));
 

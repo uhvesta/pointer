@@ -105,6 +105,8 @@ fn build_realistic_config(neon_base_url: String) -> PointerConfig {
                 speculative_edits: true,
                 timeout_ms: 5_000,
                 temperature: 0.0,
+                reasoning_effort: Some("minimal".to_owned()),
+                prompt_cache_key: Some("pointer-e2e".to_owned()),
             }),
         ],
     }
@@ -347,4 +349,147 @@ fn ux_e2e_pointerd_binary_stdio_protocol_with_real_copilot_sim() {
     assert_eq!(shut["result"]["ok"], true);
     let _ = child.wait();
     let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ux_e2e_partial_accept_word_and_zero_ms_prefetched_jump() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+
+    // 1. Word-by-word partial acceptance (Alt+Right / <C-Right> UX)
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/calc.rs",
+        "language_id": "rust",
+        "text": "fn run(items: &[i32]) {\n    let total = comp\n}\n",
+        "version": 1
+    }));
+    let pred = rpc(&state, "pointer/predict", json!({
+        "uri": "src/calc.rs",
+        "position": { "line": 1, "column": 20 },
+        "trigger": "explicit"
+    }));
+    let pred_id = pred["id"].as_str().unwrap().to_owned();
+
+    let partial = rpc(&state, "pointer/partialAccept", json!({
+        "id": pred_id,
+        "granularity": "word"
+    }));
+    assert_eq!(partial["accepted_edit"]["new_text"], "ute_total");
+    assert_eq!(partial["remaining_prediction"]["action"]["edits"][0]["new_text"], "(items);");
+
+    // 2. Speculative Prefetch: prefetch target edit in form.rs before user even jumps!
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/types.rs", "language_id": "rust",
+        "text": "pub struct ButtonProps {\n    pub label: String,\n}\n", "version": 1
+    }));
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/button.rs", "language_id": "rust",
+        "text": "use crate::types::ButtonProps;\n\npub fn save_button() -> ButtonProps {\n    ButtonProps {\n        label: \"Save\".into(),\n    }\n}\n", "version": 1
+    }));
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/form.rs", "language_id": "rust",
+        "text": "use crate::types::ButtonProps;\n\npub fn cancel_button() -> ButtonProps {\n    ButtonProps {\n        label: \"Cancel\".into(),\n    }\n}\n", "version": 1
+    }));
+    rpc(&state, "pointer/didChange", json!({
+        "uri": "src/types.rs",
+        "text": "pub struct ButtonProps {\n    pub label: String,\n    pub aria_label: String,\n}\n", "version": 2
+    }));
+    let diag = Diagnostic {
+        range: Range::new(Position::new(3, 4), Position::new(3, 15)),
+        severity: DiagnosticSeverity::Error,
+        message: "missing field `aria_label` in initializer of `ButtonProps`".into(),
+        code: Some("E0063".into()),
+    };
+    rpc(&state, "pointer/didUpdateDiagnostics", json!({ "uri": "src/form.rs", "diagnostics": [diag] }));
+
+    // Predict edit in button.rs (which carries next_jump -> form.rs)
+    let p_btn = rpc(&state, "pointer/predict", json!({
+        "uri": "src/button.rs",
+        "position": { "line": 3, "column": 4 },
+        "trigger": "explicit"
+    }));
+    assert_eq!(p_btn["action"]["next_jump"]["uri"], "src/form.rs");
+
+    // Prefetch form.rs edit in background BEFORE the user presses Tab to jump!
+    let pf = rpc(&state, "pointer/prefetch", json!({}));
+    assert_eq!(pf["prefetched"], true);
+
+    // Now user lands in src/form.rs -> edit appears in 0 ms from prefetch cache!
+    let t0 = Instant::now();
+    let p_form = rpc(&state, "pointer/predict", json!({
+        "uri": "src/form.rs",
+        "position": { "line": 3, "column": 4 },
+        "trigger": "automatic"
+    }));
+    assert_eq!(p_form["from_cache"], true);
+    assert_eq!(p_form["latency_ms"], 0);
+    assert!(t0.elapsed().as_millis() < 15);
+    assert_eq!(p_form["action"]["kind"], "edit");
+}
+
+#[test]
+fn ux_e2e_live_tuning_and_trajectory_export_over_rpc() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+
+    // Live tune confidence threshold & editable window
+    let tuned = rpc(&state, "pointer/configure", json!({
+        "confidence_threshold": 0.42,
+        "learning_rate": 0.15,
+        "editable_lines_above": 16,
+        "history_hunks": 4
+    }));
+    assert!((tuned["confidence_threshold"].as_f64().unwrap() - 0.42).abs() < 0.001);
+    assert!((tuned["learning_rate"].as_f64().unwrap() - 0.15).abs() < 0.001);
+
+    // Record a prediction + acceptance, then export trajectories via RPC
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/calc.rs", "language_id": "rust",
+        "text": "fn run(items: &[i32]) {\n    let total = comp\n}\n", "version": 1
+    }));
+    let pred = rpc(&state, "pointer/predict", json!({
+        "uri": "src/calc.rs", "position": { "line": 1, "column": 20 }, "trigger": "explicit"
+    }));
+    rpc(&state, "pointer/feedback", json!({ "id": pred["id"], "outcome": "accepted" }));
+
+    let out_path = std::env::temp_dir().join(format!("pointer-rpc-traj-{}.jsonl", std::process::id()));
+    let exp = rpc(&state, "pointer/exportTrajectories", json!({ "path": out_path.to_str().unwrap() }));
+    assert_eq!(exp["exported"], 1);
+    assert!(out_path.exists());
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn ux_e2e_dual_stage_decoupled_localizer_and_editor() {
+    use pointer_backends::{DualStageBackend, MockBackend};
+    use pointer_core::{EngineConfig, PointerEngine};
+
+    let fast_localizer = Arc::new(MockBackend::new(
+        "fast-loc",
+        PromptFormat::StructuredJson,
+        r#"{"action":"edit_here"}"#,
+    ));
+    let strong_editor = Arc::new(MockBackend::new(
+        "strong-edit",
+        PromptFormat::StructuredJson,
+        r#"{"action":"edit","rewritten_region":"let x = compute_value(42);","next_jump":null}"#,
+    ));
+
+    let dual = Arc::new(DualStageBackend::new("dual-fast-strong", fast_localizer.clone(), strong_editor));
+    let mut engine = PointerEngine::new(dual, EngineConfig::default());
+    engine.did_open("a.rs".into(), "rust".into(), "let x = comp", 1);
+
+    // When localizer says `keep`, heavy editor is bypassed!
+    fast_localizer.enqueue(r#"{"action":"keep"}"#);
+    let kept = engine.predict("a.rs", Position::new(0, 12), TriggerKind::Explicit).unwrap();
+    assert!(matches!(kept.action, PredictionAction::Keep));
+    assert!(kept.backend.contains("fast-loc"));
+
+    // When localizer says `edit_here`, strong editor generates the edit!
+    fast_localizer.enqueue(r#"{"action":"edit_here"}"#);
+    let edited = engine.predict("a.rs", Position::new(0, 12), TriggerKind::Explicit).unwrap();
+    assert!(matches!(edited.action, PredictionAction::Edit { .. }));
+    assert!(edited.backend.contains("strong-edit"));
 }

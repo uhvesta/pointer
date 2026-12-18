@@ -176,6 +176,25 @@ impl OnlineCalibrator {
             self.accepted_count as f32 / total as f32
         }
     }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let cal: Self = serde_json::from_str(&raw)?;
+        Ok(cal)
+    }
 }
 
 fn sigmoid(z: f32) -> f32 {

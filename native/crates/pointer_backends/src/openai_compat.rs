@@ -32,6 +32,12 @@ pub struct OpenAiCompatConfig {
     pub timeout_ms: u64,
     #[serde(default)]
     pub temperature: f32,
+    /// Optional reasoning effort (`"none"`, `"minimal"`, `"low"`) for GPT-5 / o-series models.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Optional deterministic prefix cache routing key for OpenAI / Fireworks / vLLM.
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
 }
 
 fn default_prompt_format() -> PromptFormat {
@@ -103,6 +109,12 @@ impl PredictionBackend for OpenAiCompatBackend {
 
         if !prompt.stop.is_empty() {
             body["stop"] = json!(prompt.stop);
+        }
+        if let Some(effort) = &self.config.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if let Some(cache_key) = &self.config.prompt_cache_key {
+            body["prompt_cache_key"] = json!(cache_key);
         }
 
         // Speculative Edits / Predicted Outputs (OpenAI, Fireworks, vLLM, llama.cpp).
