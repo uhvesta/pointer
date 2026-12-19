@@ -63,6 +63,9 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
   const docs = new Map();
   const diagnostics = new Map();
   const commands = new Map();
+  const contextKeys = new Map();
+  let lastDecorations = [];
+  let nextQuickPickChoice = null;
   let inlineProvider = null;
 
   function makeDoc(uriPath, languageId, text) {
@@ -89,6 +92,11 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
     const editor = {
       document: doc,
       selection: new Selection(new Position(0, 0), new Position(0, 0)),
+      _decorations: [],
+      setDecorations(_type, list) {
+        this._decorations = list;
+        lastDecorations = list;
+      },
       async edit(callback) {
         const edits = [];
         callback({
@@ -143,6 +151,12 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
       createStatusBarItem() {
         return { text: "", tooltip: "", visible: false, show() { this.visible = true; }, dispose() {} };
       },
+      createTextEditorDecorationType(opts) {
+        return { opts, dispose() {} };
+      },
+      async showQuickPick(items) {
+        return nextQuickPickChoice ?? items[0];
+      },
       async showTextDocument(doc) {
         activeEditor = makeEditor(doc);
         return activeEditor;
@@ -164,6 +178,10 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
         return { dispose: () => {} };
       },
       executeCommand(name, ...args) {
+        if (name === "setContext") {
+          contextKeys.set(args[0], args[1]);
+          return true;
+        }
         const fn = commands.get(name);
         if (!fn) throw new Error(`command not found: ${name}`);
         return fn(...args);
@@ -179,6 +197,20 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
     _setDiagnostics(uriPath, list) {
       diagnostics.set(uriPath, list);
       onDidDiags.fire({ uris: [{ fsPath: uriPath }] });
+    },
+    _openNewDoc(uriPath, languageId, text) {
+      const doc = makeDoc(uriPath, languageId, text);
+      onDidOpen.fire(doc);
+      return doc;
+    },
+    _getContextKey(key) {
+      return contextKeys.get(key);
+    },
+    _getLastDecorations() {
+      return lastDecorations;
+    },
+    _setNextQuickPick(val) {
+      nextQuickPickChoice = val;
     },
     _getInlineProvider() {
       return inlineProvider;
@@ -245,6 +277,8 @@ export async function runVscodeUxSuite({ daemonPath, configPath }) {
       handle.getStatusBarText().includes("Tab -> src/button.rs:4"),
       `expected jump status bar hint, got: ${handle.getStatusBarText()}`
     );
+    const jumpDecosSnapshot = vscode._getLastDecorations();
+    const jumpHasContextSnapshot = vscode._getContextKey("pointer.hasJumpOrMultiEdit");
     scenarios.push({ name: "vscode_status_bar_cross_file_jump_hint", passed: true });
 
     // 3. User hits Tab (`pointer.acceptOrJump`) -> VS Code opens src/button.rs at line 4 & predicts edit!
@@ -268,6 +302,7 @@ export async function runVscodeUxSuite({ daemonPath, configPath }) {
     // 5. User hits Tab -> opens src/form.rs -> hits Tab -> applies aria_label!
     await vscode.commands.executeCommand("pointer.acceptOrJump");
     assert.equal(vscode.window.activeTextEditor.document.uri.fsPath, "src/form.rs");
+    vscode._setDiagnostics("src/form.rs", []);
     await vscode.commands.executeCommand("pointer.acceptOrJump");
     assert.ok(
       vscode.window.activeTextEditor.document.getText().includes('aria_label: "Cancel Action".into()')
@@ -300,6 +335,71 @@ export async function runVscodeUxSuite({ daemonPath, configPath }) {
     assert.equal(handle.getActivePrediction().from_cache, true);
     assert.equal(handle.getActivePrediction().latency_ms, 0);
     scenarios.push({ name: "vscode_zero_latency_forward_stability", passed: true });
+
+    // 7. Context keys & in-editor jump decorations
+    assert.equal(vscode._getContextKey("pointer.hasPrediction"), true);
+    assert.equal(jumpHasContextSnapshot, true);
+    assert.ok(
+      jumpDecosSnapshot?.[0]?.renderOptions?.after?.contentText?.includes("Tab -> src/button.rs:4"),
+      `expected jump decoration text, got: ${JSON.stringify(jumpDecosSnapshot)}`
+    );
+    await vscode.commands.executeCommand("pointer.dismiss");
+    assert.equal(vscode._getContextKey("pointer.hasPrediction"), false);
+    assert.equal(vscode._getContextKey("pointer.hasJumpOrMultiEdit"), false);
+    scenarios.push({ name: "vscode_context_keys_and_jump_decorations", passed: true });
+
+    // 8. Command Palette QuickPick switchBackend (no args) + doctor health check
+    vscode._setNextQuickPick("copilot-sdk");
+    const qpRes = await vscode.commands.executeCommand("pointer.switchBackend");
+    assert.equal(qpRes.active_backend, "copilot-sdk");
+    assert.ok(handle.getStatusBarText().includes("copilot-sdk"));
+    const doctorRes = await vscode.commands.executeCommand("pointer.doctor");
+    assert.equal(doctorRes.backends.length, 2);
+    scenarios.push({ name: "vscode_quickpick_switch_backend_and_doctor", passed: true });
+
+    // 9. Multi-hunk surgical rename accepted via InlineCompletionItem + pointer._didAcceptInline
+    const userV1 =
+      'function getUser(userId: string) {\n  const cached = cache.get(userId);\n  const url = "/users/";\n  return cached ?? fetch(userId);\n}\n';
+    const userV2 =
+      'function getUser(accountId: string) {\n  const cached = cache.get(userId);\n  const url = "/users/";\n  return cached ?? fetch(userId);\n}\n';
+    const userDoc = vscode._openNewDoc("src/user.ts", "typescript", userV1);
+    await vscode.window.showTextDocument(userDoc);
+    vscode._setDocText("src/user.ts", userV2);
+    const renameInline = await provider.provideInlineCompletionItems(userDoc, new Position(0, 26), {
+      triggerKind: 0,
+    });
+    assert.equal(renameInline.items.length, 1);
+    const renameItem = renameInline.items[0];
+    assert.equal(renameItem.command.command, "pointer._didAcceptInline");
+    assert.equal(renameItem.command.arguments[1].length, 1, "expected 1 secondary hunk in extraEdits");
+    await vscode.window.activeTextEditor.edit((eb) => eb.replace(renameItem.range, renameItem.insertText));
+    await vscode.commands.executeCommand(renameItem.command.command, ...renameItem.command.arguments);
+    const userLines = userDoc.getText().split("\n");
+    assert.equal(userLines[1], "  const cached = cache.get(accountId);");
+    assert.equal(userLines[2], '  const url = "/users/";');
+    assert.equal(userLines[3], "  return cached ?? fetch(accountId);");
+    scenarios.push({ name: "vscode_multi_hunk_inline_accept", passed: true });
+
+    // 10. Partial acceptance: word-by-word and line-by-line
+    const partialDoc = vscode._openNewDoc(
+      "src/partial.rs",
+      "rust",
+      "fn run(items: &[i32]) {\n    let total = comp\n}\n"
+    );
+    const partialEditor = await vscode.window.showTextDocument(partialDoc);
+    partialEditor.selection = new Selection(new Position(1, 20), new Position(1, 20));
+    await vscode.commands.executeCommand("pointer.trigger");
+    await vscode.commands.executeCommand("pointer.acceptWord");
+    assert.ok(
+      partialDoc.getText().includes("let total = compute_total"),
+      `expected partial word text, got: ${partialDoc.getText()}`
+    );
+    await vscode.commands.executeCommand("pointer.acceptLine");
+    assert.ok(
+      partialDoc.getText().includes("let total = compute_total(items);"),
+      `expected full line text after acceptLine, got: ${partialDoc.getText()}`
+    );
+    scenarios.push({ name: "vscode_partial_accept_word_and_line", passed: true });
 
     return { editor: "vscode", scenarios };
   } finally {

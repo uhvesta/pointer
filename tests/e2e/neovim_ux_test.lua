@@ -157,6 +157,7 @@ record("nvim_tab_chain_jumped_to_form_rs", cur_file2 == "src/form.rs", { file = 
 
 -- Wait for edit in form.rs and accept with Tab!
 wait_for(function() return pointer.has_prediction() end, 4000, "edit prediction in form.rs")
+vim.diagnostic.reset(diag_ns, form_buf)
 assert(pointer.accept_or_jump(), "expected Tab to accept edit in form.rs")
 local form_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 local flow_ms = math.floor(((vim.uv or vim.loop).hrtime() - t0) / 1e6)
@@ -207,6 +208,126 @@ record("nvim_zero_latency_forward_stability", spec_pred and spec_pred.from_cache
   latency_ms = spec_pred and spec_pred.latency_ms,
   remaining = spec_pred and spec_pred.action.edits[1].new_text,
 })
+
+-- Switch back to Copilot SDK for power-user Scenarios 9-12
+vim.cmd("PointerBackend copilot-sdk")
+vim.wait(100)
+
+-- === Scenario 9: Multi-hunk surgical rename (line 3 untouched) ===
+local user_v1 = {
+  "function getUser(userId: string) {",
+  "  const cached = cache.get(userId);",
+  '  const url = "/users/";',
+  "  return cached ?? fetch(userId);",
+  "}",
+}
+vim.fn.writefile(user_v1, work_dir .. "/src/user.ts")
+vim.cmd.edit("src/user.ts")
+local user_buf = vim.api.nvim_get_current_buf()
+vim.wait(60)
+local user_v2 = {
+  "function getUser(accountId: string) {",
+  "  const cached = cache.get(userId);",
+  '  const url = "/users/";',
+  "  return cached ?? fetch(userId);",
+  "}",
+}
+vim.api.nvim_buf_set_lines(user_buf, 0, -1, false, user_v2)
+vim.api.nvim_win_set_cursor(0, { 1, 26 })
+vim.bo[user_buf].filetype = "typescript"
+vim.api.nvim_exec_autocmds("TextChanged", { buffer = user_buf })
+vim.wait(60)
+pointer.trigger("automatic")
+wait_for(function() return pointer.has_prediction() end, 4000, "multi-hunk rename prediction")
+local rename_marks = ns_extmarks(user_buf)
+local rename_mark_count = #rename_marks
+assert(pointer.accept_or_jump(), "expected Tab to apply multi-hunk rename")
+local user_after = vim.api.nvim_buf_get_lines(user_buf, 0, -1, false)
+record(
+  "nvim_multi_hunk_surgical_rename",
+  rename_mark_count == 2
+    and user_after[2] == "  const cached = cache.get(accountId);"
+    and user_after[3] == '  const url = "/users/";'
+    and user_after[4] == "  return cached ?? fetch(accountId);",
+  { marks = rename_mark_count, lines = user_after }
+)
+
+-- === Scenario 10: UTF-8 multibyte inline completion (emoji prefix) ===
+local utf8_lines = {
+  "fn demo(items: &[i32]) {",
+  "    /* 🚀✨ */ let total = comp",
+  "}",
+}
+vim.fn.writefile(utf8_lines, work_dir .. "/src/utf8.rs")
+vim.cmd.edit("src/utf8.rs")
+local utf8_buf = vim.api.nvim_get_current_buf()
+local utf8_line2 = vim.api.nvim_buf_get_lines(utf8_buf, 1, 2, false)[1]
+vim.api.nvim_win_set_cursor(0, { 2, #utf8_line2 })
+vim.wait(60)
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "utf8 inline completion")
+assert(pointer.accept_or_jump(), "expected Tab to apply UTF-8 inline completion")
+local utf8_after = vim.api.nvim_buf_get_lines(utf8_buf, 1, 2, false)[1]
+record(
+  "nvim_utf8_multibyte_inline_completion",
+  utf8_after == "    /* 🚀✨ */ let total = compute_total(items);",
+  { line = utf8_after }
+)
+
+-- === Scenario 11: Word-by-word partial acceptance ===
+local partial_lines = {
+  "fn run(items: &[i32]) {",
+  "    let total = comp",
+  "}",
+}
+vim.fn.writefile(partial_lines, work_dir .. "/src/partial.rs")
+vim.cmd.edit("src/partial.rs")
+local partial_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_win_set_cursor(0, { 2, 20 })
+vim.wait(60)
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "partial accept prediction")
+assert(pointer.accept_partial("word"), "expected partial word accept")
+wait_for(function()
+  local cur = vim.api.nvim_buf_get_lines(partial_buf, 1, 2, false)[1]
+  return cur == "    let total = compute_total"
+end, 2000, "partial word applied to buffer")
+vim.wait(40)
+local partial_line2 = vim.api.nvim_buf_get_lines(partial_buf, 1, 2, false)[1]
+local has_rem = pointer.has_prediction()
+local rem_marks = ns_extmarks(partial_buf)
+local rem_ghost = rem_marks[1] and rem_marks[1][4] and rem_marks[1][4].virt_text and rem_marks[1][4].virt_text[1][1] or ""
+record(
+  "nvim_partial_accept_word_by_word",
+  partial_line2 == "    let total = compute_total" and has_rem and rem_ghost == "(items);",
+  { line = partial_line2, remaining_ghost = rem_ghost }
+)
+
+-- === Scenario 12: Yank / clipboard intent + statusline ===
+rpc.notify("pointer/didYank", {
+  uri = "src/api.rs",
+  text = "pub struct ApiUser {\n    pub id: u64,\n    pub email: String,\n}",
+})
+local dto_lines = {
+  "pub fn to_dto(u: ApiUser) -> UserDto {",
+  "    UserDto { }",
+  "}",
+}
+vim.fn.writefile(dto_lines, work_dir .. "/src/dto.rs")
+vim.cmd.edit("src/dto.rs")
+local dto_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_win_set_cursor(0, { 2, 14 })
+vim.wait(60)
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "yank intent prediction")
+assert(pointer.accept_or_jump(), "expected Tab to apply yank intent completion")
+local dto_after = table.concat(vim.api.nvim_buf_get_lines(dto_buf, 0, -1, false), "\n")
+local status_str = pointer.statusline()
+record(
+  "nvim_yank_clipboard_intent_and_statusline",
+  dto_after:find("id: u.id, email: u.email", 1, true) ~= nil and status_str:find("copilot-sdk", 1, true) ~= nil,
+  { content = dto_after, statusline = status_str }
+)
 
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")

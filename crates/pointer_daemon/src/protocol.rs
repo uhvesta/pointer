@@ -1,20 +1,30 @@
-//! JSON-RPC 2.0 protocol handler for `pointerd`.
+//! JSON-RPC 2.0 protocol handler and non-blocking latest-wins connection loop for `pointerd`.
 //!
-//! Supports both LSP-style `Content-Length` framing and line-delimited JSON-RPC,
-//! making integration trivial from Neovim, Emacs, Helix, or custom editor plugins.
+//! Key UX guarantees:
+//! - Supports both LSP-style `Content-Length` framing and newline-delimited JSON-RPC.
+//! - Runs slow LLM/SDK calls on a dedicated worker thread **without holding the `DaemonState` mutex**,
+//!   so `didChange`, `didMoveCursor`, `didYank`, `status`, `partialAccept`, and `feedback` respond in <1ms.
+//! - Uses latest-wins single-flight draining: if a burst of automatic predictions queues up while an
+//!   LLM request is running, superseded automatic requests return `Keep` immediately and only the
+//!   newest state is sent to the model.
+//! - Automatically prefetches `next_jump` targets in the background when idle.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::{
     Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position,
-    TriggerKind, TuningPatch,
+    PreparedPrediction, TriggerKind, TuningPatch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::doctor::run_doctor;
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -68,8 +78,11 @@ impl RpcResponse {
 
 /// Shared daemon state (allows multiple Unix socket connections to share one warm workspace).
 pub struct DaemonState {
+    pub config: PointerConfig,
     pub engine: PointerEngine,
     pub registry: BackendRegistry,
+    pub calibrator_path: Option<PathBuf>,
+    pub feedback_since_save: usize,
     pub shutdown: bool,
 }
 
@@ -78,10 +91,22 @@ impl DaemonState {
         let registry = BackendRegistry::from_config(config)?;
         let engine = PointerEngine::new(registry.active(), EngineConfig::default());
         Ok(Self {
+            config: config.clone(),
             engine,
             registry,
+            calibrator_path: None,
+            feedback_since_save: 0,
             shutdown: false,
         })
+    }
+
+    fn maybe_save_calibrator(&mut self, force: bool) {
+        if let Some(path) = self.calibrator_path.clone()
+            && (force || self.feedback_since_save >= 25)
+        {
+            let _ = self.engine.save_calibrator(&path);
+            self.feedback_since_save = 0;
+        }
     }
 }
 
@@ -157,7 +182,230 @@ pub fn write_response<W: Write>(writer: &mut W, resp: &RpcResponse, framing: Fra
     Ok(())
 }
 
-/// Dispatch a single JSON-RPC request against `state`.
+struct PredictJob {
+    id: Value,
+    framing: Framing,
+    ticket: u64,
+    trigger: TriggerKind,
+    prepared: PreparedPrediction,
+}
+
+fn write_shared<W: Write>(writer: &Arc<Mutex<W>>, resp: &RpcResponse, framing: Framing) {
+    if let Ok(mut w) = writer.lock() {
+        let _ = write_response(&mut *w, resp, framing);
+    }
+}
+
+fn rpc_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Serve a single editor connection with a non-blocking reader thread and a dedicated
+/// latest-wins prediction worker thread (plus idle auto-prefetch).
+pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    state: Arc<Mutex<DaemonState>>,
+) -> Result<()> {
+    let writer = Arc::new(Mutex::new(writer));
+    let latest_ticket = Arc::new(AtomicU64::new(0));
+    let cancelled_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let conn_shutdown = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<PredictJob>();
+
+    let worker_state = Arc::clone(&state);
+    let worker_writer = Arc::clone(&writer);
+    let worker_latest = Arc::clone(&latest_ticket);
+    let worker_cancelled = Arc::clone(&cancelled_ids);
+    let worker_shutdown = Arc::clone(&conn_shutdown);
+
+    let worker = std::thread::spawn(move || {
+        while let Ok(first_job) = rx.recv() {
+            if worker_shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            // Latest-wins drain: keep only the newest automatic job in any burst queue.
+            let mut batch = vec![first_job];
+            while let Ok(next) = rx.try_recv() {
+                batch.push(next);
+            }
+            let mut chosen: Option<PredictJob> = None;
+            while let Some(job) = batch.pop() {
+                let id_key = rpc_id_key(&job.id);
+                let is_cancelled = worker_cancelled
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut set| set.remove(&id_key));
+                if is_cancelled {
+                    let keep = worker_state
+                        .lock()
+                        .ok()
+                        .map(|mut g| g.engine.keep_prediction(job.prepared.ctx.document_version, 0));
+                    if let Some(pred) = keep
+                        && let Ok(val) = serde_json::to_value(pred)
+                    {
+                        write_shared(&worker_writer, &RpcResponse::ok(job.id, val), job.framing);
+                    }
+                    continue;
+                }
+                if chosen.is_none()
+                    || (matches!(job.trigger, TriggerKind::Explicit)
+                        && !chosen.as_ref().is_some_and(|c| matches!(c.trigger, TriggerKind::Explicit)))
+                {
+                    if let Some(prev) = chosen.replace(job) {
+                        let keep = worker_state
+                            .lock()
+                            .ok()
+                            .map(|mut g| g.engine.keep_prediction(prev.prepared.ctx.document_version, 0));
+                        if let Some(pred) = keep
+                            && let Ok(val) = serde_json::to_value(pred)
+                        {
+                            write_shared(&worker_writer, &RpcResponse::ok(prev.id, val), prev.framing);
+                        }
+                    }
+                } else {
+                    let keep = worker_state
+                        .lock()
+                        .ok()
+                        .map(|mut g| g.engine.keep_prediction(job.prepared.ctx.document_version, 0));
+                    if let Some(pred) = keep
+                        && let Ok(val) = serde_json::to_value(pred)
+                    {
+                        write_shared(&worker_writer, &RpcResponse::ok(job.id, val), job.framing);
+                    }
+                }
+            }
+
+            let Some(job) = chosen else { continue };
+            if worker_shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+
+            // Execute backend HTTP/SDK call **without holding DaemonState mutex**!
+            let exec_res = job.prepared.execute();
+            let mut prefetch_job = None;
+
+            let resp = match exec_res {
+                Ok((completion, elapsed_ms)) => {
+                    let mut guard = worker_state.lock().expect("daemon mutex");
+                    let pred = guard.engine.finalize_prediction(job.prepared, completion, elapsed_ms);
+                    if guard.engine.enable_prefetch() {
+                        prefetch_job = guard.engine.prepare_prefetch();
+                    }
+                    match serde_json::to_value(pred) {
+                        Ok(val) => RpcResponse::ok(job.id, val),
+                        Err(e) => RpcResponse::err(job.id, -32000, e.to_string()),
+                    }
+                }
+                Err(err) => RpcResponse::err(job.id, -32000, err.to_string()),
+            };
+            write_shared(&worker_writer, &resp, job.framing);
+
+            // Speculative idle auto-prefetch of `next_jump` target (lock-free execution).
+            if let Some((target, pf_prep)) = prefetch_job
+                && !worker_shutdown.load(Ordering::SeqCst)
+                && worker_latest.load(Ordering::SeqCst) == job.ticket
+                && let Ok((pf_completion, _)) = pf_prep.execute()
+                && worker_latest.load(Ordering::SeqCst) == job.ticket
+            {
+                let mut guard = worker_state.lock().expect("daemon mutex");
+                guard.engine.finalize_prefetch(target, pf_prep, pf_completion);
+            }
+        }
+    });
+
+    while let Some((req, framing)) = read_message(&mut reader)? {
+        if req.method == "$/cancelRequest" {
+            if let Some(cancel_id) = req.params.get("id")
+                && let Ok(mut set) = cancelled_ids.lock()
+            {
+                set.insert(rpc_id_key(cancel_id));
+            }
+            continue;
+        }
+
+        if req.method == "pointer/predict" {
+            let Some(id) = req.id else { continue };
+            let uri = match req_str(&req.params, "uri") {
+                Ok(u) => u,
+                Err(e) => {
+                    write_shared(&writer, &RpcResponse::err(id, -32000, e.to_string()), framing);
+                    continue;
+                }
+            };
+            let pos: Position = match serde_json::from_value(req.params["position"].clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_shared(&writer, &RpcResponse::err(id, -32000, e.to_string()), framing);
+                    continue;
+                }
+            };
+            let trigger: TriggerKind = if req.params["trigger"].is_null() {
+                TriggerKind::Automatic
+            } else {
+                match serde_json::from_value(req.params["trigger"].clone()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        write_shared(&writer, &RpcResponse::err(id, -32000, e.to_string()), framing);
+                        continue;
+                    }
+                }
+            };
+
+            let fast_or_prep = {
+                let mut guard = state.lock().expect("daemon mutex");
+                // Keep cursor fresh for post-hoc in-flight rebasing!
+                guard.engine.did_move_cursor(&uri, pos);
+                if let Some(hit) = guard.engine.try_fast_predict(&uri, pos, trigger) {
+                    Ok(Some((Some(hit), None)))
+                } else if let Some(prepared) = guard.engine.prepare_prediction(&uri, pos, trigger) {
+                    Ok(Some((None, Some(prepared))))
+                } else {
+                    let keep = guard.engine.keep_prediction(0, 0);
+                    Ok::<_, anyhow::Error>(Some((Some(keep), None)))
+                }
+            };
+
+            match fast_or_prep {
+                Ok(Some((Some(immediate), None))) => {
+                    let val = serde_json::to_value(immediate)?;
+                    write_shared(&writer, &RpcResponse::ok(id, val), framing);
+                }
+                Ok(Some((None, Some(prepared)))) => {
+                    let ticket = latest_ticket.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = tx.send(PredictJob {
+                        id,
+                        framing,
+                        ticket,
+                        trigger,
+                        prepared,
+                    });
+                }
+                Err(e) => write_shared(&writer, &RpcResponse::err(id, -32000, e.to_string()), framing),
+                _ => {}
+            }
+            continue;
+        }
+
+        let is_shutdown = req.method == "pointer/shutdown";
+        if let Some(resp) = handle_request(&state, req) {
+            write_shared(&writer, &resp, framing);
+        }
+        if is_shutdown || state.lock().expect("daemon mutex").shutdown {
+            conn_shutdown.store(true, Ordering::SeqCst);
+            break;
+        }
+    }
+
+    drop(tx);
+    let _ = worker.join();
+    Ok(())
+}
+
+/// Dispatch a single JSON-RPC request synchronously against `state`.
 /// Returns `None` for notifications (requests without an `id`).
 pub fn handle_request(state: &Arc<Mutex<DaemonState>>, req: RpcRequest) -> Option<RpcResponse> {
     let id = req.id.clone();
@@ -178,17 +426,24 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 let reg = BackendRegistry::from_config(&cfg)?;
                 guard.engine.set_backend(reg.active());
                 guard.registry = reg;
+                guard.config = cfg;
             } else if let Some(root) = params["workspace_root"].as_str() {
-                let cfg = PointerConfig::load_default(Some(Path::new(root)));
-                let reg = BackendRegistry::from_config(&cfg)?;
-                guard.engine.set_backend(reg.active());
-                guard.registry = reg;
+                let local_cfg = Path::new(root).join(".pointer.json");
+                if local_cfg.exists() {
+                    let cfg = PointerConfig::load_from_path(&local_cfg)?;
+                    let reg = BackendRegistry::from_config(&cfg)?;
+                    guard.engine.set_backend(reg.active());
+                    guard.registry = reg;
+                    guard.config = cfg;
+                }
             }
             if let Some(root) = params["workspace_root"].as_str() {
                 guard.engine.index_workspace(Path::new(root));
             }
             if let Some(cal_path) = params["calibrator_path"].as_str() {
-                let _ = guard.engine.load_calibrator(Path::new(cal_path));
+                let path = PathBuf::from(cal_path);
+                let _ = guard.engine.load_calibrator(&path);
+                guard.calibrator_path = Some(path);
             }
             if let Some(backend_name) = params["backend"].as_str() {
                 let b = guard.registry.switch(backend_name)?;
@@ -214,6 +469,9 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             let text = params["text"].as_str().unwrap_or_default();
             let version = params["version"].as_u64().unwrap_or(1);
             guard.engine.did_change(&uri, text, version);
+            if let Ok(pos) = serde_json::from_value::<Position>(params["cursor"].clone()) {
+                guard.engine.did_move_cursor(&uri, pos);
+            }
             Ok(json!({ "ok": true }))
         }
         "pointer/didClose" => {
@@ -232,6 +490,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             let start_line = params["start_line"].as_u64().unwrap_or(0) as usize;
             let end_line = params["end_line"].as_u64().unwrap_or(start_line as u64 + 30) as usize;
             guard.engine.did_view(&uri, start_line, end_line);
+            Ok(json!({ "ok": true }))
+        }
+        "pointer/didYank" => {
+            let uri = req_str(&params, "uri")?;
+            let text = params["text"].as_str().unwrap_or_default();
+            guard.engine.did_yank(&uri, text);
             Ok(json!({ "ok": true }))
         }
         "pointer/didUpdateDiagnostics" => {
@@ -277,6 +541,8 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             let id = req_str(&params, "id")?;
             let outcome: FeedbackOutcome = serde_json::from_value(params["outcome"].clone())?;
             guard.engine.record_feedback(&id, outcome);
+            guard.feedback_since_save += 1;
+            guard.maybe_save_calibrator(false);
             Ok(json!({ "ok": true }))
         }
         "pointer/configure" => {
@@ -286,6 +552,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
         }
         "pointer/resetCalibrator" => {
             guard.engine.reset_calibrator();
+            guard.maybe_save_calibrator(true);
             Ok(serde_json::to_value(guard.engine.status())?)
         }
         "pointer/exportTrajectories" => {
@@ -311,6 +578,13 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 "available_backends": guard.registry.list(),
             }))
         }
+        "pointer/doctor" => {
+            let report = run_doctor(&guard.config, guard.registry.active_name());
+            Ok(json!({
+                "active_backend": guard.registry.active_name(),
+                "backends": report,
+            }))
+        }
         "pointer/status" => {
             let status = guard.engine.status();
             Ok(json!({
@@ -319,6 +593,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             }))
         }
         "pointer/shutdown" => {
+            guard.maybe_save_calibrator(true);
             guard.shutdown = true;
             Ok(json!({ "ok": true }))
         }
@@ -352,7 +627,6 @@ mod tests {
         daemon.engine.set_backend(mock);
         let state = Arc::new(Mutex::new(daemon));
 
-        // 1. Open both files
         handle_request(
             &state,
             RpcRequest {
@@ -382,7 +656,6 @@ mod tests {
             },
         );
 
-        // 2. Predict edit in types.rs
         let resp = handle_request(
             &state,
             RpcRequest {
@@ -401,7 +674,6 @@ mod tests {
         assert_eq!(pred["action"]["kind"], "edit");
         let pred_id = pred["id"].as_str().unwrap().to_owned();
 
-        // 3. Accept -> next AfterAccept predict immediately returns the cross-file jump with 0ms latency!
         handle_request(
             &state,
             RpcRequest {

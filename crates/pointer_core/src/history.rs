@@ -73,6 +73,43 @@ impl EditHunk {
         out
     }
 
+    /// Extract identifiers removed by this hunk.
+    pub fn removed_symbols(&self) -> BTreeSet<String> {
+        let old_syms = extract_identifiers(&self.old_lines);
+        let new_syms = extract_identifiers(&self.new_lines);
+        old_syms.difference(&new_syms).cloned().collect()
+    }
+
+    /// Extract identifiers added by this hunk.
+    pub fn added_symbols(&self) -> BTreeSet<String> {
+        let old_syms = extract_identifiers(&self.old_lines);
+        let new_syms = extract_identifiers(&self.new_lines);
+        new_syms.difference(&old_syms).cloned().collect()
+    }
+
+    /// Detect deterministic single-identifier renames `(old_id, new_id)` within paired lines.
+    pub fn detect_renames(&self) -> Vec<(String, String)> {
+        let mut renames = Vec::new();
+        if self.old_lines.len() == self.new_lines.len() {
+            for (old_line, new_line) in self.old_lines.iter().zip(self.new_lines.iter()) {
+                if old_line == new_line {
+                    continue;
+                }
+                let old_syms = extract_identifiers(std::slice::from_ref(old_line));
+                let new_syms = extract_identifiers(std::slice::from_ref(new_line));
+                let removed: Vec<&String> = old_syms.difference(&new_syms).collect();
+                let added: Vec<&String> = new_syms.difference(&old_syms).collect();
+                if removed.len() == 1 && added.len() == 1 && removed[0] != added[0] {
+                    let pair = (removed[0].clone(), added[0].clone());
+                    if !renames.contains(&pair) {
+                        renames.push(pair);
+                    }
+                }
+            }
+        }
+        renames
+    }
+
     /// Extract identifiers that were added, removed, or changed in this hunk.
     /// These drive cross-file intent inference and jump candidate ranking.
     pub fn changed_symbols(&self) -> BTreeSet<String> {
@@ -184,6 +221,58 @@ impl EditHistory {
             symbols.extend(hunk.changed_symbols());
         }
         symbols
+    }
+
+    /// Collect identifiers removed across the last `limit` hunks (stale callers are prime jump targets).
+    pub fn recent_removed_symbols(&self, limit: usize) -> BTreeSet<String> {
+        let mut symbols = BTreeSet::new();
+        for hunk in self.recent_hunks(limit) {
+            symbols.extend(hunk.removed_symbols());
+        }
+        symbols
+    }
+
+    /// Summarize deterministic refactoring intent (renames, added/removed symbols) across recent hunks.
+    pub fn format_refactor_signals(&self, limit: usize) -> String {
+        let mut out = String::new();
+        for hunk in self.recent_hunks(limit) {
+            let renames = hunk.detect_renames();
+            if !renames.is_empty() {
+                for (old_id, new_id) in &renames {
+                    out.push_str(&format!(
+                        "- Renamed identifier `{old_id}` -> `{new_id}` in `{}`\n",
+                        hunk.uri
+                    ));
+                }
+            }
+            let renamed_added: BTreeSet<&str> = renames.iter().map(|(_, n)| n.as_str()).collect();
+            let renamed_removed: BTreeSet<&str> = renames.iter().map(|(o, _)| o.as_str()).collect();
+            let added: Vec<String> = hunk
+                .added_symbols()
+                .into_iter()
+                .filter(|s| !renamed_added.contains(s.as_str()))
+                .collect();
+            let removed: Vec<String> = hunk
+                .removed_symbols()
+                .into_iter()
+                .filter(|s| !renamed_removed.contains(s.as_str()))
+                .collect();
+            if !added.is_empty() {
+                out.push_str(&format!(
+                    "- Added symbol(s) `{}` in `{}`\n",
+                    added.join("`, `"),
+                    hunk.uri
+                ));
+            }
+            if !removed.is_empty() {
+                out.push_str(&format!(
+                    "- Removed symbol(s) `{}` in `{}`\n",
+                    removed.join("`, `"),
+                    hunk.uri
+                ));
+            }
+        }
+        out
     }
 
     /// Format the last `limit` hunks into a single NES-formatted trajectory string.
@@ -416,5 +505,22 @@ mod tests {
         history.record_edit("a.rs", &v0, &v1);
         history.record_edit("a.rs", &v1, &v0);
         assert!(history.recent_hunks(5).is_empty());
+    }
+
+    #[test]
+    fn detects_identifier_renames_and_formats_refactor_signals() {
+        let mut history = EditHistory::default();
+        let v0 = lines("function getUser(userId: string) {\n  return fetch(userId);\n}");
+        let v1 = lines("function getUser(accountId: string) {\n  return fetch(userId);\n}");
+        history.record_edit("src/user.ts", &v0, &v1);
+
+        let hunks = history.recent_hunks(5);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].detect_renames(),
+            vec![("userId".to_owned(), "accountId".to_owned())]
+        );
+        let sig = history.format_refactor_signals(5);
+        assert!(sig.contains("Renamed identifier `userId` -> `accountId` in `src/user.ts`"));
     }
 }

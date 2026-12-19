@@ -98,9 +98,13 @@ impl PredictionBackend for AnthropicBackend {
         let started = Instant::now();
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
 
-        // Split user prompt at `### Active File:` so the cross-file context prefix is cacheable.
+        // Split user prompt at `### Session Signals` so cross-file context, file prefix, and file suffix are all cached.
+        let split_at = prompt
+            .prompt
+            .find("\n### Session Signals\n")
+            .or_else(|| prompt.prompt.find("\n### Active File:"));
         let user_blocks = if self.config.prompt_caching
-            && let Some(split_idx) = prompt.prompt.find("\n### Active File:")
+            && let Some(split_idx) = split_at
         {
             let stable = &prompt.prompt[..split_idx];
             let volatile = &prompt.prompt[split_idx..];

@@ -7,6 +7,15 @@ const SEVERITY_MAP = {
   3: "hint",
 };
 
+function sortEditsDescending(edits) {
+  return [...edits].sort((a, b) => {
+    if (a.range.start.line !== b.range.start.line) {
+      return b.range.start.line - a.range.start.line;
+    }
+    return b.range.start.column - a.range.start.column;
+  });
+}
+
 /**
  * Create the Pointer VS Code controller bound to a `vscode`-compatible API object.
  * Separating `createPointerExtension(vscode)` makes the exact same extension code
@@ -16,6 +25,7 @@ export function createPointerExtension(vscode) {
   let client = null;
   let activePrediction = null;
   let statusBarItem = null;
+  let jumpDecorationType = null;
   const docVersions = new Map();
 
   function uriKey(doc) {
@@ -34,7 +44,60 @@ export function createPointerExtension(vscode) {
     }));
   }
 
+  function setContextKeys(pred) {
+    const hasPrediction = Boolean(pred?.action && pred.action.kind !== "keep");
+    const hasJumpOrMultiEdit = Boolean(
+      pred?.action &&
+        (pred.action.kind === "jump" ||
+          (pred.action.kind === "edit" && Array.isArray(pred.action.edits) && pred.action.edits.length > 1))
+    );
+    try {
+      vscode.commands.executeCommand("setContext", "pointer.hasPrediction", hasPrediction);
+      vscode.commands.executeCommand("setContext", "pointer.hasJumpOrMultiEdit", hasJumpOrMultiEdit);
+    } catch {
+      // Host may not implement `setContext`.
+    }
+  }
+
+  function updateDecoration(pred) {
+    const editor = vscode.window.activeTextEditor;
+    if (!jumpDecorationType || !editor || typeof editor.setDecorations !== "function") return;
+    if (pred?.action?.kind === "jump") {
+      const t = pred.action.target;
+      const line = editor.selection?.active?.line ?? 0;
+      const pos = new vscode.Position(line, 0);
+      editor.setDecorations(jumpDecorationType, [
+        {
+          range: new vscode.Range(pos, pos),
+          renderOptions: {
+            after: {
+              contentText: `  ⇥ Tab -> ${t.uri}:${t.position.line + 1}${t.reason ? ` (${t.reason})` : ""}`,
+            },
+          },
+        },
+      ]);
+    } else if (pred?.action?.kind === "edit" && pred.action.next_jump) {
+      const t = pred.action.next_jump;
+      const line = editor.selection?.active?.line ?? 0;
+      const pos = new vscode.Position(line, 0);
+      editor.setDecorations(jumpDecorationType, [
+        {
+          range: new vscode.Range(pos, pos),
+          renderOptions: {
+            after: {
+              contentText: `  ⇥ next: ${t.uri}:${t.position.line + 1}`,
+            },
+          },
+        },
+      ]);
+    } else {
+      editor.setDecorations(jumpDecorationType, []);
+    }
+  }
+
   function updateJumpHint(pred) {
+    setContextKeys(pred);
+    updateDecoration(pred);
     if (!statusBarItem) return;
     if (pred?.action?.kind === "jump") {
       const t = pred.action.target;
@@ -51,23 +114,56 @@ export function createPointerExtension(vscode) {
     }
   }
 
+  async function applyPartial(granularity) {
+    if (!activePrediction?.id) return null;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return null;
+    const res = await client.request("pointer/partialAccept", {
+      id: activePrediction.id,
+      granularity,
+    });
+    if (!res?.accepted_edit) return null;
+    const e = res.accepted_edit;
+    await editor.edit((eb) => {
+      eb.replace(
+        new vscode.Range(
+          new vscode.Position(e.range.start.line, e.range.start.column),
+          new vscode.Position(e.range.end.line, e.range.end.column)
+        ),
+        e.new_text
+      );
+    });
+    activePrediction = res.remaining_prediction || null;
+    updateJumpHint(activePrediction);
+    return res;
+  }
+
   async function activate(context) {
     const cfg = vscode.workspace.getConfiguration("pointer");
     const daemonPath = cfg.get("daemonPath") || "pointerd";
     const backend = cfg.get("backend") || undefined;
     const configPath = cfg.get("configPath") || undefined;
+    const calibratorPath = cfg.get("calibratorPath") || undefined;
 
     client = new PointerClient(daemonPath, ["--stdio"]);
     client.start();
     const init = await client.request("pointer/initialize", {
       workspace_root: vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath,
       config_path: configPath,
+      calibrator_path: calibratorPath,
       backend,
     });
+
+    if (typeof vscode.window.createTextEditorDecorationType === "function") {
+      jumpDecorationType = vscode.window.createTextEditorDecorationType({
+        after: { margin: "0 0 0 1rem", fontStyle: "italic" },
+      });
+    }
 
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     statusBarItem.text = `$(sparkle) Pointer (${init.active_backend})`;
     statusBarItem.show();
+    setContextKeys(null);
 
     const syncOpen = async (doc) => {
       const uri = uriKey(doc);
@@ -129,7 +225,7 @@ export function createPointerExtension(vscode) {
       })
     );
 
-    // InlineCompletionItemProvider for native VS Code ghost text!
+    // InlineCompletionItemProvider for native VS Code ghost text + multi-hunk follow-up edits!
     const provider = {
       async provideInlineCompletionItems(document, position, inlineContext) {
         const uri = uriKey(document);
@@ -145,20 +241,20 @@ export function createPointerExtension(vscode) {
         if (!pred || pred.action.kind !== "edit" || !pred.action.edits?.length) {
           return { items: [] };
         }
-        const edit = pred.action.edits[0];
+        const [firstEdit, ...extraEdits] = pred.action.edits;
         const range = new vscode.Range(
-          new vscode.Position(edit.range.start.line, edit.range.start.column),
-          new vscode.Position(edit.range.end.line, edit.range.end.column)
+          new vscode.Position(firstEdit.range.start.line, firstEdit.range.start.column),
+          new vscode.Position(firstEdit.range.end.line, firstEdit.range.end.column)
         );
         return {
           items: [
             {
-              insertText: edit.new_text,
+              insertText: firstEdit.new_text,
               range,
               command: {
                 command: "pointer._didAcceptInline",
                 title: "Pointer Accepted",
-                arguments: [pred.id],
+                arguments: [pred.id, extraEdits],
               },
             },
           ],
@@ -171,9 +267,22 @@ export function createPointerExtension(vscode) {
     );
 
     disposables.push(
-      vscode.commands.registerCommand("pointer._didAcceptInline", async (predId) => {
-        await client.request("pointer/feedback", { id: predId, outcome: "accepted" });
+      vscode.commands.registerCommand("pointer._didAcceptInline", async (predId, extraEdits) => {
         const editor = vscode.window.activeTextEditor;
+        if (editor && Array.isArray(extraEdits) && extraEdits.length > 0) {
+          await editor.edit((eb) => {
+            for (const e of sortEditsDescending(extraEdits)) {
+              eb.replace(
+                new vscode.Range(
+                  new vscode.Position(e.range.start.line, e.range.start.column),
+                  new vscode.Position(e.range.end.line, e.range.end.column)
+                ),
+                e.new_text
+              );
+            }
+          });
+        }
+        await client.request("pointer/feedback", { id: predId, outcome: "accepted" });
         if (!editor) return null;
         const pos = editor.selection.active;
         const nextPred = await client.request("pointer/predict", {
@@ -188,16 +297,33 @@ export function createPointerExtension(vscode) {
     );
 
     disposables.push(
+      vscode.commands.registerCommand("pointer.trigger", async () => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) return null;
+        const pos = editor.selection.active;
+        const pred = await client.request("pointer/predict", {
+          uri: uriKey(editor.document),
+          position: { line: pos.line, column: pos.character },
+          trigger: "explicit",
+        });
+        activePrediction = pred;
+        updateJumpHint(pred);
+        return pred;
+      })
+    );
+
+    disposables.push(
       vscode.commands.registerCommand("pointer.acceptOrJump", async () => {
         const pred = activePrediction;
         if (!pred || pred.action.kind === "keep") return null;
         activePrediction = null;
+        updateJumpHint(null);
 
         if (pred.action.kind === "edit") {
           const editor = vscode.window.activeTextEditor;
           if (!editor) return null;
           await editor.edit((editBuilder) => {
-            for (const e of pred.action.edits) {
+            for (const e of sortEditsDescending(pred.action.edits)) {
               const r = new vscode.Range(
                 new vscode.Position(e.range.start.line, e.range.start.column),
                 new vscode.Position(e.range.end.line, e.range.end.column)
@@ -252,7 +378,15 @@ export function createPointerExtension(vscode) {
 
     disposables.push(
       vscode.commands.registerCommand("pointer.switchBackend", async (name) => {
-        const res = await client.request("pointer/switchBackend", { name });
+        let target = name;
+        if (!target && typeof vscode.window.showQuickPick === "function") {
+          const st = await client.request("pointer/status", {});
+          target = await vscode.window.showQuickPick(st.available_backends || [], {
+            placeHolder: `Active: ${st.status?.active_backend || "unknown"} — select Pointer backend`,
+          });
+        }
+        if (!target) return null;
+        const res = await client.request("pointer/switchBackend", { name: target });
         if (statusBarItem) {
           statusBarItem.text = `$(sparkle) Pointer (${res.active_backend})`;
         }
@@ -261,29 +395,11 @@ export function createPointerExtension(vscode) {
     );
 
     disposables.push(
-      vscode.commands.registerCommand("pointer.acceptWord", async () => {
-        if (!activePrediction?.id) return null;
-        const editor = vscode.window.activeTextEditor;
-        if (!editor) return null;
-        const res = await client.request("pointer/partialAccept", {
-          id: activePrediction.id,
-          granularity: "word",
-        });
-        if (!res?.accepted_edit) return null;
-        const e = res.accepted_edit;
-        await editor.edit((eb) => {
-          eb.replace(
-            new vscode.Range(
-              new vscode.Position(e.range.start.line, e.range.start.column),
-              new vscode.Position(e.range.end.line, e.range.end.column)
-            ),
-            e.new_text
-          );
-        });
-        activePrediction = res.remaining_prediction || null;
-        updateJumpHint(activePrediction);
-        return res;
-      })
+      vscode.commands.registerCommand("pointer.acceptWord", () => applyPartial("word"))
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.acceptLine", () => applyPartial("line"))
     );
 
     disposables.push(
@@ -295,6 +411,12 @@ export function createPointerExtension(vscode) {
     disposables.push(
       vscode.commands.registerCommand("pointer.configure", async (patch) => {
         return client.request("pointer/configure", patch || {});
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.doctor", async () => {
+        return client.request("pointer/doctor", {});
       })
     );
 
@@ -312,6 +434,7 @@ export function createPointerExtension(vscode) {
 
     if (context?.subscriptions) {
       context.subscriptions.push(...disposables, statusBarItem);
+      if (jumpDecorationType) context.subscriptions.push(jumpDecorationType);
     }
 
     return {

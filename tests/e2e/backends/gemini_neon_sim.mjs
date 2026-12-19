@@ -92,9 +92,20 @@ export function startGeminiNeonServer(port = PORT) {
       );
       const cleanEditable = rawEditable.replace("<|user_cursor_is_here|>", "");
 
+      const renameMatches = [...userPrompt.matchAll(/Renamed identifier `([^`]+)` -> `([^`]+)`/g)];
+      let activeRename = null;
+      for (let i = renameMatches.length - 1; i >= 0; i--) {
+        if (cleanEditable.includes(renameMatches[i][1])) {
+          activeRename = { oldId: renameMatches[i][1], newId: renameMatches[i][2] };
+          break;
+        }
+      }
       let content;
       if (isEditRegion) {
-        if (cleanEditable.includes('label: "Save".into(),') && !cleanEditable.includes("aria_label:")) {
+        if (activeRename) {
+          const escaped = activeRename.oldId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          content = cleanEditable.replace(new RegExp(`\\b${escaped}\\b`, "g"), activeRename.newId);
+        } else if (cleanEditable.includes('label: "Save".into(),') && !cleanEditable.includes("aria_label:")) {
           content = cleanEditable.replace(
             'label: "Save".into(),',
             'label: "Save".into(),\n        aria_label: "Save Changes".into(),'

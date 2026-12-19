@@ -5,9 +5,9 @@
  * Speaks the exact same stdio JSONL protocol as `tools/copilot-bridge/index.mjs`,
  * so `CopilotSdkBackend` exercises its real persistent child-process transport.
  *
- * Unlike a dumb mock, this simulator parses Pointer's actual compiled prompt
- * (Active File, Editable Region, Diagnostics, Recent Edit History, Candidate Jumps)
- * and synthesizes context-aware StructuredJson predictions.
+ * Parses Pointer's actual compiled prompt sections (Active File, Inferred Refactoring Intent,
+ * Recent Yank / Clipboard, Active Diagnostics, Recent Edit History, Candidate Next-Edit Locations,
+ * Editable Region) and synthesizes context-aware StructuredJson predictions.
  */
 
 import readline from "node:readline";
@@ -46,6 +46,17 @@ function parseFirstCandidateJump(prompt) {
   };
 }
 
+function parseRenameSignal(prompt, activeFile, cleanEditable) {
+  const matches = [...prompt.matchAll(/Renamed identifier `([^`]+)` -> `([^`]+)` in `([^`]+)`/g)];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const [, oldId, newId, file] = matches[i];
+    if (file === activeFile && (!cleanEditable || cleanEditable.includes(oldId))) {
+      return { oldId, newId };
+    }
+  }
+  return null;
+}
+
 function inferPrediction(prompt) {
   const activeFile = parseActiveFile(prompt);
   const rawEditable = extractBetween(
@@ -57,8 +68,69 @@ function inferPrediction(prompt) {
   const hasHistoryAria = prompt.includes("aria_label");
   const hasMissingAriaDiag = prompt.includes("missing field `aria_label`");
   const candidateJump = parseFirstCandidateJump(prompt);
+  const rename = parseRenameSignal(prompt, activeFile, cleanEditable);
 
-  // 1. Zero-latency forward stability test: typing `let total = comp`
+  // 1. Multi-hunk identifier rename driven by Inferred Refactoring Intent
+  if (rename && cleanEditable.includes(rename.oldId)) {
+    const escaped = rename.oldId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rewritten = cleanEditable.replace(new RegExp(`\\b${escaped}\\b`, "g"), rename.newId);
+    if (rewritten !== cleanEditable) {
+      return {
+        action: "edit",
+        rewritten_region: rewritten,
+        next_jump: null,
+      };
+    }
+  }
+
+  // 2. Yank / clipboard intent inference (`ApiUser` -> `UserDto`)
+  if (
+    prompt.includes("### Recent Yank / Clipboard") &&
+    prompt.includes("struct ApiUser") &&
+    cleanEditable.includes("UserDto { }")
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        "UserDto { }",
+        "UserDto { id: u.id, email: u.email }"
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 3. Diagnostic-driven TypeScript type fix
+  if (
+    prompt.includes("Type 'string' is not assignable to type 'number'") &&
+    cleanEditable.includes('const port: number = "8080";')
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        'const port: number = "8080";',
+        "const port: number = 8080;"
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 4. Cross-file Python signature caller update
+  if (
+    activeFile.endsWith("worker.py") &&
+    prompt.includes("timeout=5.0") &&
+    cleanEditable.includes('fetch_data("https://example.com")')
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        'fetch_data("https://example.com")',
+        'fetch_data("https://example.com", timeout=5.0)'
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 5. Zero-latency forward stability / UTF-8 inline completion test
   if (cleanEditable.includes("let total = comp") && !cleanEditable.includes("compute_total")) {
     return {
       action: "edit",
@@ -70,7 +142,7 @@ function inferPrediction(prompt) {
     };
   }
 
-  // 2. Cross-file refactor step 1: user just added `aria_label` in types.rs -> jump to first broken caller!
+  // 6. Cross-file refactor step 1: added `aria_label` in types.rs -> jump to first caller (open or unopened)
   if (activeFile.endsWith("types.rs") && cleanEditable.includes("aria_label") && candidateJump) {
     return {
       action: "jump",
@@ -81,7 +153,7 @@ function inferPrediction(prompt) {
     };
   }
 
-  // 3. Cross-file refactor step 2: in button.rs with missing `aria_label` field -> fill it & chain jump to form.rs!
+  // 7. Cross-file refactor step 2: button.rs -> fill aria_label & chain jump to form.rs
   if (
     activeFile.endsWith("button.rs") &&
     (hasHistoryAria || hasMissingAriaDiag) &&
@@ -101,25 +173,41 @@ function inferPrediction(prompt) {
     };
   }
 
-  // 4. Cross-file refactor step 3: in form.rs with missing `aria_label` -> fill it!
+  // 8. Cross-file refactor step 3: form.rs -> fill aria_label
   if (
     activeFile.endsWith("form.rs") &&
     (hasHistoryAria || hasMissingAriaDiag) &&
     cleanEditable.includes('label: "Cancel".into(),') &&
     !cleanEditable.includes("aria_label:")
   ) {
-    const rewritten = cleanEditable.replace(
-      'label: "Cancel".into(),',
-      'label: "Cancel".into(),\n        aria_label: "Cancel Action".into(),'
-    );
     return {
       action: "edit",
-      rewritten_region: rewritten,
+      rewritten_region: cleanEditable.replace(
+        'label: "Cancel".into(),',
+        'label: "Cancel".into(),\n        aria_label: "Cancel Action".into(),'
+      ),
       next_jump: null,
     };
   }
 
-  // 5. Noisy suggestion scenario for Online Calibration testing
+  // 9. Unopened disk file modal.rs -> fill aria_label
+  if (
+    activeFile.endsWith("modal.rs") &&
+    hasHistoryAria &&
+    cleanEditable.includes('label: "Close".into(),') &&
+    !cleanEditable.includes("aria_label:")
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        'label: "Close".into(),',
+        'label: "Close".into(),\n        aria_label: "Close Modal".into(),'
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 10. Noisy suggestion scenario for Online Calibration testing
   if (cleanEditable.includes("// TODO: noisy_probe")) {
     return {
       action: "edit",

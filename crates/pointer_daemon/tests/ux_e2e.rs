@@ -491,3 +491,264 @@ fn ux_e2e_dual_stage_decoupled_localizer_and_editor() {
     assert!(matches!(edited.action, PredictionAction::Edit { .. }));
     assert!(edited.backend.contains("strong-edit"));
 }
+
+#[test]
+fn ux_e2e_fast_typing_120wpm_nonblocking_and_inflight_rebase() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let cfg_path = std::env::temp_dir().join(format!("pointer-e2e-120wpm-{}.json", std::process::id()));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let pointerd_bin = env!("CARGO_BIN_EXE_pointerd");
+    let mut child = Command::new(pointerd_bin)
+        .args(["--stdio", "--config", cfg_path.to_str().unwrap()])
+        .env("POINTER_COPILOT_LATENCY_MS", "180")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn pointerd");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut write_msg = |msg: Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read_msg = || -> Value {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse daemon json")
+    };
+
+    write_msg(json!({ "jsonrpc": "2.0", "id": 1, "method": "pointer/initialize", "params": {} }));
+    let init = read_msg();
+    assert_eq!(init["result"]["active_backend"], "copilot-sdk");
+
+    write_msg(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "pointer/didOpen",
+        "params": { "uri": "src/calc.rs", "language_id": "rust", "text": "let total = comp", "version": 1 }
+    }));
+    let _ = read_msg();
+
+    // Fire slow 180ms prediction without blocking for its response.
+    write_msg(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "pointer/predict",
+        "params": { "uri": "src/calc.rs", "position": { "line": 0, "column": 16 }, "trigger": "explicit" }
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // User keeps typing at 120+ WPM while id=10 is in flight.
+    for (ver, text, col) in [
+        (2, "let total = compu", 17),
+        (3, "let total = comput", 18),
+        (4, "let total = compute", 19),
+        (5, "let total = compute_", 20),
+    ] {
+        write_msg(json!({
+            "jsonrpc": "2.0", "method": "pointer/didChange",
+            "params": {
+                "uri": "src/calc.rs",
+                "text": text,
+                "version": ver,
+                "cursor": { "line": 0, "column": col }
+            }
+        }));
+    }
+
+    let t_status = Instant::now();
+    write_msg(json!({ "jsonrpc": "2.0", "id": 11, "method": "pointer/status", "params": {} }));
+
+    let resp1 = read_msg();
+    let status_ms = t_status.elapsed().as_millis();
+    assert_eq!(
+        resp1["id"], 11,
+        "expected pointer/status (id=11) to bypass in-flight predict (id=10), got: {resp1}"
+    );
+    assert!(
+        status_ms < 100,
+        "expected non-blocking status response < 100ms, took {status_ms}ms"
+    );
+
+    let resp2 = read_msg();
+    assert_eq!(resp2["id"], 10);
+    assert_eq!(resp2["result"]["document_version"], 5);
+    assert_eq!(resp2["result"]["action"]["kind"], "edit");
+    assert_eq!(resp2["result"]["action"]["edits"][0]["range"]["start"]["column"], 20);
+    assert_eq!(resp2["result"]["action"]["edits"][0]["new_text"], "total(items);");
+
+    write_msg(json!({ "jsonrpc": "2.0", "id": 99, "method": "pointer/shutdown", "params": {} }));
+    let _ = read_msg();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ux_e2e_unopened_disk_file_auto_prefetch_zero_ms_jump() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let cfg_path = std::env::temp_dir().join(format!("pointer-e2e-pf-cfg-{}.json", std::process::id()));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let ws_dir = std::env::temp_dir().join(format!("pointer-e2e-pf-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws_dir);
+    std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+    let modal_text = "use crate::types::ButtonProps;\n\npub fn close_modal() -> ButtonProps {\n    ButtonProps {\n        label: \"Close\".into(),\n    }\n}\n";
+    std::fs::write(ws_dir.join("src/modal.rs"), modal_text).unwrap();
+
+    let pointerd_bin = env!("CARGO_BIN_EXE_pointerd");
+    let mut child = Command::new(pointerd_bin)
+        .args(["--stdio", "--config", cfg_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn pointerd");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse daemon json")
+    };
+
+    let init = send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "pointer/initialize",
+        "params": { "workspace_root": ws_dir.to_str().unwrap() }
+    }));
+    assert!(init["result"]["indexed_files"].as_u64().unwrap() >= 1);
+
+    // Open ONLY src/types.rs; leave src/modal.rs unopened on disk.
+    send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "pointer/didOpen",
+        "params": {
+            "uri": "src/types.rs",
+            "language_id": "rust",
+            "text": "pub struct ButtonProps {\n    pub label: String,\n}\n",
+            "version": 1
+        }
+    }));
+    send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "pointer/didChange",
+        "params": {
+            "uri": "src/types.rs",
+            "text": "pub struct ButtonProps {\n    pub label: String,\n    pub aria_label: String,\n}\n",
+            "version": 2
+        }
+    }));
+
+    let jump_resp = send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "pointer/predict",
+        "params": { "uri": "src/types.rs", "position": { "line": 2, "column": 27 }, "trigger": "automatic" }
+    }));
+    assert_eq!(jump_resp["result"]["action"]["kind"], "jump", "got: {jump_resp}");
+    assert_eq!(jump_resp["result"]["action"]["target"]["uri"], "src/modal.rs");
+    let target_pos = jump_resp["result"]["action"]["target"]["position"].clone();
+
+    // Give the idle worker thread time to auto-prefetch src/modal.rs from disk.
+    std::thread::sleep(std::time::Duration::from_millis(180));
+
+    send(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "pointer/didOpen",
+        "params": { "uri": "src/modal.rs", "language_id": "rust", "text": modal_text, "version": 1 }
+    }));
+    let modal_pred = send(json!({
+        "jsonrpc": "2.0", "id": 6, "method": "pointer/predict",
+        "params": { "uri": "src/modal.rs", "position": target_pos, "trigger": "automatic" }
+    }));
+    assert_eq!(modal_pred["result"]["from_cache"], true, "got: {modal_pred}");
+    assert_eq!(modal_pred["result"]["latency_ms"], 0);
+    assert_eq!(modal_pred["result"]["action"]["kind"], "edit");
+    let new_text = modal_pred["result"]["action"]["edits"][0]["new_text"].as_str().unwrap_or("");
+    assert!(new_text.contains("Close Modal"), "expected Close Modal edit, got: {new_text}");
+
+    send(json!({ "jsonrpc": "2.0", "id": 7, "method": "pointer/shutdown", "params": {} }));
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&ws_dir);
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ux_e2e_kv_cache_prefix_stability_above_75_percent() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+    rpc(&state, "pointer/switchBackend", json!({ "name": "gemini-neon" }));
+
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..64 {
+        lines.push(format!("pub fn helper_{i:02}(x: i32) -> i32 {{ x + {i} }}"));
+    }
+    for i in 64..96 {
+        lines.push(format!("pub fn active_{i:02}(x: i32) -> i32 {{ x - {i} }}"));
+    }
+    for i in 96..136 {
+        lines.push(format!("pub fn footer_{i:02}(x: i32) -> i32 {{ x * {i} }}"));
+    }
+
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/kv_bench.rs",
+        "language_id": "rust",
+        "text": lines.join("\n"),
+        "version": 1
+    }));
+
+    rpc(&state, "pointer/predict", json!({
+        "uri": "src/kv_bench.rs",
+        "position": { "line": 76, "column": 10 },
+        "trigger": "explicit"
+    }));
+
+    for (idx, line_no) in [77usize, 78, 79].into_iter().enumerate() {
+        lines[line_no] = format!("pub fn active_{line_no:02}(x: i32) -> i32 {{ x + {} }}", line_no + 1);
+        rpc(&state, "pointer/didChange", json!({
+            "uri": "src/kv_bench.rs",
+            "text": lines.join("\n"),
+            "version": (idx + 2) as u64
+        }));
+        rpc(&state, "pointer/predict", json!({
+            "uri": "src/kv_bench.rs",
+            "position": { "line": line_no, "column": 10 },
+            "trigger": "explicit"
+        }));
+    }
+
+    let metrics = neon.metrics();
+    assert_eq!(metrics["requests"].as_u64().unwrap(), 4);
+    assert_eq!(metrics["speculative_drafts"].as_u64().unwrap(), 4);
+    let ratio = metrics["avg_kv_prefix_ratio"].as_f64().unwrap();
+    assert!(
+        ratio >= 0.75,
+        "expected avg_kv_prefix_ratio >= 0.75 for block-quantized same-file edits, got {ratio} ({metrics})"
+    );
+}
+
+#[test]
+fn ux_e2e_doctor_cli_and_rpc() {
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let cfg_path = std::env::temp_dir().join(format!("pointer-e2e-doctor-{}.json", std::process::id()));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pointerd"))
+        .args(["--doctor", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run pointerd --doctor");
+    assert!(output.status.success(), "doctor CLI failed: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("copilot-sdk"), "missing copilot-sdk in doctor output: {stdout}");
+    assert!(stdout.contains("gemini-neon"), "missing gemini-neon in doctor output: {stdout}");
+
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+    let res = rpc(&state, "pointer/doctor", json!({}));
+    let backends = res["backends"].as_array().expect("backends array");
+    assert_eq!(backends.len(), 2);
+    assert!(backends.iter().all(|b| b["ready"] == true), "expected all backends ready: {res}");
+
+    let _ = std::fs::remove_file(&cfg_path);
+}

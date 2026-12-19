@@ -25,6 +25,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
 const pointerdBin = path.join(repoRoot, "target/debug/pointerd");
+const pointerTuneBin = path.join(repoRoot, "target/debug/pointer-tune");
 
 function createSampleWorkspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pointer-ux-ws-"));
@@ -48,8 +49,76 @@ function createSampleWorkspace() {
   return dir;
 }
 
+async function measureKvCacheStability(configPath, neonPort) {
+  const { spawn } = await import("node:child_process");
+  const readline = await import("node:readline");
+  const child = spawn(pointerdBin, ["--stdio", "--config", configPath], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const waiters = new Map();
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    const fn = waiters.get(msg.id);
+    if (fn) {
+      waiters.delete(msg.id);
+      fn(msg);
+    }
+  });
+  let nextId = 1;
+  const rpc = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      waiters.set(id, (msg) => (msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result)));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  try {
+    await rpc("pointer/initialize", {});
+    await rpc("pointer/switchBackend", { name: "gemini-neon" });
+    const lines = [];
+    for (let i = 0; i < 64; i++) lines.push(`pub fn helper_${String(i).padStart(2, "0")}(x: i32) -> i32 { x + ${i} }`);
+    for (let i = 64; i < 96; i++) lines.push(`pub fn active_${String(i).padStart(2, "0")}(x: i32) -> i32 { x - ${i} }`);
+    for (let i = 96; i < 136; i++) lines.push(`pub fn footer_${String(i).padStart(2, "0")}(x: i32) -> i32 { x * ${i} }`);
+    await rpc("pointer/didOpen", {
+      uri: "src/kv_bench.rs",
+      language_id: "rust",
+      text: lines.join("\n"),
+      version: 1,
+    });
+    await rpc("pointer/predict", {
+      uri: "src/kv_bench.rs",
+      position: { line: 76, column: 10 },
+      trigger: "explicit",
+    });
+    for (let idx = 0; idx < 3; idx++) {
+      const ln = 77 + idx;
+      lines[ln] = `pub fn active_${String(ln).padStart(2, "0")}(x: i32) -> i32 { x + ${ln + 1} }`;
+      await rpc("pointer/didChange", {
+        uri: "src/kv_bench.rs",
+        text: lines.join("\n"),
+        version: idx + 2,
+      });
+      await rpc("pointer/predict", {
+        uri: "src/kv_bench.rs",
+        position: { line: ln, column: 10 },
+        trigger: "explicit",
+      });
+    }
+    await rpc("pointer/shutdown", {});
+  } finally {
+    rl.close();
+    child.kill();
+  }
+
+  const resp = await fetch(`http://127.0.0.1:${neonPort}/metrics`);
+  return resp.json();
+}
+
 async function main() {
-  console.log("=== [1/3] Running Core / Daemon E2E UX Suite (Copilot SDK + Gemini Neon + pointerd) ===");
+  console.log("=== [1/4] Running Core / Daemon E2E UX Suite (Copilot SDK + Gemini Neon + pointerd) ===");
   execFileSync(
     "cargo",
     ["test", "-p", "pointer_daemon", "--test", "ux_e2e"],
@@ -57,12 +126,13 @@ async function main() {
   );
   execFileSync(
     "cargo",
-    ["build", "-p", "pointer_daemon"],
+    ["build", "-p", "pointer_daemon", "-p", "pointer_tune"],
     { cwd: repoRoot, stdio: "inherit" }
   );
 
   // Start shared Gemini Neon HTTP subagent simulator for Neovim & VS Code live runs
   const neon = await startGeminiNeonServer(0);
+  const kvNeon = await startGeminiNeonServer(0);
   const workDir = createSampleWorkspace();
   const configPath = path.join(workDir, ".pointer.json");
   const config = {
@@ -90,8 +160,19 @@ async function main() {
   };
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
 
+  const kvConfigPath = path.join(workDir, "kv.pointer.json");
+  fs.writeFileSync(
+    kvConfigPath,
+    JSON.stringify({
+      ...config,
+      backends: config.backends.map((b) =>
+        b.name === "gemini-neon" ? { ...b, base_url: kvNeon.baseUrl } : b
+      ),
+    }, null, 2)
+  );
+
   try {
-    console.log("\n=== [2/3] Running Live Headless Neovim E2E UX Suite ===");
+    console.log("\n=== [2/4] Running Live Headless Neovim E2E UX Suite ===");
     const { stdout: nvimOut } = await execFileAsync(
       "nvim",
       ["--headless", "-u", "NONE", "-l", path.join(repoRoot, "tests/e2e/neovim_ux_test.lua")],
@@ -113,25 +194,51 @@ async function main() {
       throw new Error(`Neovim E2E did not emit JSON result:\n${nvimOut}`);
     }
     const nvimResult = JSON.parse(nvimOut.slice(idx + marker.length).trim());
+    if (nvimResult.scenarios.length !== 12) {
+      throw new Error(`Expected 12 Neovim scenarios, got ${nvimResult.scenarios.length}`);
+    }
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 
-    console.log("\n=== [3/3] Running Live VS Code Extension E2E UX Suite ===");
+    console.log("\n=== [3/4] Running Live VS Code Extension E2E UX Suite ===");
     const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath });
+    if (vscodeResult.scenarios.length !== 10) {
+      throw new Error(`Expected 10 VS Code scenarios, got ${vscodeResult.scenarios.length}`);
+    }
     console.log(`VS Code extension: ${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} UX scenarios passed`);
 
+    console.log("\n=== [4/4] Running pointer-tune 8-Scenario Eval & KV-Cache Stability Check ===");
+    const { stdout: tuneOut } = await execFileAsync(
+      pointerTuneBin,
+      ["eval", "--config", configPath, "--backend", "copilot-sdk"],
+      { cwd: repoRoot, encoding: "utf8" }
+    );
+    const evalReport = JSON.parse(tuneOut);
+    if (evalReport.total_cases !== 8 || evalReport.exact_match_rate < 1.0) {
+      throw new Error(`pointer-tune eval failed: ${JSON.stringify(evalReport, null, 2)}`);
+    }
+    console.log(
+      `pointer-tune eval: ${evalReport.total_cases}/${evalReport.total_cases} cases, EMR=${Math.round(evalReport.exact_match_rate * 100)}%, p50=${evalReport.p50_latency_ms}ms, p95=${evalReport.p95_latency_ms}ms`
+    );
+
+    const kvMetrics = await measureKvCacheStability(kvConfigPath, kvNeon.port);
+    if (kvMetrics.avg_kv_prefix_ratio < 0.75) {
+      throw new Error(`Expected avg_kv_prefix_ratio >= 0.75, got ${JSON.stringify(kvMetrics)}`);
+    }
     const neonMetricsResp = await fetch(`http://127.0.0.1:${neon.port}/metrics`);
     const neonMetrics = await neonMetricsResp.json();
 
-    console.log("\n========================================================");
-    console.log("  POINTER END-USER UX SCORECARD (RSCode + Neovim + VS Code)");
-    console.log("========================================================");
-    console.log(`  RSCode / Rust E2E : PASS (3/3 suites: 3-file Tab-Tab-Tab, Online RL calibration, pointerd stdio)`);
-    console.log(`  Neovim v${nvimResult.nvim_version}     : PASS (${nvimResult.scenarios.length}/${nvimResult.scenarios.length} scenarios, real extmarks + buffer jumps + 0ms cache)`);
-    console.log(`  VS Code Extension : PASS (${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} scenarios, InlineCompletionItemProvider + StatusBar + 0ms cache)`);
-    console.log(`  Gemini Neon HTTP  : requests=${neonMetrics.requests}, speculative_drafts=${neonMetrics.speculative_drafts}, avg_kv_prefix_ratio=${neonMetrics.avg_kv_prefix_ratio}`);
-    console.log("========================================================");
+    console.log("\n=================================================================");
+    console.log("  POINTER END-USER UX SCORECARD (Rust Core + Neovim + VS Code + Tune)");
+    console.log("=================================================================");
+    console.log(`  Rust / pointerd E2E : PASS (10/10 tests: async 120 WPM rebase, unopened auto-prefetch, doctor, RL, DualStage)`);
+    console.log(`  Neovim v${nvimResult.nvim_version}       : PASS (${nvimResult.scenarios.length}/${nvimResult.scenarios.length} scenarios, multi-hunk, UTF-8, partial accept, yank, 0ms cache)`);
+    console.log(`  VS Code Extension   : PASS (${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} scenarios, InlineCompletion, multi-hunk, QuickPick, decorations, 0ms cache)`);
+    console.log(`  pointer-tune eval   : PASS (${evalReport.total_cases}/${evalReport.total_cases} cases, EMR=${Math.round(evalReport.exact_match_rate * 100)}%, ES=${evalReport.avg_edit_similarity.toFixed(2)}, keep=${Math.round(evalReport.keep_accuracy * 100)}%)`);
+    console.log(`  Gemini Neon KV      : PASS (speculative_drafts=${kvMetrics.speculative_drafts}, avg_kv_prefix_ratio=${kvMetrics.avg_kv_prefix_ratio} >= 0.75; editor_reqs=${neonMetrics.requests})`);
+    console.log("=================================================================");
   } finally {
     neon.server.close();
+    kvNeon.server.close();
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 }

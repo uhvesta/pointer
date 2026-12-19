@@ -1,7 +1,7 @@
 //! `pointerd`: Editor-agnostic Next Edit Prediction daemon.
 //!
 //! Usage:
-//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path>]
+//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor]
 
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
@@ -9,13 +9,15 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use pointer_backends::PointerConfig;
-use pointer_daemon::protocol::{DaemonState, handle_request, read_message, write_response};
+use pointer_daemon::doctor::{format_doctor_table, run_doctor};
+use pointer_daemon::protocol::{DaemonState, serve_connection};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
     let mut backend_override: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
+    let mut doctor_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -23,9 +25,10 @@ fn main() -> Result<()> {
             "--backend" => backend_override = args.next(),
             "--socket" => socket_path = args.next().map(PathBuf::from),
             "--stdio" => {}
+            "--doctor" => doctor_mode = true,
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -42,6 +45,12 @@ fn main() -> Result<()> {
         cfg.active_backend = name;
     }
 
+    if doctor_mode {
+        let report = run_doctor(&cfg, &cfg.active_backend);
+        print!("{}", format_doctor_table(&report));
+        return Ok(());
+    }
+
     let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg)?));
 
     if let Some(sock) = socket_path {
@@ -54,18 +63,9 @@ fn main() -> Result<()> {
 fn serve_stdio(state: Arc<Mutex<DaemonState>>) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = BufWriter::new(stdout.lock());
-
-    while let Some((req, framing)) = read_message(&mut reader)? {
-        if let Some(resp) = handle_request(&state, req) {
-            write_response(&mut writer, &resp, framing)?;
-        }
-        if state.lock().expect("daemon mutex").shutdown {
-            break;
-        }
-    }
-    Ok(())
+    let reader = BufReader::new(stdin.lock());
+    let writer = BufWriter::new(stdout);
+    serve_connection(reader, writer, state)
 }
 
 #[cfg(unix)]
@@ -81,18 +81,9 @@ fn serve_unix_socket(path: &PathBuf, state: Arc<Mutex<DaemonState>>) -> Result<(
         let state = Arc::clone(&state);
         std::thread::spawn(move || {
             let Ok(read_stream) = stream.try_clone() else { return };
-            let mut reader = BufReader::new(read_stream);
-            let mut writer = BufWriter::new(stream);
-            while let Ok(Some((req, framing))) = read_message(&mut reader) {
-                if let Some(resp) = handle_request(&state, req)
-                    && write_response(&mut writer, &resp, framing).is_err()
-                {
-                    break;
-                }
-                if state.lock().expect("daemon mutex").shutdown {
-                    break;
-                }
-            }
+            let reader = BufReader::new(read_stream);
+            let writer = BufWriter::new(stream);
+            let _ = serve_connection(reader, writer, state);
         });
     }
     Ok(())

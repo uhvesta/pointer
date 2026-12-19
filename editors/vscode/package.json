@@ -1,7 +1,7 @@
 {
   "name": "pointer-vscode",
   "displayName": "Pointer — Next Edit Prediction",
-  "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Ollama, OpenAI, llama.cpp).",
+  "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Claude, Ollama, OpenAI, llama.cpp).",
   "version": "0.1.0",
   "publisher": "uhvesta",
   "engines": {
@@ -15,9 +15,40 @@
     "commands": [
       { "command": "pointer.trigger", "title": "Pointer: Trigger Next Edit Prediction" },
       { "command": "pointer.acceptOrJump", "title": "Pointer: Accept Edit or Jump" },
+      { "command": "pointer.acceptWord", "title": "Pointer: Accept Next Word" },
+      { "command": "pointer.acceptLine", "title": "Pointer: Accept Next Line" },
       { "command": "pointer.dismiss", "title": "Pointer: Dismiss Prediction" },
       { "command": "pointer.switchBackend", "title": "Pointer: Switch Backend" },
+      { "command": "pointer.doctor", "title": "Pointer: Run Backend Doctor" },
+      { "command": "pointer.exportTrajectories", "title": "Pointer: Export Trajectories" },
       { "command": "pointer.status", "title": "Pointer: Show Status" }
+    ],
+    "keybindings": [
+      {
+        "command": "pointer.acceptOrJump",
+        "key": "tab",
+        "when": "editorTextFocus && pointer.hasJumpOrMultiEdit && !suggestWidgetVisible"
+      },
+      {
+        "command": "pointer.trigger",
+        "key": "alt+\\",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "pointer.acceptWord",
+        "key": "alt+right",
+        "when": "editorTextFocus && pointer.hasPrediction"
+      },
+      {
+        "command": "pointer.acceptLine",
+        "key": "alt+down",
+        "when": "editorTextFocus && pointer.hasPrediction"
+      },
+      {
+        "command": "pointer.dismiss",
+        "key": "escape",
+        "when": "editorTextFocus && pointer.hasJumpOrMultiEdit && !suggestWidgetVisible"
+      }
     ],
     "configuration": {
       "title": "Pointer",
@@ -30,12 +61,17 @@
         "pointer.backend": {
           "type": "string",
           "default": "",
-          "description": "Optional backend override (e.g. copilot-sdk, ollama-qwen, openai, gemini-neon)."
+          "description": "Optional backend override (e.g. copilot-sdk, gemini-flash, claude-sonnet, ollama-qwen, openai)."
         },
         "pointer.configPath": {
           "type": "string",
           "default": "",
           "description": "Optional path to pointer config JSON."
+        },
+        "pointer.calibratorPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to persist online calibrator weights."
         }
       }
     }

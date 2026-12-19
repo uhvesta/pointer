@@ -274,6 +274,55 @@ pub struct SpeculativeCache {
     prefetched: HashMap<DocumentUri, (usize, Prediction)>,
 }
 
+/// Rebase a pure-insertion `edit` (computed against an older buffer state) onto
+/// `current_lines` when the user has typed forward from `edit.range.start` to `cursor`
+/// (including across newlines for multi-line insertions).
+///
+/// Returns:
+/// - `Some(Some(rebased_edit))` if the typed prefix matches and text remains
+/// - `Some(None)` if the user finished typing the entire predicted insertion
+/// - `None` if the user diverged or the edit is not a pure insertion
+pub fn rebase_insertion_onto_current(
+    edit: &TextEdit,
+    current_lines: &[String],
+    cursor: Position,
+) -> Option<Option<TextEdit>> {
+    if !edit.is_pure_insertion() || cursor < edit.range.start {
+        return None;
+    }
+    let start = edit.range.start;
+    if start.line >= current_lines.len() || cursor.line >= current_lines.len() {
+        return None;
+    }
+
+    let typed = if start.line == cursor.line {
+        let line = &current_lines[start.line];
+        line.chars()
+            .skip(start.column)
+            .take(cursor.column - start.column)
+            .collect::<String>()
+    } else {
+        let mut buf = String::new();
+        let first_line = &current_lines[start.line];
+        buf.extend(first_line.chars().skip(start.column));
+        for line in current_lines.iter().take(cursor.line).skip(start.line + 1) {
+            buf.push('\n');
+            buf.push_str(line);
+        }
+        buf.push('\n');
+        let last_line = &current_lines[cursor.line];
+        buf.extend(last_line.chars().take(cursor.column));
+        buf
+    };
+
+    let remaining = edit.new_text.strip_prefix(&typed)?;
+    if remaining.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(TextEdit::new(Range::empty_at(cursor), remaining.to_owned())))
+    }
+}
+
 impl SpeculativeCache {
     pub fn store(&mut self, prediction: Prediction) {
         self.active = Some(prediction);
@@ -320,7 +369,8 @@ impl SpeculativeCache {
     }
 
     /// Attempt to satisfy a prediction request for `uri` at `cursor` from the cached prediction
-    /// when the user has typed a prefix of the predicted text (forward stability = 0ms latency).
+    /// when the user has typed a prefix of the predicted text (forward stability = 0ms latency,
+    /// including across newlines for multi-line insertions).
     pub fn try_speculative_hit(
         &mut self,
         uri: &DocumentUri,
@@ -335,56 +385,44 @@ impl SpeculativeCache {
         if cached_uri != uri || edits.len() != 1 {
             return None;
         }
-        let edit = &edits[0];
-        if !edit.is_pure_insertion() || edit.range.start.line != cursor.line {
-            return None;
-        }
-        if cursor.column < edit.range.start.column {
-            return None;
-        }
+        let rebased_opt = rebase_insertion_onto_current(&edits[0], current_lines, cursor)?;
 
-        let line = current_lines.get(cursor.line)?;
-        let typed: String = line
-            .chars()
-            .skip(edit.range.start.column)
-            .take(cursor.column - edit.range.start.column)
-            .collect();
-
-        // User typed exact prefix of our prediction -> advance the prediction!
-        let remaining = edit.new_text.strip_prefix(&typed)?.to_owned();
         let cached_id = cached.id.clone();
         let cached_conf = cached.confidence;
         let cached_backend = cached.backend.clone();
         let jump = next_jump.clone();
-        if remaining.is_empty() {
-            // User finished typing the whole prediction.
-            self.active = None;
-            return jump.map(|target| Prediction {
-                id: format!("{cached_id}-jump"),
-                action: PredictionAction::Jump { target },
-                confidence: cached_conf,
-                backend: cached_backend,
-                document_version: new_version,
-                latency_ms: 0,
-                from_cache: true,
-            });
+        match rebased_opt {
+            None => {
+                // User finished typing the whole prediction.
+                self.active = None;
+                jump.map(|target| Prediction {
+                    id: format!("{cached_id}-jump"),
+                    action: PredictionAction::Jump { target },
+                    confidence: cached_conf,
+                    backend: cached_backend,
+                    document_version: new_version,
+                    latency_ms: 0,
+                    from_cache: true,
+                })
+            }
+            Some(rebased_edit) => {
+                let rebased = Prediction {
+                    id: cached_id,
+                    action: PredictionAction::Edit {
+                        uri: uri.clone(),
+                        edits: vec![rebased_edit],
+                        next_jump: jump,
+                    },
+                    confidence: cached_conf,
+                    backend: cached_backend,
+                    document_version: new_version,
+                    latency_ms: 0,
+                    from_cache: true,
+                };
+                self.active = Some(rebased.clone());
+                Some(rebased)
+            }
         }
-
-        let rebased = Prediction {
-            id: cached_id,
-            action: PredictionAction::Edit {
-                uri: uri.clone(),
-                edits: vec![TextEdit::new(Range::empty_at(cursor), remaining)],
-                next_jump: jump,
-            },
-            confidence: cached_conf,
-            backend: cached_backend,
-            document_version: new_version,
-            latency_ms: 0,
-            from_cache: true,
-        };
-        self.active = Some(rebased.clone());
-        Some(rebased)
     }
 }
 

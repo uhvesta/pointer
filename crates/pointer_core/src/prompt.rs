@@ -32,7 +32,7 @@ pub fn compile_prompt(ctx: &PredictionContext, format: PromptFormat) -> Compiled
 fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
     let system = concat!(
         "You are Pointer, a low-latency Next Edit Prediction engine. ",
-        "Given the developer's cross-file context, recent edit history, diagnostics, and the current file ",
+        "Given the developer's cross-file context, recent edit history, refactoring intent, diagnostics, and the current file ",
         "with an editable region bounded by <|editable_region_start|> and <|editable_region_end|>, ",
         "output ONLY the updated contents of the editable region (without the marker tags or cursor marker). ",
         "If no edit is needed, output <|keep|>."
@@ -41,8 +41,9 @@ fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
 
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
-    append_active_file_section(&mut prompt, ctx, true);
+    append_stable_active_file_context(&mut prompt, ctx);
     append_volatile_signals(&mut prompt, ctx);
+    append_editable_region(&mut prompt, ctx, true);
 
     prompt.push_str("\n### Rewrite `<|editable_region_start|>` .. `<|editable_region_end|>`:\n");
     prompt.push_str(EDITABLE_REGION_START);
@@ -77,8 +78,9 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
 
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
-    append_active_file_section(&mut prompt, ctx, true);
+    append_stable_active_file_context(&mut prompt, ctx);
     append_volatile_signals(&mut prompt, ctx);
+    append_editable_region(&mut prompt, ctx, true);
 
     CompiledPrompt {
         format: PromptFormat::StructuredJson,
@@ -103,6 +105,14 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
                 prefix.push_str(line);
                 prefix.push('\n');
             }
+        }
+    }
+    if !ctx.refactor_signals.is_empty() {
+        prefix.push_str("// Refactoring intent:\n");
+        for line in ctx.refactor_signals.lines() {
+            prefix.push_str("// ");
+            prefix.push_str(line);
+            prefix.push('\n');
         }
     }
     if !ctx.edit_trajectory.is_empty() {
@@ -173,42 +183,33 @@ fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
     }
 }
 
-fn append_active_file_section(out: &mut String, ctx: &PredictionContext, include_cursor: bool) {
+fn append_stable_active_file_context(out: &mut String, ctx: &PredictionContext) {
+    // Keep header free of volatile line ranges so KV-cache prefixes stay identical across keystrokes.
     out.push_str(&format!(
-        "\n### Active File: {} (language: {}, editable lines {}-{})\n",
-        ctx.uri,
-        ctx.language_id,
-        ctx.editable_start_line + 1,
-        ctx.editable_end_line
+        "\n### Active File: {} (language: {})\n",
+        ctx.uri, ctx.language_id
     ));
     if !ctx.file_prefix.is_empty() {
+        out.push_str("### File Prefix (read-only)\n");
         out.push_str(&ctx.file_prefix);
         out.push('\n');
     }
-    out.push_str(EDITABLE_REGION_START);
-    out.push('\n');
-    for (idx, line) in ctx.editable_lines.iter().enumerate() {
-        if include_cursor && idx == ctx.cursor_in_editable.line {
-            let col = ctx.cursor_in_editable.column;
-            let before: String = line.chars().take(col).collect();
-            let after: String = line.chars().skip(col).collect();
-            out.push_str(&before);
-            out.push_str(CURSOR_MARKER);
-            out.push_str(&after);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    out.push_str(EDITABLE_REGION_END);
-    out.push('\n');
     if !ctx.file_suffix.is_empty() {
+        out.push_str("### File Suffix (read-only)\n");
         out.push_str(&ctx.file_suffix);
         out.push('\n');
     }
 }
 
 fn append_volatile_signals(out: &mut String, ctx: &PredictionContext) {
+    out.push_str("\n### Session Signals\n");
+    if !ctx.refactor_signals.is_empty() {
+        out.push_str("### Inferred Refactoring Intent\n");
+        out.push_str(&ctx.refactor_signals);
+    }
+    if let Some((src_uri, yank_text)) = &ctx.recent_yank {
+        out.push_str(&format!("### Recent Yank / Clipboard (from {src_uri})\n```\n{yank_text}\n```\n"));
+    }
     if !ctx.diagnostics.is_empty() {
         out.push_str("\n### Active Diagnostics\n");
         for (uri, diag) in &ctx.diagnostics {
@@ -239,6 +240,31 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext) {
             ));
         }
     }
+}
+
+fn append_editable_region(out: &mut String, ctx: &PredictionContext, include_cursor: bool) {
+    out.push_str(&format!(
+        "\n### Editable Region (lines {}-{})\n",
+        ctx.editable_start_line + 1,
+        ctx.editable_end_line
+    ));
+    out.push_str(EDITABLE_REGION_START);
+    out.push('\n');
+    for (idx, line) in ctx.editable_lines.iter().enumerate() {
+        if include_cursor && idx == ctx.cursor_in_editable.line {
+            let col = ctx.cursor_in_editable.column;
+            let before: String = line.chars().take(col).collect();
+            let after: String = line.chars().skip(col).collect();
+            out.push_str(&before);
+            out.push_str(CURSOR_MARKER);
+            out.push_str(&after);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push_str(EDITABLE_REGION_END);
+    out.push('\n');
 }
 
 #[derive(Deserialize)]

@@ -151,13 +151,18 @@ pub struct PredictionContext {
     pub jump_candidates: Vec<JumpCandidate>,
     /// Changed identifiers from recent edits (used by online confidence calibrator).
     pub changed_symbols: BTreeSet<String>,
+    /// Deterministic summary of detected renames and added/removed symbols.
+    pub refactor_signals: String,
+    /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
+    pub recent_yank: Option<(DocumentUri, String)>,
 }
 
-/// Maintains live open documents, passive viewport history, and on-disk `WorkspaceIndex`.
+/// Maintains live open documents, passive viewport history, yank memory, and on-disk `WorkspaceIndex`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceContext {
     documents: HashMap<DocumentUri, DocumentState>,
     recent_viewports: VecDeque<ViewportSnapshot>,
+    recent_yank: Option<(DocumentUri, String, u64)>,
     index: WorkspaceIndex,
     touch_clock: u64,
 }
@@ -251,6 +256,18 @@ impl WorkspaceContext {
         }
     }
 
+    /// Record recently yanked/copied code for cross-file intent inference.
+    pub fn record_yank(&mut self, uri: &str, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.touch_clock += 1;
+        let truncated_lines: String = trimmed.lines().take(30).collect::<Vec<_>>().join("\n");
+        let truncated: String = truncated_lines.chars().take(1_500).collect();
+        self.recent_yank = Some((uri.to_owned(), truncated, self.touch_clock));
+    }
+
     pub fn update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>) {
         if let Some(doc) = self.documents.get_mut(uri) {
             doc.diagnostics = diagnostics;
@@ -266,6 +283,7 @@ impl WorkspaceContext {
     }
 
     /// Build a complete, prefix-cache-friendly `PredictionContext` for `uri` at `cursor`.
+    /// Supports both open buffers and unopened files indexed on disk by `WorkspaceIndex`.
     pub fn build_context(
         &self,
         uri: &str,
@@ -274,14 +292,36 @@ impl WorkspaceContext {
         history: &EditHistory,
         config: &ContextConfig,
     ) -> Option<PredictionContext> {
-        let doc = self.documents.get(uri)?;
+        let owned_doc: DocumentState;
+        let doc = if let Some(open) = self.documents.get(uri) {
+            open
+        } else {
+            let indexed = self.index.file(uri)?;
+            owned_doc = DocumentState {
+                uri: uri.to_owned(),
+                language_id: infer_language_from_uri(uri).to_owned(),
+                lines: indexed.lines.clone(),
+                version: 0,
+                cursor,
+                diagnostics: Vec::new(),
+                last_touched: self.touch_clock,
+            };
+            &owned_doc
+        };
+
         let total_lines = doc.lines.len().max(1);
         let clamped_line = cursor.line.min(total_lines - 1);
         let line_len = doc.lines.get(clamped_line).map_or(0, |l| l.chars().count());
         let clamped_cursor = Position::new(clamped_line, cursor.column.min(line_len));
 
-        let mut editable_start = clamped_line.saturating_sub(config.editable_lines_above);
-        let mut editable_end = (clamped_line + config.editable_lines_below + 1).min(doc.lines.len());
+        // 16-line block-quantized editable window for KV-cache prefix stability across keystrokes.
+        let raw_start = clamped_line.saturating_sub(config.editable_lines_above);
+        let mut editable_start = (raw_start / 16) * 16;
+        let raw_end = (clamped_line + config.editable_lines_below + 1).min(doc.lines.len());
+        let mut editable_end = (raw_end.div_ceil(16) * 16)
+            .min(doc.lines.len())
+            .max(editable_start + 1)
+            .min(doc.lines.len());
         if config.scope_aware_window && !doc.lines.is_empty() {
             (editable_start, editable_end) = snap_editable_bounds(&doc.lines, editable_start, editable_end, 8);
         }
@@ -292,12 +332,14 @@ impl WorkspaceContext {
             doc.lines[editable_start..editable_end].to_vec()
         };
 
-        let prefix_start = editable_start.saturating_sub(config.prefix_lines);
+        // Quantize prefix start down to a 32-line boundary.
+        let prefix_start = (editable_start.saturating_sub(config.prefix_lines) / 32) * 32;
         let file_prefix = doc.lines[prefix_start..editable_start].join("\n");
         let suffix_end = (editable_end + config.suffix_lines).min(doc.lines.len());
         let file_suffix = doc.lines[editable_end..suffix_end].join("\n");
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
+        let removed_symbols = history.recent_removed_symbols(config.history_hunks);
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
 
@@ -307,6 +349,7 @@ impl WorkspaceContext {
             editable_start,
             editable_end,
             &changed_symbols,
+            &removed_symbols,
             &local_symbols,
             &imports,
             config,
@@ -329,6 +372,14 @@ impl WorkspaceContext {
         }
         diagnostics.truncate(16);
 
+        let recent_yank = self.recent_yank.as_ref().and_then(|(src, text, touched)| {
+            if touched + 20 >= self.touch_clock {
+                Some((src.clone(), text.clone()))
+            } else {
+                None
+            }
+        });
+
         Some(PredictionContext {
             uri: doc.uri.clone(),
             language_id: doc.language_id.clone(),
@@ -347,6 +398,8 @@ impl WorkspaceContext {
             edit_trajectory: history.format_trajectory(config.history_hunks),
             jump_candidates,
             changed_symbols,
+            refactor_signals: history.format_refactor_signals(config.history_hunks),
+            recent_yank,
         })
     }
 
@@ -358,6 +411,7 @@ impl WorkspaceContext {
         editable_start: usize,
         editable_end: usize,
         changed_symbols: &BTreeSet<String>,
+        removed_symbols: &BTreeSet<String>,
         local_symbols: &BTreeSet<String>,
         imports: &BTreeSet<String>,
         config: &ContextConfig,
@@ -460,7 +514,8 @@ impl WorkspaceContext {
             let mut matched_lines: BTreeMap<usize, (String, u32)> = BTreeMap::new();
             for (idx, line) in other.lines.iter().enumerate() {
                 if let Some(sym) = first_matching_symbol(line, changed_symbols) {
-                    let score = 95 + import_boost + recency_boost;
+                    let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
+                    let score = 95 + import_boost + recency_boost + removed_boost;
                     matched_lines.entry(idx).or_insert((format!("uses changed symbol `{sym}`"), score));
                     candidates.push(JumpCandidate {
                         target: JumpTarget {
@@ -492,17 +547,30 @@ impl WorkspaceContext {
 
         // 4. Unopened workspace files on disk via `WorkspaceIndex`!
         if !changed_symbols.is_empty() && self.index.file_count() > 0 {
-            let disk_hits = self.index.find_symbol_hits(changed_symbols, &open_uris, 16);
+            let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
+            let mut query_symbols = changed_symbols.clone();
+            for sym in &enclosing_symbols {
+                query_symbols.insert(sym.clone());
+            }
+            let disk_hits = self.index.find_symbol_hits(&query_symbols, &open_uris, 16);
             for (sym, hit) in disk_hits {
                 let Some(indexed) = self.index.file(&hit.uri) else { continue };
                 let import_boost = if uri_matches_imports(&hit.uri, imports) { 25 } else { 0 };
-                let score = 85 + import_boost;
+                let is_direct = changed_symbols.contains(&sym);
+                let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
+                let base_score = if is_direct { 85 } else { 80 };
+                let score = base_score + import_boost + removed_boost;
                 let line_text = indexed.lines.get(hit.line).map(|l| l.as_str()).unwrap_or("");
+                let reason = if is_direct {
+                    format!("workspace file references edited symbol `{sym}`")
+                } else {
+                    format!("workspace file references enclosing declaration `{sym}`")
+                };
                 candidates.push(JumpCandidate {
                     target: JumpTarget {
                         uri: hit.uri.clone(),
                         position: Position::new(hit.line, find_symbol_col(line_text, &sym)),
-                        reason: Some(format!("workspace file references edited symbol `{sym}`")),
+                        reason: Some(reason),
                         preview: Some(line_text.trim().to_owned()),
                     },
                     score,
@@ -512,7 +580,11 @@ impl WorkspaceContext {
                     &indexed.lines,
                     hit.line,
                     3,
-                    format!("unopened workspace file uses `{sym}`"),
+                    if is_direct {
+                        format!("unopened workspace file uses `{sym}`")
+                    } else {
+                        format!("unopened workspace file uses enclosing `{sym}`")
+                    },
                     score,
                 ));
             }
@@ -590,6 +662,97 @@ fn snap_editable_bounds(lines: &[String], start: usize, end: usize, max_expand: 
     }
 
     (new_start, new_end)
+}
+
+/// Walk upward from `cursor_line` to find the enclosing declaration header
+/// (struct/enum/trait/impl/fn/class/interface/function/def/func/type) and extract
+/// its primary declared identifier(s) so unopened callers are discovered even when
+/// only a field or body line changed.
+fn extract_enclosing_declaration_symbols(lines: &[String], cursor_line: usize) -> BTreeSet<String> {
+    let mut symbols = BTreeSet::new();
+    if lines.is_empty() {
+        return symbols;
+    }
+    let start = cursor_line.min(lines.len() - 1);
+    let floor = start.saturating_sub(40);
+    for i in (floor..=start).rev() {
+        let raw = &lines[i];
+        let t = raw.trim();
+        // If we cross a top-level closing brace above our starting line, we exited the enclosing item.
+        if i < start && raw.starts_with('}') {
+            break;
+        }
+        if let Some(decl_name) = parse_declaration_name(t) {
+            if decl_name.len() >= 3 {
+                symbols.insert(decl_name);
+            }
+            break;
+        }
+    }
+    symbols
+}
+
+fn parse_declaration_name(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed;
+    for prefix in [
+        "export default ",
+        "export ",
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "async ",
+        "unsafe ",
+        "abstract ",
+        "default ",
+    ] {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped.trim_start();
+        }
+    }
+    for kw in [
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "fn ",
+        "class ",
+        "interface ",
+        "function ",
+        "def ",
+        "func ",
+        "type ",
+    ] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            let after_kw = after_kw.trim_start();
+            // Skip generic params on `impl<T> Foo`
+            let after_generics = if after_kw.starts_with('<') {
+                let mut depth = 0usize;
+                let mut end = 0usize;
+                for (idx, ch) in after_kw.char_indices() {
+                    if ch == '<' {
+                        depth += 1;
+                    } else if ch == '>' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = idx + 1;
+                            break;
+                        }
+                    }
+                }
+                after_kw[end..].trim_start()
+            } else {
+                after_kw
+            };
+            let ident: String = after_generics
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
+    None
 }
 
 fn make_window_snippet(

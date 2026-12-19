@@ -111,7 +111,7 @@ fn tune_e2e_trajectory_export_and_recipe_generation() {
 fn tune_e2e_nep_benchmark_evaluates_copilot_sdk_backend() {
     let backend = copilot_sim_backend();
     let report = evaluate_backend(backend).unwrap();
-    assert_eq!(report.total_cases, 3);
+    assert_eq!(report.total_cases, 8);
     assert_eq!(report.exact_match_rate, 1.0, "expected 100% EMR on Copilot SDK sim: {report:?}");
     assert_eq!(report.position_accuracy, 1.0);
     assert_eq!(report.keep_accuracy, 1.0);

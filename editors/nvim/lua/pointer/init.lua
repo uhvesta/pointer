@@ -8,20 +8,28 @@ local config = {
   cmd = { "pointerd", "--stdio" },
   backend = nil,
   config_path = nil,
+  calibrator_path = nil,
   debounce_ms = 90,
   auto_trigger = true,
+  respect_pum = true,
   keymaps = {
     accept_or_jump = "<Tab>",
+    accept_word = "<M-Right>",
+    accept_line = "<M-Down>",
     dismiss = "<C-]>",
     trigger = "<M-\\>",
   },
 }
 
 local enabled = true
+local active_backend_name = "pointer"
+local available_backends = {}
 local active_prediction = nil
 local active_bufnr = nil
 local debounce_timer = nil
+local applying_edit = false
 local buf_versions = {}
+local last_synced_tick = {}
 
 local function buf_uri(bufnr)
   local name = vim.api.nvim_buf_get_name(bufnr)
@@ -35,12 +43,17 @@ local function buf_text(bufnr)
   return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
 end
 
-local function cursor_pos()
+-- Returns 0-indexed (line, Unicode char column) matching pointer_core::Position.
+local function cursor_pos(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
   local pos = vim.api.nvim_win_get_cursor(0)
-  return { line = pos[1] - 1, column = pos[2] }
+  local line0 = math.max(0, pos[1] - 1)
+  local char_col = ui.byte_to_char_col(bufnr, line0, pos[2])
+  return { line = line0, column = char_col }
 end
 
 local function sync_diagnostics(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then return end
   local raw = vim.diagnostic.get(bufnr)
   local severity_map = {
     [vim.diagnostic.severity.ERROR] = "error",
@@ -50,10 +63,11 @@ local function sync_diagnostics(bufnr)
   }
   local out = {}
   for _, d in ipairs(raw) do
+    local end_lnum = d.end_lnum or d.lnum
     table.insert(out, {
       range = {
-        start = { line = d.lnum, column = d.col },
-        ["end"] = { line = d.end_lnum or d.lnum, column = d.end_col or d.col },
+        start = { line = d.lnum, column = ui.byte_to_char_col(bufnr, d.lnum, d.col) },
+        ["end"] = { line = end_lnum, column = ui.byte_to_char_col(bufnr, end_lnum, d.end_col or d.col) },
       },
       severity = severity_map[d.severity] or "warning",
       message = d.message,
@@ -66,9 +80,9 @@ local function sync_diagnostics(bufnr)
   })
 end
 
-function M.dismiss()
-  if active_prediction and active_prediction.id then
-    rpc.notify("pointer/feedback", { id = active_prediction.id, outcome = "rejected" })
+local function clear_active(outcome)
+  if active_prediction and active_prediction.id and outcome then
+    rpc.notify("pointer/feedback", { id = active_prediction.id, outcome = outcome })
   end
   active_prediction = nil
   if active_bufnr then
@@ -77,19 +91,37 @@ function M.dismiss()
   end
 end
 
+function M.dismiss()
+  clear_active("rejected")
+end
+
+function M.statusline()
+  if not enabled then
+    return "⚡ pointer [off]"
+  end
+  return "⚡ " .. active_backend_name
+end
+
 function M.trigger(kind)
   if not enabled or not rpc.is_running() then return end
   local bufnr = vim.api.nvim_get_current_buf()
   if vim.bo[bufnr].buftype ~= "" then return end
 
   local uri = buf_uri(bufnr)
-  local pos = cursor_pos()
+  local pos = cursor_pos(bufnr)
   rpc.request("pointer/predict", {
     uri = uri,
     position = pos,
     trigger = kind or "automatic",
   }, function(err, pred)
-    if err or not pred or not pred.action then return end
+    if err or type(pred) ~= "table" or type(pred.action) ~= "table" then return end
+    if not vim.api.nvim_buf_is_valid(bufnr) then return end
+    if bufnr ~= vim.api.nvim_get_current_buf() then return end
+    -- Discard stale non-cached responses if the buffer moved ahead without rebasing.
+    local cur_ver = buf_versions[bufnr] or 1
+    if not pred.from_cache and (pred.document_version or 0) > 0 and pred.document_version < cur_ver then
+      return
+    end
     if pred.action.kind == "keep" then
       active_prediction = nil
       ui.clear(bufnr)
@@ -117,6 +149,56 @@ function M.has_prediction()
   return active_prediction ~= nil and active_prediction.action ~= nil and active_prediction.action.kind ~= "keep"
 end
 
+local function apply_edits_utf8(bufnr, edits)
+  local sorted = vim.deepcopy(edits)
+  table.sort(sorted, function(a, b)
+    if a.range.start.line ~= b.range.start.line then
+      return a.range.start.line > b.range.start.line
+    end
+    return a.range.start.column > b.range.start.column
+  end)
+  applying_edit = true
+  local ok, err = pcall(function()
+    local next_cursor = nil
+    for _, edit in ipairs(sorted) do
+      local lines = vim.split(edit.new_text or "", "\n", { plain = true })
+      local s_line = edit.range.start.line
+      local e_line = edit.range["end"].line
+      local s_byte = ui.char_to_byte_col(bufnr, s_line, edit.range.start.column or 0)
+      local e_byte = ui.char_to_byte_col(bufnr, e_line, edit.range["end"].column or 0)
+      if #sorted == 1
+        and s_line == e_line
+        and (edit.range.start.column or 0) == (edit.range["end"].column or 0)
+        and bufnr == vim.api.nvim_get_current_buf()
+      then
+        if #lines == 1 then
+          next_cursor = { s_line + 1, s_byte + #lines[1] }
+        else
+          next_cursor = { s_line + #lines, #lines[#lines] }
+        end
+      end
+      vim.api.nvim_buf_set_text(bufnr, s_line, s_byte, e_line, e_byte, lines)
+    end
+    if next_cursor then
+      pcall(vim.api.nvim_win_set_cursor, 0, next_cursor)
+    end
+  end)
+  applying_edit = false
+  if ok then
+    buf_versions[bufnr] = (buf_versions[bufnr] or 1) + 1
+    last_synced_tick[bufnr] = vim.api.nvim_buf_get_changedtick(bufnr)
+    rpc.notify("pointer/didChange", {
+      uri = buf_uri(bufnr),
+      text = buf_text(bufnr),
+      version = buf_versions[bufnr],
+      cursor = cursor_pos(bufnr),
+    })
+  else
+    vim.notify("[pointer.nvim] failed applying edit: " .. tostring(err), vim.log.levels.ERROR)
+  end
+  return ok
+end
+
 function M.accept_or_jump()
   if not M.has_prediction() then
     return false
@@ -124,33 +206,19 @@ function M.accept_or_jump()
   local pred = active_prediction
   local bufnr = active_bufnr or vim.api.nvim_get_current_buf()
   active_prediction = nil
+  active_bufnr = nil
   ui.clear(bufnr)
 
   local action = pred.action
   if action.kind == "edit" and action.edits then
-    -- Apply edits in reverse order so earlier offsets stay valid.
-    local edits = vim.deepcopy(action.edits)
-    table.sort(edits, function(a, b)
-      if a.range.start.line ~= b.range.start.line then
-        return a.range.start.line > b.range.start.line
-      end
-      return a.range.start.column > b.range.start.column
-    end)
-    for _, edit in ipairs(edits) do
-      local lines = vim.split(edit.new_text or "", "\n", { plain = true })
-      vim.api.nvim_buf_set_text(
-        bufnr,
-        edit.range.start.line,
-        edit.range.start.column,
-        edit.range["end"].line,
-        edit.range["end"].column,
-        lines
-      )
+    if not apply_edits_utf8(bufnr, action.edits) then
+      return false
     end
     rpc.notify("pointer/feedback", { id = pred.id, outcome = "accepted" })
-    -- Immediately check for Tab-Tab-Tab follow-up jump!
     vim.schedule(function()
-      M.trigger("after_accept")
+      if vim.api.nvim_get_current_buf() == bufnr then
+        M.trigger("after_accept")
+      end
     end)
     return true
   elseif action.kind == "jump" and action.target then
@@ -159,13 +227,15 @@ function M.accept_or_jump()
     if target.uri ~= current_uri then
       vim.cmd.edit(vim.fn.fnameescape(target.uri))
     end
-    local target_line = math.max(1, (target.position.line or 0) + 1)
-    local target_col = math.max(0, target.position.column or 0)
-    pcall(vim.api.nvim_win_set_cursor, 0, { target_line, target_col })
+    local cur_buf = vim.api.nvim_get_current_buf()
+    local target_line0 = math.max(0, math.min((target.position.line or 0), vim.api.nvim_buf_line_count(cur_buf) - 1))
+    local target_byte = ui.char_to_byte_col(cur_buf, target_line0, target.position.column or 0)
+    pcall(vim.api.nvim_win_set_cursor, 0, { target_line0 + 1, target_byte })
     rpc.notify("pointer/feedback", { id = pred.id, outcome = "accepted" })
-    -- After jumping, automatically predict the edit at the new location!
     vim.schedule(function()
-      M.trigger("automatic")
+      if vim.api.nvim_get_current_buf() == cur_buf then
+        M.trigger("automatic")
+      end
     end)
     return true
   end
@@ -182,22 +252,16 @@ function M.accept_partial(granularity)
     id = pred.id,
     granularity = granularity or "word",
   }, function(err, res)
-    if err or not res or not res.accepted_edit then return end
-    local edit = res.accepted_edit
-    local lines = vim.split(edit.new_text or "", "\n", { plain = true })
-    vim.api.nvim_buf_set_text(
-      bufnr,
-      edit.range.start.line,
-      edit.range.start.column,
-      edit.range["end"].line,
-      edit.range["end"].column,
-      lines
-    )
-    if res.remaining_prediction then
+    if err or type(res) ~= "table" or type(res.accepted_edit) ~= "table" then return end
+    if not vim.api.nvim_buf_is_valid(bufnr) then return end
+    apply_edits_utf8(bufnr, { res.accepted_edit })
+    if type(res.remaining_prediction) == "table" then
       active_prediction = res.remaining_prediction
+      active_bufnr = bufnr
       ui.render_prediction(bufnr, active_prediction)
     else
       active_prediction = nil
+      active_bufnr = nil
       ui.clear(bufnr)
     end
   end)
@@ -206,7 +270,11 @@ end
 
 function M.configure(patch, cb)
   rpc.request("pointer/configure", patch, function(err, res)
-    if cb then cb(err, res) end
+    if cb then
+      cb(err, res)
+    elseif not err then
+      vim.notify("[pointer.nvim] updated tuning config", vim.log.levels.INFO)
+    end
   end)
 end
 
@@ -220,12 +288,33 @@ function M.export_trajectories(path, cb)
   end)
 end
 
+function M.doctor(cb)
+  rpc.request("pointer/doctor", {}, function(err, res)
+    if cb then
+      cb(err, res)
+      return
+    end
+    if err then
+      vim.notify("[pointer.nvim] doctor error: " .. tostring(err.message), vim.log.levels.ERROR)
+      return
+    end
+    local lines = { "[pointer.nvim] Doctor (" .. tostring(res.active_backend) .. "):" }
+    for _, b in ipairs(res.backends or {}) do
+      local tag = b.ready and "OK" or "WARN"
+      table.insert(lines, string.format("  [%s] %s (%s): %s", tag, b.name, b.kind, b.detail))
+    end
+    vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
+  end)
+end
+
 function M.switch_backend(name)
   rpc.request("pointer/switchBackend", { name = name }, function(err, res)
     if err then
       vim.notify("[pointer.nvim] " .. tostring(err.message), vim.log.levels.ERROR)
     else
-      vim.notify("[pointer.nvim] active backend: " .. res.active_backend, vim.log.levels.INFO)
+      active_backend_name = res.active_backend or name
+      available_backends = res.available_backends or available_backends
+      vim.notify("[pointer.nvim] active backend: " .. active_backend_name, vim.log.levels.INFO)
     end
   end)
 end
@@ -237,11 +326,14 @@ function M.status()
       return
     end
     local s = res.status
+    active_backend_name = s.active_backend or active_backend_name
+    available_backends = res.available_backends or available_backends
     vim.notify(
       string.format(
-        "[pointer.nvim] backend=%s docs=%d history=%d accept=%.0f%% (%d/%d) available=[%s]",
+        "[pointer.nvim] backend=%s docs=%d indexed=%d history=%d accept=%.0f%% (%d/%d) available=[%s]",
         s.active_backend,
         s.open_documents,
+        s.indexed_files or 0,
         s.history_hunks,
         (s.accept_rate or 0) * 100,
         s.accepted_count or 0,
@@ -253,6 +345,24 @@ function M.status()
   end)
 end
 
+local function parse_tune_arg(raw)
+  local ok, decoded = pcall(vim.json.decode, raw)
+  if ok and type(decoded) == "table" then
+    return decoded
+  end
+  local patch = {}
+  for k, v in raw:gmatch("([%w_]+)=([%w%.-]+)") do
+    if v == "true" then
+      patch[k] = true
+    elseif v == "false" then
+      patch[k] = false
+    else
+      patch[k] = tonumber(v) or v
+    end
+  end
+  return patch
+end
+
 function M.setup(opts)
   config = vim.tbl_deep_extend("force", config, opts or {})
 
@@ -260,8 +370,14 @@ function M.setup(opts)
     rpc.request("pointer/initialize", {
       workspace_root = vim.fn.getcwd(),
       config_path = config.config_path,
+      calibrator_path = config.calibrator_path,
       backend = config.backend,
-    }, function() end)
+    }, function(err, res)
+      if not err and res then
+        active_backend_name = res.active_backend or active_backend_name
+        available_backends = res.available_backends or {}
+      end
+    end)
   end)
 
   local group = vim.api.nvim_create_augroup("PointerNEP", { clear = true })
@@ -270,7 +386,11 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       if vim.bo[ev.buf].buftype ~= "" then return end
+      if active_bufnr and active_bufnr ~= ev.buf then
+        clear_active("ignored")
+      end
       buf_versions[ev.buf] = buf_versions[ev.buf] or 1
+      last_synced_tick[ev.buf] = vim.api.nvim_buf_get_changedtick(ev.buf)
       rpc.notify("pointer/didOpen", {
         uri = buf_uri(ev.buf),
         language_id = vim.bo[ev.buf].filetype or "plaintext",
@@ -285,13 +405,19 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       if vim.bo[ev.buf].buftype ~= "" then return end
+      local tick = vim.api.nvim_buf_get_changedtick(ev.buf)
+      if last_synced_tick[ev.buf] == tick then return end
+      last_synced_tick[ev.buf] = tick
       buf_versions[ev.buf] = (buf_versions[ev.buf] or 1) + 1
       rpc.notify("pointer/didChange", {
         uri = buf_uri(ev.buf),
         text = buf_text(ev.buf),
         version = buf_versions[ev.buf],
+        cursor = cursor_pos(ev.buf),
       })
-      schedule_trigger()
+      if not applying_edit then
+        schedule_trigger()
+      end
     end,
   })
 
@@ -299,9 +425,52 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       if vim.bo[ev.buf].buftype ~= "" then return end
+      local pos = cursor_pos(ev.buf)
       rpc.notify("pointer/didMoveCursor", {
         uri = buf_uri(ev.buf),
-        position = cursor_pos(),
+        position = pos,
+      })
+      -- Distinguish ignoring a suggestion by moving away in Normal mode vs explicit reject.
+      if active_prediction
+        and active_bufnr == ev.buf
+        and active_prediction.action
+        and active_prediction.action.kind == "edit"
+        and active_prediction.action.edits
+        and active_prediction.action.edits[1]
+      then
+        local edit_line = active_prediction.action.edits[1].range.start.line
+        if math.abs(pos.line - edit_line) > 3 then
+          clear_active("ignored")
+        end
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TextYankPost", {
+    group = group,
+    callback = function(ev)
+      if vim.bo[ev.buf].buftype ~= "" then return end
+      local contents = vim.v.event and vim.v.event.regcontents or {}
+      local text = table.concat(contents, "\n")
+      if text ~= "" then
+        rpc.notify("pointer/didYank", {
+          uri = buf_uri(ev.buf),
+          text = text,
+        })
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    callback = function(ev)
+      if vim.bo[ev.buf].buftype ~= "" then return end
+      local top = math.max(0, vim.fn.line("w0") - 1)
+      local bot = vim.fn.line("w$")
+      rpc.notify("pointer/didView", {
+        uri = buf_uri(ev.buf),
+        start_line = top,
+        end_line = bot,
       })
     end,
   })
@@ -323,11 +492,27 @@ function M.setup(opts)
 
   if config.keymaps.accept_or_jump then
     vim.keymap.set({ "i", "n" }, config.keymaps.accept_or_jump, function()
+      local is_jump = active_prediction and active_prediction.action and active_prediction.action.kind == "jump"
+      if config.respect_pum and vim.fn.pumvisible() == 1 and not is_jump then
+        return vim.api.nvim_replace_termcodes(config.keymaps.accept_or_jump, true, false, true)
+      end
       if M.accept_or_jump() then
         return ""
       end
       return vim.api.nvim_replace_termcodes(config.keymaps.accept_or_jump, true, false, true)
     end, { expr = true, silent = true, desc = "Pointer: Accept edit or jump" })
+  end
+
+  if config.keymaps.accept_word then
+    vim.keymap.set("i", config.keymaps.accept_word, function()
+      M.accept_partial("word")
+    end, { desc = "Pointer: Accept next word" })
+  end
+
+  if config.keymaps.accept_line then
+    vim.keymap.set("i", config.keymaps.accept_line, function()
+      M.accept_partial("line")
+    end, { desc = "Pointer: Accept next line" })
   end
 
   if config.keymaps.dismiss then
@@ -342,9 +527,30 @@ function M.setup(opts)
 
   vim.api.nvim_create_user_command("PointerBackend", function(args)
     M.switch_backend(args.args)
-  end, { nargs = 1, desc = "Switch active Pointer backend" })
+  end, {
+    nargs = 1,
+    complete = function(lead)
+      local matches = {}
+      for _, name in ipairs(available_backends) do
+        if name:find(lead, 1, true) == 1 then
+          table.insert(matches, name)
+        end
+      end
+      return matches
+    end,
+    desc = "Switch active Pointer backend",
+  })
 
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
+  vim.api.nvim_create_user_command("PointerDoctor", function()
+    M.doctor()
+  end, { desc = "Run Pointer backend health check" })
+  vim.api.nvim_create_user_command("PointerExport", function(args)
+    M.export_trajectories(args.args)
+  end, { nargs = 1, complete = "file", desc = "Export captured trajectories to JSONL" })
+  vim.api.nvim_create_user_command("PointerTune", function(args)
+    M.configure(parse_tune_arg(args.args))
+  end, { nargs = "+", desc = "Tune Pointer hyperparameters live (JSON or key=val)" })
   vim.api.nvim_create_user_command("PointerTrigger", function()
     M.trigger("explicit")
   end, { desc = "Explicitly trigger Pointer prediction" })

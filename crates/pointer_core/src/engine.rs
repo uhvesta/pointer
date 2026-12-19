@@ -13,10 +13,12 @@ use crate::calibration::OnlineCalibrator;
 use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
 use crate::history::{EditHistory, EditHistoryConfig};
 use crate::prompt::{compile_prompt, parse_completion};
-use crate::speculative::{PartialAcceptGranularity, SpeculativeCache, split_partial_accept};
+use crate::speculative::{
+    PartialAcceptGranularity, SpeculativeCache, rebase_insertion_onto_current, split_partial_accept,
+};
 use crate::types::{
-    BackendCompletion, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, Position,
-    Prediction, PredictionAction, PromptFormat, TextEdit, TriggerKind,
+    BackendCompletion, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
+    Position, Prediction, PredictionAction, PromptFormat, TextEdit, TriggerKind,
 };
 
 /// Pluggable backend interface implemented by any LLM provider (OpenAI-compatible, Ollama,
@@ -233,8 +235,16 @@ impl PointerEngine {
         self.workspace.record_viewport(uri, start_line, end_line);
     }
 
+    pub fn did_yank(&mut self, uri: &str, text: &str) {
+        self.workspace.record_yank(uri, text);
+    }
+
     pub fn did_update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>) {
         self.workspace.update_diagnostics(uri, diagnostics);
+    }
+
+    pub fn enable_prefetch(&self) -> bool {
+        self.config.enable_prefetch
     }
 
     pub fn build_context(&self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<PredictionContext> {
@@ -337,47 +347,68 @@ impl PointerEngine {
         }
     }
 
-    /// Speculatively prefetch the edit for the active prediction's `next_jump` target
-    /// so that pressing `Tab` to jump immediately displays the target edit at 0 ms!
-    pub fn prefetch_next_jump(&mut self) -> Result<bool> {
+    /// Prepare a background prefetch for the active prediction's `next_jump` target
+    /// so the backend call can execute **without holding the engine mutex**.
+    pub fn prepare_prefetch(&self) -> Option<(JumpTarget, PreparedPrediction)> {
         if !self.config.enable_prefetch {
-            return Ok(false);
+            return None;
         }
         let target = self.cache.active().and_then(|p| match &p.action {
             PredictionAction::Edit { next_jump, .. } => next_jump.clone(),
             PredictionAction::Jump { target } => Some(target.clone()),
             PredictionAction::Keep => None,
-        });
-        let Some(target) = target else {
-            return Ok(false);
-        };
-        let Some(ctx) = self.build_context(&target.uri, target.position, TriggerKind::Automatic) else {
-            return Ok(false);
-        };
+        })?;
+        let ctx = self.build_context(&target.uri, target.position, TriggerKind::Automatic)?;
         let format = self.backend.prompt_format();
         let prompt = compile_prompt(&ctx, format);
-        let completion = self.backend.complete(&prompt)?;
-        let action = parse_completion(&ctx, format, &completion.text);
+        let prepared = PreparedPrediction {
+            ctx,
+            format,
+            prompt,
+            backend: Arc::clone(&self.backend),
+        };
+        Some((target, prepared))
+    }
+
+    /// Commit the result of a lock-free prefetch into the speculative prefetch cache.
+    pub fn finalize_prefetch(
+        &mut self,
+        target: JumpTarget,
+        prepared: PreparedPrediction,
+        completion: BackendCompletion,
+    ) -> bool {
+        let action = parse_completion(&prepared.ctx, prepared.format, &completion.text);
         if matches!(action, PredictionAction::Keep) {
-            return Ok(false);
+            return false;
         }
         let id = self.alloc_id();
-        let confidence = self.calibrator.score_and_track(&id, &ctx, &action);
+        let confidence = self.calibrator.score_and_track(&id, &prepared.ctx, &action);
         let pred = Prediction {
             id,
             action,
             confidence,
             backend: completion.backend_name,
-            document_version: ctx.document_version,
+            document_version: prepared.ctx.document_version,
             latency_ms: 0,
             from_cache: true,
         };
         self.cache.store_prefetched(target.uri, target.position.line, pred);
-        Ok(true)
+        true
     }
 
-    /// Predict the next edit or cursor jump at `(uri, cursor)`.
-    pub fn predict(&mut self, uri: &str, cursor: Position, trigger: TriggerKind) -> Result<Prediction> {
+    /// Speculatively prefetch the edit for the active prediction's `next_jump` target
+    /// so that pressing `Tab` to jump immediately displays the target edit at 0 ms!
+    pub fn prefetch_next_jump(&mut self) -> Result<bool> {
+        let Some((target, prepared)) = self.prepare_prefetch() else {
+            return Ok(false);
+        };
+        let (completion, _) = prepared.execute()?;
+        Ok(self.finalize_prefetch(target, prepared, completion))
+    }
+
+    /// Stage 1 (lock-held, <0.2ms): check pending Tab-Tab-Tab jump, prefetch cache,
+    /// and zero-latency speculative forward-stability cache.
+    pub fn try_fast_predict(&mut self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<Prediction> {
         let doc_version = self.workspace.document(uri).map_or(0, |d| d.version);
 
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
@@ -395,7 +426,7 @@ impl PointerEngine {
                 from_cache: true,
             };
             self.cache.store(pred.clone());
-            return Ok(pred);
+            return Some(pred);
         }
 
         // 2. Zero-latency prefetched edit hit (after jumping to a predicted target).
@@ -404,7 +435,7 @@ impl PointerEngine {
             && let Some(prefetched) = self.cache.take_prefetched(uri, cursor.line)
         {
             self.cache.store(prefetched.clone());
-            return Ok(prefetched);
+            return Some(prefetched);
         }
 
         // 3. Zero-latency speculative prefix reuse when the user keeps typing matching chars.
@@ -413,37 +444,99 @@ impl PointerEngine {
             && let Some(doc) = self.workspace.document(uri)
             && let Some(hit) = self.cache.try_speculative_hit(&doc.uri, &doc.lines, cursor, doc.version)
         {
-            return Ok(hit);
+            return Some(hit);
         }
 
-        // 4. Full prediction pipeline.
-        let Some(ctx) = self.build_context(uri, cursor, trigger) else {
-            return Ok(self.keep_prediction(doc_version, 0));
-        };
+        None
+    }
 
+    /// Stage 2 (lock-held, <0.5ms): snapshot context and compile prompt so the backend
+    /// HTTP/SDK call can run completely **without holding any mutex**.
+    pub fn prepare_prediction(&self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<PreparedPrediction> {
+        let ctx = self.build_context(uri, cursor, trigger)?;
         let format = self.backend.prompt_format();
         let prompt = compile_prompt(&ctx, format);
-        let started = Instant::now();
-        let completion = self.backend.complete(&prompt)?;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Some(PreparedPrediction {
+            ctx,
+            format,
+            prompt,
+            backend: Arc::clone(&self.backend),
+        })
+    }
 
-        let action = parse_completion(&ctx, format, &completion.text);
+    /// Stage 3 (lock-held, <0.2ms): parse completion, apply **post-hoc in-flight rebasing**
+    /// if the user kept typing while the LLM request was in flight, calibrate confidence,
+    /// record pending trajectory, and update the speculative cache.
+    pub fn finalize_prediction(
+        &mut self,
+        prepared: PreparedPrediction,
+        completion: BackendCompletion,
+        elapsed_ms: u64,
+    ) -> Prediction {
+        let latency_ms = completion.latency_ms.max(elapsed_ms);
+        let mut action = parse_completion(&prepared.ctx, prepared.format, &completion.text);
+        let mut out_version = prepared.ctx.document_version;
+
+        // Post-hoc in-flight rebasing when document advanced while LLM request was running.
+        if let Some(cur_doc) = self.workspace.document(&prepared.ctx.uri)
+            && cur_doc.version > prepared.ctx.document_version
+        {
+            out_version = cur_doc.version;
+            match action {
+                PredictionAction::Edit { ref uri, ref edits, ref next_jump }
+                    if edits.len() == 1 && edits[0].is_pure_insertion() =>
+                {
+                    match rebase_insertion_onto_current(&edits[0], &cur_doc.lines, cur_doc.cursor) {
+                        Some(Some(rebased_edit)) => {
+                            action = PredictionAction::Edit {
+                                uri: uri.clone(),
+                                edits: vec![rebased_edit],
+                                next_jump: next_jump.clone(),
+                            };
+                        }
+                        Some(None) => {
+                            action = match next_jump.clone() {
+                                Some(target) => PredictionAction::Jump { target },
+                                None => PredictionAction::Keep,
+                            };
+                        }
+                        None => {
+                            // User diverged incompatibly while request was in flight -> suppress stale suggestion.
+                            self.cache.clear();
+                            return self.keep_prediction(cur_doc.version, latency_ms);
+                        }
+                    }
+                }
+                PredictionAction::Edit { .. } => {
+                    // Replacement edit: only apply if editable region is still unchanged.
+                    let cur_slice = cur_doc
+                        .lines
+                        .get(prepared.ctx.editable_start_line..prepared.ctx.editable_end_line);
+                    if cur_slice != Some(prepared.ctx.editable_lines.as_slice()) {
+                        self.cache.clear();
+                        return self.keep_prediction(cur_doc.version, latency_ms);
+                    }
+                }
+                PredictionAction::Jump { .. } | PredictionAction::Keep => {}
+            }
+        }
+
         let id = self.alloc_id();
-        let confidence = self.calibrator.score_and_track(&id, &ctx, &action);
-
-        let gated_action = if self.config.enable_calibration_gate && !self.calibrator.should_show(confidence, trigger) {
+        let confidence = self.calibrator.score_and_track(&id, &prepared.ctx, &action);
+        let gated_action = if self.config.enable_calibration_gate
+            && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
+        {
             PredictionAction::Keep
         } else {
             action
         };
 
-        let latency_ms = completion.latency_ms.max(elapsed_ms);
         let prediction = Prediction {
             id: id.clone(),
             action: gated_action.clone(),
             confidence,
             backend: completion.backend_name.clone(),
-            document_version: ctx.document_version,
+            document_version: out_version,
             latency_ms,
             from_cache: false,
         };
@@ -452,13 +545,13 @@ impl PointerEngine {
             self.pending_trajectory = Some((
                 id,
                 PendingTrajectory {
-                    uri: ctx.uri,
-                    language_id: ctx.language_id,
+                    uri: prepared.ctx.uri,
+                    language_id: prepared.ctx.language_id,
                     backend: completion.backend_name,
-                    prompt_format: format,
-                    system_prompt: prompt.system,
-                    user_prompt: prompt.prompt,
-                    editable_before: ctx.editable_lines.join("\n"),
+                    prompt_format: prepared.format,
+                    system_prompt: prepared.prompt.system,
+                    user_prompt: prepared.prompt.prompt,
+                    editable_before: prepared.ctx.editable_lines.join("\n"),
                     raw_completion: completion.text,
                     action: gated_action,
                     latency_ms,
@@ -469,7 +562,33 @@ impl PointerEngine {
         } else {
             self.cache.clear();
         }
-        Ok(prediction)
+        prediction
+    }
+
+    /// Predict the next edit or cursor jump at `(uri, cursor)` synchronously.
+    pub fn predict(&mut self, uri: &str, cursor: Position, trigger: TriggerKind) -> Result<Prediction> {
+        if let Some(hit) = self.try_fast_predict(uri, cursor, trigger) {
+            return Ok(hit);
+        }
+        let doc_version = self.workspace.document(uri).map_or(0, |d| d.version);
+        let Some(prepared) = self.prepare_prediction(uri, cursor, trigger) else {
+            return Ok(self.keep_prediction(doc_version, 0));
+        };
+        let (completion, elapsed_ms) = prepared.execute()?;
+        Ok(self.finalize_prediction(prepared, completion, elapsed_ms))
+    }
+
+    /// Return a `Keep` prediction for the given document version.
+    pub fn keep_prediction(&mut self, version: u64, latency_ms: u64) -> Prediction {
+        Prediction {
+            id: self.alloc_id(),
+            action: PredictionAction::Keep,
+            confidence: 0.0,
+            backend: self.backend.name().to_owned(),
+            document_version: version,
+            latency_ms,
+            from_cache: false,
+        }
     }
 
     /// Return captured trajectories for fine-tuning export.
@@ -501,16 +620,22 @@ impl PointerEngine {
         self.next_prediction_id += 1;
         id
     }
+}
 
-    fn keep_prediction(&mut self, version: u64, latency_ms: u64) -> Prediction {
-        Prediction {
-            id: self.alloc_id(),
-            action: PredictionAction::Keep,
-            confidence: 0.0,
-            backend: self.backend.name().to_owned(),
-            document_version: version,
-            latency_ms,
-            from_cache: false,
-        }
+/// Self-contained snapshot of a prediction request that can execute against a backend
+/// **without holding any mutex or borrow on `PointerEngine`**.
+pub struct PreparedPrediction {
+    pub ctx: PredictionContext,
+    pub format: PromptFormat,
+    pub prompt: CompiledPrompt,
+    pub backend: Arc<dyn PredictionBackend>,
+}
+
+impl PreparedPrediction {
+    /// Execute the backend call and return `(completion, elapsed_ms)`.
+    pub fn execute(&self) -> Result<(BackendCompletion, u64)> {
+        let started = Instant::now();
+        let completion = self.backend.complete(&self.prompt)?;
+        Ok((completion, started.elapsed().as_millis() as u64))
     }
 }
