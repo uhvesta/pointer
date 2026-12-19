@@ -58,6 +58,8 @@ pub struct SymbolHit {
 pub struct WorkspaceIndex {
     root: Option<PathBuf>,
     files: HashMap<String, IndexedFile>,
+    /// Tracks symbols indexed per file so re-indexing removes stale hits in O(file symbols).
+    file_symbols: HashMap<String, Vec<String>>,
     /// Maps identifier -> list of `(uri, 0-indexed line)` hits.
     inverted: HashMap<String, Vec<SymbolHit>>,
 }
@@ -67,6 +69,7 @@ impl WorkspaceIndex {
     pub fn index_directory(&mut self, root: &Path) {
         self.root = Some(root.to_path_buf());
         self.files.clear();
+        self.file_symbols.clear();
         self.inverted.clear();
 
         let mut stack = vec![root.to_path_buf()];
@@ -104,21 +107,27 @@ impl WorkspaceIndex {
         }
     }
 
-    /// Add or refresh a single file in the index (e.g. on save).
+    /// Add or refresh a single file in the index (e.g. on save) in O(symbols in file).
     pub fn index_file_content(&mut self, relative_uri: String, text: &str) {
-        // Remove stale inverted entries if updating an existing file.
-        if self.files.contains_key(&relative_uri) {
-            for hits in self.inverted.values_mut() {
-                hits.retain(|h| h.uri != relative_uri);
+        if let Some(old_syms) = self.file_symbols.remove(&relative_uri) {
+            for sym in old_syms {
+                if let Some(hits) = self.inverted.get_mut(&sym) {
+                    hits.retain(|h| h.uri != relative_uri);
+                    if hits.is_empty() {
+                        self.inverted.remove(&sym);
+                    }
+                }
             }
         }
 
         let lines = split_lines(text);
         let outline = extract_outline(&lines);
+        let mut seen_syms = BTreeSet::new();
 
         for (line_idx, line) in lines.iter().enumerate() {
             let idents = extract_identifiers(std::slice::from_ref(line));
             for ident in idents {
+                seen_syms.insert(ident.clone());
                 let entry = self.inverted.entry(ident).or_default();
                 if entry.len() < 128 {
                     entry.push(SymbolHit {
@@ -129,6 +138,8 @@ impl WorkspaceIndex {
             }
         }
 
+        self.file_symbols
+            .insert(relative_uri.clone(), seen_syms.into_iter().collect());
         self.files.insert(
             relative_uri.clone(),
             IndexedFile {
@@ -137,6 +148,57 @@ impl WorkspaceIndex {
                 outline,
             },
         );
+    }
+
+    /// Remove a file and all of its inverted symbol hits from the index.
+    pub fn remove_file(&mut self, relative_uri: &str) {
+        self.files.remove(relative_uri);
+        if let Some(old_syms) = self.file_symbols.remove(relative_uri) {
+            for sym in old_syms {
+                if let Some(hits) = self.inverted.get_mut(&sym) {
+                    hits.retain(|h| h.uri != relative_uri);
+                    if hits.is_empty() {
+                        self.inverted.remove(&sym);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return deterministic compact outlines `(uri, outline)` for unopened files whose
+    /// filename stem matches `imports`.
+    pub fn find_imported_outlines(
+        &self,
+        imports: &BTreeSet<String>,
+        exclude_uris: &BTreeSet<String>,
+        max_files: usize,
+    ) -> Vec<(String, String)> {
+        if imports.is_empty() || max_files == 0 {
+            return Vec::new();
+        }
+        let mut uris: Vec<&String> = self.files.keys().collect();
+        uris.sort();
+        let mut out = Vec::new();
+        for uri in uris {
+            if exclude_uris.contains(uri.as_str()) {
+                continue;
+            }
+            let stem = uri
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(uri.as_str())
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem.len() >= 3 && imports.contains(&stem) && let Some(outline) = self.format_outline(uri, 12) {
+                out.push((uri.clone(), outline));
+                if out.len() >= max_files {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Find occurrences of any symbol in `symbols`, excluding `exclude_uris`.
@@ -257,5 +319,31 @@ mod tests {
 
         let outline = index.format_outline("src/unopened_caller.rs", 10).unwrap();
         assert!(outline.contains("pub fn render_dialog() -> ButtonProps"));
+    }
+
+    #[test]
+    fn incremental_reindex_and_imported_outlines() {
+        let mut index = WorkspaceIndex::default();
+        index.index_file_content(
+            "src/auth_utils.rs".into(),
+            "pub fn old_helper() -> bool { true }\n",
+        );
+        index.index_file_content(
+            "src/auth_utils.rs".into(),
+            "pub fn verify_token(tok: &str) -> bool { !tok.is_empty() }\n",
+        );
+        let mut old_q = BTreeSet::new();
+        old_q.insert("old_helper".into());
+        assert!(index.find_symbol_hits(&old_q, &BTreeSet::new(), 8).is_empty());
+
+        let mut imports = BTreeSet::new();
+        imports.insert("auth_utils".into());
+        let outlines = index.find_imported_outlines(&imports, &BTreeSet::new(), 3);
+        assert_eq!(outlines.len(), 1);
+        assert_eq!(outlines[0].0, "src/auth_utils.rs");
+        assert!(outlines[0].1.contains("verify_token"));
+
+        index.remove_file("src/auth_utils.rs");
+        assert!(index.find_imported_outlines(&imports, &BTreeSet::new(), 3).is_empty());
     }
 }

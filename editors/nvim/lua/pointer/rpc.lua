@@ -69,7 +69,7 @@ end
 function M.request(method, params, cb)
   if not M.is_running() then
     if cb then cb({ message = "pointerd not running" }, nil) end
-    return
+    return nil
   end
   local id = next_id
   next_id = next_id + 1
@@ -83,6 +83,7 @@ function M.request(method, params, cb)
     params = params or vim.empty_dict(),
   })
   vim.fn.chansend(job_id, payload .. "\n")
+  return id
 end
 
 function M.stop()

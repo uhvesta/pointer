@@ -68,6 +68,12 @@ impl PredictionFeatures {
 pub struct OnlineCalibrator {
     pub weights: [f32; NUM_FEATURES],
     pub bias: f32,
+    #[serde(default)]
+    pub language_biases: HashMap<String, f32>,
+    #[serde(default)]
+    pub backend_biases: HashMap<String, f32>,
+    #[serde(default)]
+    pub consecutive_rejections: u32,
     /// Minimum predicted acceptance probability required to show an automatic suggestion.
     /// Default `0.25` matches Cursor's `+0.75 / -0.25` reward break-even point.
     pub threshold: f32,
@@ -76,7 +82,7 @@ pub struct OnlineCalibrator {
     pub accepted_count: u64,
     pub rejected_count: u64,
     #[serde(skip)]
-    pending_features: HashMap<String, PredictionFeatures>,
+    pending_features: HashMap<String, (PredictionFeatures, String, String)>,
 }
 
 impl Default for OnlineCalibrator {
@@ -86,6 +92,9 @@ impl Default for OnlineCalibrator {
             // cues boost confidence; very large edits slightly reduce automatic confidence.
             weights: [1.2, 0.7, 0.65, 0.5, 0.4, 0.2, -0.15, 0.5],
             bias: 0.25,
+            language_biases: HashMap::new(),
+            backend_biases: HashMap::new(),
+            consecutive_rejections: 0,
             threshold: 0.25,
             learning_rate: 0.25,
             accept_ema: 0.5,
@@ -104,22 +113,45 @@ impl OnlineCalibrator {
         ctx: &PredictionContext,
         action: &PredictionAction,
     ) -> f32 {
+        self.score_and_track_with_backend(prediction_id, ctx, action, "")
+    }
+
+    /// Score a candidate prediction using both per-language and per-backend adaptive biases.
+    pub fn score_and_track_with_backend(
+        &mut self,
+        prediction_id: &str,
+        ctx: &PredictionContext,
+        action: &PredictionAction,
+        backend_name: &str,
+    ) -> f32 {
         if matches!(action, PredictionAction::Keep) {
             return 0.0;
         }
         let features = PredictionFeatures::extract(ctx, action, self.accept_ema);
-        let prob = self.predict(&features);
+        let prob = self.predict_with_context(&features, &ctx.language_id, backend_name);
         if self.pending_features.len() > 64 {
             self.pending_features.clear();
         }
-        self.pending_features.insert(prediction_id.to_owned(), features);
+        self.pending_features.insert(
+            prediction_id.to_owned(),
+            (features, ctx.language_id.clone(), backend_name.to_owned()),
+        );
         prob
     }
 
     /// Whether a suggestion with `confidence` should be shown for `trigger`.
-    /// Explicit user requests always bypass the gate.
+    /// Explicit user requests always bypass the gate. After 3+ consecutive rejections,
+    /// temporarily raise the automatic threshold by `+0.15` to give the user breathing room.
     pub fn should_show(&self, confidence: f32, trigger: TriggerKind) -> bool {
-        matches!(trigger, TriggerKind::Explicit) || confidence >= self.threshold
+        if matches!(trigger, TriggerKind::Explicit) {
+            return true;
+        }
+        let effective_threshold = if self.consecutive_rejections >= 3 {
+            (self.threshold + 0.15).min(0.85)
+        } else {
+            self.threshold
+        };
+        confidence >= effective_threshold
     }
 
     /// Update weights online from user feedback (`Accepted`, `PartialAccepted`, `Rejected`).
@@ -127,16 +159,19 @@ impl OnlineCalibrator {
         let target = match outcome {
             FeedbackOutcome::Accepted => {
                 self.accepted_count += 1;
+                self.consecutive_rejections = 0;
                 self.accept_ema = 0.9 * self.accept_ema + 0.1;
                 Some(1.0_f32)
             }
             FeedbackOutcome::PartialAccepted => {
                 self.accepted_count += 1;
+                self.consecutive_rejections = 0;
                 self.accept_ema = 0.9 * self.accept_ema + 0.08;
                 Some(0.8_f32)
             }
             FeedbackOutcome::Rejected => {
                 self.rejected_count += 1;
+                self.consecutive_rejections = self.consecutive_rejections.saturating_add(1);
                 self.accept_ema *= 0.9;
                 Some(0.0_f32)
             }
@@ -147,21 +182,31 @@ impl OnlineCalibrator {
             self.pending_features.remove(prediction_id);
             return;
         };
-        let Some(features) = self.pending_features.remove(prediction_id) else {
+        let Some((features, lang, backend)) = self.pending_features.remove(prediction_id) else {
             return;
         };
 
-        let pred = self.predict(&features);
+        let pred = self.predict_with_context(&features, &lang, &backend);
         let err = y - pred;
         let l2 = 1e-3_f32;
         for (w, x) in self.weights.iter_mut().zip(features.values.iter()) {
             *w += self.learning_rate * (err * x - l2 * *w);
         }
         self.bias += self.learning_rate * err;
+        if !lang.is_empty() {
+            let entry = self.language_biases.entry(lang).or_insert(0.0);
+            *entry += 0.5 * self.learning_rate * (err - l2 * *entry);
+        }
+        if !backend.is_empty() {
+            let entry = self.backend_biases.entry(backend).or_insert(0.0);
+            *entry += 0.5 * self.learning_rate * (err - l2 * *entry);
+        }
     }
 
-    fn predict(&self, features: &PredictionFeatures) -> f32 {
-        let mut z = self.bias;
+    fn predict_with_context(&self, features: &PredictionFeatures, lang: &str, backend: &str) -> f32 {
+        let mut z = self.bias
+            + self.language_biases.get(lang).copied().unwrap_or(0.0)
+            + self.backend_biases.get(backend).copied().unwrap_or(0.0);
         for (w, x) in self.weights.iter().zip(features.values.iter()) {
             z += w * x;
         }
@@ -231,5 +276,44 @@ mod tests {
         }
         let after = cal.score_and_track("p_after", &ctx, &action);
         assert!(after < initial, "expected confidence to drop: {initial} -> {after}");
+    }
+
+    #[test]
+    fn per_language_bias_and_rejection_cooldown_adapt_independently() {
+        let mut ws = WorkspaceContext::default();
+        let history = EditHistory::default();
+        ws.open_document("a.rs".into(), "rust".into(), "let x = 1;", 1);
+        ws.open_document("b.py".into(), "python".into(), "x = 1", 1);
+        let rs_ctx = ws
+            .build_context("a.rs", Position::new(0, 10), TriggerKind::Automatic, &history, &ContextConfig::default())
+            .unwrap();
+        let py_ctx = ws
+            .build_context("b.py", Position::new(0, 5), TriggerKind::Automatic, &history, &ContextConfig::default())
+            .unwrap();
+        let action = PredictionAction::Edit {
+            uri: "a.rs".into(),
+            edits: vec![TextEdit::new(Range::empty_at(Position::new(0, 10)), " + 2")],
+            next_jump: None,
+        };
+
+        let mut cal = OnlineCalibrator::default();
+        for i in 0..4 {
+            let id = format!("rs-{i}");
+            cal.score_and_track_with_backend(&id, &rs_ctx, &action, "copilot-sdk");
+            cal.record_feedback(&id, FeedbackOutcome::Accepted);
+        }
+        assert_eq!(cal.consecutive_rejections, 0);
+        for i in 0..3 {
+            let id = format!("py-{i}");
+            cal.score_and_track_with_backend(&id, &py_ctx, &action, "copilot-sdk");
+            cal.record_feedback(&id, FeedbackOutcome::Rejected);
+        }
+        assert_eq!(cal.consecutive_rejections, 3);
+        assert!(!cal.should_show(cal.threshold + 0.05, TriggerKind::Automatic));
+        assert!(cal.should_show(cal.threshold + 0.05, TriggerKind::Explicit));
+        assert!(
+            cal.language_biases.get("rust").copied().unwrap_or(0.0)
+                > cal.language_biases.get("python").copied().unwrap_or(0.0)
+        );
     }
 }

@@ -101,6 +101,7 @@ fn build_realistic_config(neon_base_url: String) -> PointerConfig {
                 api_key: None,
                 prompt_format: PromptFormat::EditRegion,
                 speculative_edits: true,
+                streaming: false,
                 timeout_ms: 5_000,
                 temperature: 0.0,
                 reasoning_effort: Some("minimal".to_owned()),
@@ -751,4 +752,226 @@ fn ux_e2e_doctor_cli_and_rpc() {
     assert!(backends.iter().all(|b| b["ready"] == true), "expected all backends ready: {res}");
 
     let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ux_e2e_sse_streaming_and_midstream_cancellation() {
+    let script = repo_root().join("tests/e2e/backends/gemini_neon_sim.mjs");
+    let mut neon_child = Command::new("node")
+        .arg(&script)
+        .env("POINTER_NEON_PORT", "0")
+        .env("POINTER_NEON_LATENCY_MS", "15")
+        .env("POINTER_NEON_STREAM_DELAY_MS", "120")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn streaming neon");
+    let mut neon_out = BufReader::new(neon_child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    neon_out.read_line(&mut ready_line).unwrap();
+    let ready: Value = serde_json::from_str(&ready_line).unwrap();
+    let port = ready["port"].as_u64().unwrap() as u16;
+    let neon = NeonServerGuard { child: neon_child, port };
+
+    let mut cfg = build_realistic_config(neon.base_url());
+    cfg.active_backend = "gemini-neon".to_owned();
+    if let BackendSpec::OpenAiCompat(ref mut oc) = cfg.backends[1] {
+        oc.streaming = true;
+    }
+
+    // 1. Verify full SSE stream completes and parses cleanly.
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+    rpc(&state, "pointer/didOpen", json!({
+        "uri": "src/calc.rs",
+        "language_id": "rust",
+        "text": "fn run(items: &[i32]) {\n    let total = comp\n}\n",
+        "version": 1
+    }));
+    let pred = rpc(&state, "pointer/predict", json!({
+        "uri": "src/calc.rs",
+        "position": { "line": 1, "column": 20 },
+        "trigger": "explicit"
+    }));
+    assert_eq!(pred["action"]["kind"], "edit");
+    assert_eq!(pred["action"]["edits"][0]["new_text"], "ute_total(items);");
+
+    // 2. Spawn pointerd --stdio and abort a streaming request mid-flight via $/cancelRequest!
+    let cfg_path = std::env::temp_dir().join(format!("pointer-e2e-sse-{}.json", std::process::id()));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_pointerd"))
+        .args(["--stdio", "--config", cfg_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn pointerd");
+    let mut stdin = daemon.stdin.take().unwrap();
+    let mut stdout = BufReader::new(daemon.stdout.take().unwrap());
+    let mut write_msg = |msg: Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read_msg = || -> Value {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    write_msg(json!({ "jsonrpc": "2.0", "id": 1, "method": "pointer/initialize", "params": {} }));
+    let _ = read_msg();
+    write_msg(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "pointer/didOpen",
+        "params": { "uri": "src/calc.rs", "language_id": "rust", "text": "let total = comp", "version": 1 }
+    }));
+    let _ = read_msg();
+
+    let t_cancel = Instant::now();
+    write_msg(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "pointer/predict",
+        "params": { "uri": "src/calc.rs", "position": { "line": 0, "column": 16 }, "trigger": "explicit" }
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    write_msg(json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 10 } }));
+
+    let cancelled_resp = read_msg();
+    assert_eq!(cancelled_resp["id"], 10);
+    assert_eq!(cancelled_resp["result"]["action"]["kind"], "keep");
+    assert!(t_cancel.elapsed().as_millis() < 350, "expected fast mid-stream cancel");
+
+    write_msg(json!({ "jsonrpc": "2.0", "id": 11, "method": "pointer/telemetry", "params": {} }));
+    let tel = read_msg();
+    assert!(tel["result"]["cancelled_requests"].as_u64().unwrap() >= 1);
+
+    let metrics = neon.metrics();
+    assert!(metrics["stream_requests"].as_u64().unwrap() >= 2, "metrics: {metrics}");
+
+    write_msg(json!({ "jsonrpc": "2.0", "id": 99, "method": "pointer/shutdown", "params": {} }));
+    let _ = read_msg();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ux_e2e_fallback_circuit_breaker_and_router_backend() {
+    let cfg = PointerConfig {
+        active_backend: "resilient".to_owned(),
+        backends: vec![
+            BackendSpec::OpenAiCompat(OpenAiCompatConfig {
+                name: "dead-primary".to_owned(),
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                model: "none".to_owned(),
+                api_key_env: None,
+                api_key: None,
+                prompt_format: PromptFormat::StructuredJson,
+                speculative_edits: false,
+                streaming: false,
+                timeout_ms: 500,
+                temperature: 0.0,
+                reasoning_effort: None,
+                prompt_cache_key: None,
+            }),
+            BackendSpec::Mock {
+                name: "fast-backup".to_owned(),
+                prompt_format: PromptFormat::StructuredJson,
+                default_response: r#"{"action":"edit","rewritten_region":"let x = 42;","next_jump":null}"#.to_owned(),
+            },
+            BackendSpec::Mock {
+                name: "deep-expert".to_owned(),
+                prompt_format: PromptFormat::StructuredJson,
+                default_response: r#"{"action":"edit","rewritten_region":"let x = 99;","next_jump":null}"#.to_owned(),
+            },
+            BackendSpec::Fallback {
+                name: "resilient".to_owned(),
+                backends: vec!["dead-primary".to_owned(), "fast-backup".to_owned()],
+                failure_threshold: 1,
+                cooldown_secs: 60,
+            },
+            BackendSpec::Router {
+                name: "smart".to_owned(),
+                fast: "fast-backup".to_owned(),
+                deep: "deep-expert".to_owned(),
+                complexity_chars: 4000,
+            },
+        ],
+    };
+
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+    rpc(&state, "pointer/didOpen", json!({ "uri": "a.rs", "language_id": "rust", "text": "let x = 1;", "version": 1 }));
+    let p_fb = rpc(&state, "pointer/predict", json!({ "uri": "a.rs", "position": { "line": 0, "column": 10 }, "trigger": "explicit" }));
+    assert_eq!(p_fb["backend"], "resilient[fast-backup]");
+    assert_eq!(p_fb["action"]["kind"], "edit");
+
+    rpc(&state, "pointer/switchBackend", json!({ "name": "smart" }));
+    let p_fast = rpc(&state, "pointer/predict", json!({ "uri": "a.rs", "position": { "line": 0, "column": 10 }, "trigger": "explicit" }));
+    assert_eq!(p_fast["backend"], "smart[fast-backup]");
+
+    rpc(&state, "pointer/didUpdateDiagnostics", json!({
+        "uri": "a.rs",
+        "diagnostics": [{
+            "range": { "start": { "line": 0, "column": 0 }, "end": { "line": 0, "column": 5 } },
+            "severity": "error",
+            "message": "type mismatch"
+        }]
+    }));
+    let p_deep = rpc(&state, "pointer/predict", json!({ "uri": "a.rs", "position": { "line": 0, "column": 10 }, "trigger": "explicit" }));
+    assert_eq!(p_deep["backend"], "smart[deep-expert]");
+}
+
+#[test]
+fn ux_e2e_git_diff_and_imported_outline_context() {
+    use pointer_core::{ContextConfig, EditHistory, WorkspaceContext};
+
+    let tmp = std::env::temp_dir().join(format!("pointer-e2e-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("src/auth_utils.rs"),
+        "pub fn verify_session(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+    )
+    .unwrap();
+
+    let mut ws = WorkspaceContext::default();
+    ws.index_workspace(&tmp);
+    ws.set_git_diff_context(Some("diff --git a/src/auth.rs b/src/auth.rs\n+pub const MAX_TTL: u64 = 3600;\n".into()));
+    ws.open_document(
+        "src/handler.rs".into(),
+        "rust".into(),
+        "use crate::auth_utils::verify_session;\n\npub fn handle(tok: &str) -> bool {\n    verify_session(tok)\n}\n",
+        1,
+    );
+    let ctx = ws
+        .build_context("src/handler.rs", Position::new(3, 20), TriggerKind::Explicit, &EditHistory::default(), &ContextConfig::default())
+        .unwrap();
+    assert!(ctx.cross_file_snippets.iter().any(|s| s.uri == "src/auth_utils.rs" && s.reason == "imported module outline"));
+    let compiled = pointer_core::compile_prompt(&ctx, PromptFormat::StructuredJson);
+    assert!(compiled.prompt.contains("### Uncommitted Git Diff (Workspace)"));
+    assert!(compiled.prompt.contains("MAX_TTL"));
+    assert!(compiled.prompt.contains("verify_session"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ux_e2e_pointerd_init_and_telemetry_rpc() {
+    let tmp = std::env::temp_dir().join(format!("pointer-e2e-init-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pointerd"))
+        .args(["--init", "--config", tmp.to_str().unwrap()])
+        .output()
+        .expect("run pointerd --init");
+    assert!(output.status.success(), "pointerd --init failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(tmp.exists(), "expected --init to write config file");
+    let parsed: PointerConfig = PointerConfig::load_from_path(&tmp).expect("valid generated config");
+    assert!(!parsed.backends.is_empty());
+
+    let neon = NeonServerGuard::start();
+    let cfg = build_realistic_config(neon.base_url());
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg).unwrap()));
+    rpc(&state, "pointer/didOpen", json!({ "uri": "src/calc.rs", "language_id": "rust", "text": "let total = comp", "version": 1 }));
+    let _ = rpc(&state, "pointer/predict", json!({ "uri": "src/calc.rs", "position": { "line": 0, "column": 16 }, "trigger": "explicit" }));
+    let tel = rpc(&state, "pointer/telemetry", json!({}));
+    assert_eq!(tel["total_predictions"], 1);
+    assert_eq!(tel["per_backend"]["copilot-sdk"]["requests"], 1);
+
+    let _ = std::fs::remove_file(&tmp);
 }

@@ -40,6 +40,8 @@ function extractBetween(text, startMarker, endMarker) {
 export function startGeminiNeonServer(port = PORT) {
   const metrics = {
     requests: 0,
+    stream_requests: 0,
+    aborted_streams: 0,
     speculative_drafts: 0,
     kv_prefix_ratios: [],
     last_prompt: null,
@@ -53,6 +55,8 @@ export function startGeminiNeonServer(port = PORT) {
       res.end(
         JSON.stringify({
           requests: metrics.requests,
+          stream_requests: metrics.stream_requests,
+          aborted_streams: metrics.aborted_streams,
           speculative_drafts: metrics.speculative_drafts,
           avg_kv_prefix_ratio: Number(avg.toFixed(3)),
           samples: ratios.length,
@@ -67,6 +71,9 @@ export function startGeminiNeonServer(port = PORT) {
       const body = JSON.parse(bodyStr);
 
       metrics.requests += 1;
+      if (body.stream === true) {
+        metrics.stream_requests += 1;
+      }
       if (body.prediction?.type === "content" && typeof body.prediction.content === "string") {
         metrics.speculative_drafts += 1;
       }
@@ -81,8 +88,6 @@ export function startGeminiNeonServer(port = PORT) {
         metrics.kv_prefix_ratios.push(ratio);
       }
       metrics.last_prompt = fullPrompt;
-
-      if (LATENCY_MS > 0) await sleep(LATENCY_MS);
 
       const isEditRegion = userPrompt.includes("### Rewrite `<|editable_region_start|>`");
       const rawEditable = extractBetween(
@@ -147,6 +152,46 @@ export function startGeminiNeonServer(port = PORT) {
           content = JSON.stringify({ action: "keep" });
         }
       }
+
+      if (body.stream === true) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        let clientClosed = false;
+        req.on("close", () => {
+          if (!res.writableEnded) {
+            clientClosed = true;
+            metrics.aborted_streams += 1;
+          }
+        });
+        const chunks = 4;
+        const step = Math.max(1, Math.ceil(content.length / chunks));
+        const chunkDelay = Number(process.env.POINTER_NEON_STREAM_DELAY_MS ?? Math.max(10, LATENCY_MS));
+        for (let i = 0; i < content.length; i += step) {
+          if (clientClosed) {
+            res.end();
+            return;
+          }
+          const delta = content.slice(i, i + step);
+          const ev = {
+            id: `neon-${metrics.requests}`,
+            object: "chat.completion.chunk",
+            model: body.model || "gemini-neon-fast",
+            choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          if (chunkDelay > 0) await sleep(chunkDelay);
+        }
+        if (!clientClosed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+        return;
+      }
+
+      if (LATENCY_MS > 0) await sleep(LATENCY_MS);
 
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(

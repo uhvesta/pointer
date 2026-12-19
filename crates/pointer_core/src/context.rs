@@ -155,14 +155,17 @@ pub struct PredictionContext {
     pub refactor_signals: String,
     /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
     pub recent_yank: Option<(DocumentUri, String)>,
+    /// Compact uncommitted `git diff --unified=2` snapshot refreshed on workspace index / save.
+    pub git_diff_context: Option<String>,
 }
 
-/// Maintains live open documents, passive viewport history, yank memory, and on-disk `WorkspaceIndex`.
+/// Maintains live open documents, passive viewport history, yank memory, git diff, and on-disk `WorkspaceIndex`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceContext {
     documents: HashMap<DocumentUri, DocumentState>,
     recent_viewports: VecDeque<ViewportSnapshot>,
     recent_yank: Option<(DocumentUri, String, u64)>,
+    git_diff_context: Option<String>,
     index: WorkspaceIndex,
     touch_clock: u64,
 }
@@ -171,6 +174,62 @@ impl WorkspaceContext {
     /// Scan a workspace root on disk so unopened callers and types are available for cross-file intent.
     pub fn index_workspace(&mut self, root: &Path) {
         self.index.index_directory(root);
+        self.refresh_git_diff();
+    }
+
+    pub fn set_git_diff_context(&mut self, diff: Option<String>) {
+        self.git_diff_context = diff.and_then(|d| {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(truncate_at_line_boundary(trimmed, 1_500))
+            }
+        });
+    }
+
+    /// Capture a compact `git diff --unified=2` from the workspace root if it is a git repo.
+    pub fn refresh_git_diff(&mut self) {
+        let Some(root) = self.index.root() else {
+            self.git_diff_context = None;
+            return;
+        };
+        let output = std::process::Command::new("git")
+            .args(["-C", &root.to_string_lossy(), "diff", "--unified=2", "--no-color"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                self.set_git_diff_context(Some(text.into_owned()));
+            }
+            _ => {
+                self.git_diff_context = None;
+            }
+        }
+    }
+
+    /// Refresh the on-disk index and git diff context when a file is saved.
+    pub fn did_save(&mut self, uri: &str) {
+        if let Some(doc) = self.documents.get(uri) {
+            self.index.index_file_content(uri.to_owned(), &doc.lines.join("\n"));
+        } else if let Some(root) = self.index.root() {
+            let path = root.join(uri);
+            if let Ok(text) = std::fs::read_to_string(path) {
+                self.index.index_file_content(uri.to_owned(), &text);
+            }
+        }
+        self.refresh_git_diff();
+    }
+
+    pub fn has_file(&self, uri: &str) -> bool {
+        self.documents.contains_key(uri) || self.index.file(uri).is_some()
+    }
+
+    pub fn file_line_count(&self, uri: &str) -> Option<usize> {
+        self.documents
+            .get(uri)
+            .map(|d| d.lines.len())
+            .or_else(|| self.index.file(uri).map(|f| f.lines.len()))
     }
 
     pub fn indexed_file_count(&self) -> usize {
@@ -400,6 +459,7 @@ impl WorkspaceContext {
             changed_symbols,
             refactor_signals: history.format_refactor_signals(config.history_hunks),
             recent_yank,
+            git_diff_context: self.git_diff_context.clone(),
         })
     }
 
@@ -436,21 +496,32 @@ impl WorkspaceContext {
             }
         }
         if !changed_symbols.is_empty() {
+            let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
+            let mut same_file_query = changed_symbols.clone();
+            for sym in &enclosing_symbols {
+                same_file_query.insert(sym.clone());
+            }
             for (idx, line) in active.lines.iter().enumerate() {
                 if idx >= editable_start && idx < editable_end {
                     continue;
                 }
-                if let Some(sym) = first_matching_symbol(line, changed_symbols) {
+                if let Some(sym) = first_matching_symbol(line, &same_file_query) {
+                    let is_direct = changed_symbols.contains(&sym);
                     let dist = idx.abs_diff(cursor.line);
                     let proximity_bonus = 40u32.saturating_sub((dist / 10) as u32);
+                    let base = if is_direct { 70 } else { 65 };
                     candidates.push(JumpCandidate {
                         target: JumpTarget {
                             uri: active.uri.clone(),
                             position: Position::new(idx, find_symbol_col(line, &sym)),
-                            reason: Some(format!("references recently edited symbol `{sym}`")),
+                            reason: Some(if is_direct {
+                                format!("references recently edited symbol `{sym}`")
+                            } else {
+                                format!("same-file call site of modified `{sym}`")
+                            }),
                             preview: Some(line.trim().to_owned()),
                         },
-                        score: 70 + proximity_bonus,
+                        score: base + proximity_bonus,
                     });
                 }
             }
@@ -590,6 +661,22 @@ impl WorkspaceContext {
             }
         }
 
+        // 5. Compact outlines of unopened modules directly imported by the active file.
+        if !imports.is_empty() && self.index.file_count() > 0 {
+            let imported_outlines = self.index.find_imported_outlines(imports, &open_uris, 3);
+            for (uri, outline) in imported_outlines {
+                let end_line = outline.lines().count();
+                raw_snippets.push(ContextSnippet {
+                    uri,
+                    start_line: 0,
+                    end_line,
+                    content: outline,
+                    reason: "imported module outline".to_owned(),
+                    score: 60,
+                });
+            }
+        }
+
         // Select highest-scoring snippets within char budget, then sort deterministically
         // by `(uri, start_line)` so the prompt prefix stays KV-cache stable across keystrokes!
         raw_snippets.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
@@ -622,6 +709,21 @@ impl WorkspaceContext {
 
         (chosen, deduped)
     }
+}
+
+fn truncate_at_line_boundary(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(max_chars);
+    for line in text.lines() {
+        if out.len() + line.len() + 1 > max_chars && !out.is_empty() {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Expand `[start, end)` by up to `max_expand` lines in each direction to align with

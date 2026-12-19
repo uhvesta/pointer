@@ -71,6 +71,20 @@
       "editor": "copilot-sdk"
     },
     {
+      "type": "fallback",
+      "name": "resilient-auto",
+      "backends": ["copilot-sdk", "gemini-flash", "openai", "ollama-qwen"],
+      "failure_threshold": 3,
+      "cooldown_secs": 30
+    },
+    {
+      "type": "router",
+      "name": "smart-router",
+      "fast": "gemini-flash",
+      "deep": "copilot-sdk",
+      "complexity_chars": 4000
+    },
+    {
       "type": "command",
       "name": "custom-script",
       "program": "python3",

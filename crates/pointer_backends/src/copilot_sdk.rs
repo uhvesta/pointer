@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -154,5 +155,16 @@ impl PredictionBackend for CopilotSdkBackend {
             backend_name: self.config.name.clone(),
             latency_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    fn complete_cancellable(
+        &self,
+        prompt: &CompiledPrompt,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCompletion> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("prediction cancelled"));
+        }
+        self.complete(prompt)
     }
 }

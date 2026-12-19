@@ -207,7 +207,59 @@ function inferPrediction(prompt) {
     };
   }
 
-  // 10. Noisy suggestion scenario for Online Calibration testing
+  // 10. Duplicate closing delimiter dedup test (intentionally emits extra `)` for Pointer to dedup)
+  if (activeFile.endsWith("view.ts") && cleanEditable.includes("render(title);")) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace("render(title);", "render(title, count));"),
+      next_jump: null,
+    };
+  }
+
+  // 11. Go idiomatic error propagation
+  if (
+    activeFile.endsWith("repo.go") &&
+    cleanEditable.includes("user, err := repo.Find(ctx, id)") &&
+    !cleanEditable.includes("if err != nil")
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        "user, err := repo.Find(ctx, id)",
+        "user, err := repo.Find(ctx, id)\n\tif err != nil {\n\t\treturn nil, err\n\t}"
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 12. Multi-line Rust builder chain
+  if (
+    activeFile.endsWith("builder.rs") &&
+    cleanEditable.includes("let req = Request::new()") &&
+    !cleanEditable.includes(".timeout(")
+  ) {
+    return {
+      action: "edit",
+      rewritten_region: cleanEditable.replace(
+        "let req = Request::new()",
+        'let req = Request::new()\n        .header("accept", "application/json")\n        .timeout(Duration::from_secs(5));'
+      ),
+      next_jump: null,
+    };
+  }
+
+  // 13. Same-file distant jump after changing signature at top of pipeline.rs
+  if (activeFile.endsWith("pipeline.rs") && candidateJump && candidateJump.uri.endsWith("pipeline.rs")) {
+    return {
+      action: "jump",
+      uri: candidateJump.uri,
+      line: candidateJump.line,
+      column: candidateJump.column,
+      reason: candidateJump.reason,
+    };
+  }
+
+  // 14. Noisy suggestion scenario for Online Calibration testing
   if (cleanEditable.includes("// TODO: noisy_probe")) {
     return {
       action: "edit",

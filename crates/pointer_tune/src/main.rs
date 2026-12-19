@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_tune::{
-    ExportFormat, RecipeTarget, evaluate_backend, export_dataset, generate_recipe,
-    load_trajectories,
+    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset,
+    format_comparison_table, generate_recipe, load_trajectories, replay_trajectories,
 };
 
 fn main() -> Result<()> {
@@ -85,8 +85,66 @@ fn main() -> Result<()> {
             let report = evaluate_backend(reg.active())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        "compare" => {
+            let mut config_path: Option<PathBuf> = None;
+            let mut backends_arg: Option<String> = None;
+            let mut as_json = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--config" => config_path = args.next().map(PathBuf::from),
+                    "--backends" => backends_arg = args.next(),
+                    "--json" => as_json = true,
+                    other => anyhow::bail!("unknown compare flag: {other}"),
+                }
+            }
+            let cfg = match config_path {
+                Some(p) => PointerConfig::load_from_path(&p)?,
+                None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
+            };
+            let mut reg = BackendRegistry::from_config(&cfg)?;
+            let names: Vec<String> = match backends_arg {
+                Some(list) => list.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+                None => reg.list(),
+            };
+            let mut selected = Vec::with_capacity(names.len());
+            for name in names {
+                selected.push(reg.switch(&name)?);
+            }
+            let reports = compare_backends(selected)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                print!("{}", format_comparison_table(&reports));
+            }
+        }
+        "replay" => {
+            let mut config_path: Option<PathBuf> = None;
+            let mut backend_name: Option<String> = None;
+            let mut trajectories_path: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--config" => config_path = args.next().map(PathBuf::from),
+                    "--backend" => backend_name = args.next(),
+                    "--trajectories" => trajectories_path = args.next().map(PathBuf::from),
+                    other => anyhow::bail!("unknown replay flag: {other}"),
+                }
+            }
+            let traj_path = trajectories_path
+                .ok_or_else(|| anyhow::anyhow!("--trajectories <path.jsonl> is required"))?;
+            let records = load_trajectories(&traj_path)?;
+            let mut cfg = match config_path {
+                Some(p) => PointerConfig::load_from_path(&p)?,
+                None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
+            };
+            if let Some(name) = backend_name {
+                cfg.active_backend = name;
+            }
+            let reg = BackendRegistry::from_config(&cfg)?;
+            let report = replay_trajectories(&records, reg.active())?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         "--help" | "-h" | "help" => print_help(),
-        other => anyhow::bail!("unknown subcommand `{other}` (expected: export, recipe, eval)"),
+        other => anyhow::bail!("unknown subcommand `{other}` (expected: export, recipe, eval, compare, replay)"),
     }
     Ok(())
 }
@@ -95,9 +153,11 @@ fn print_help() {
     println!(
         "pointer-tune {}\n\
          Subcommands:\n\
-         \x20 export --input <trajectories.jsonl> --output <out.jsonl> [--format sft-chatml|dpo|nep-tokens|zeta] [--keep-ratio 0.2]\n\
-         \x20 recipe --target unsloth-sft|unsloth-dpo|mlx-lora|ollama-modelfile [--base-model MODEL] [--dataset PATH] [--out-dir DIR]\n\
-         \x20 eval   [--config PATH] [--backend NAME]",
+         \x20 export  --input <trajectories.jsonl> --output <out.jsonl> [--format sft-chatml|dpo|nep-tokens|zeta] [--keep-ratio 0.2]\n\
+         \x20 recipe  --target unsloth-sft|unsloth-dpo|mlx-lora|ollama-modelfile [--base-model MODEL] [--dataset PATH] [--out-dir DIR]\n\
+         \x20 eval    [--config PATH] [--backend NAME]\n\
+         \x20 compare [--config PATH] [--backends a,b] [--json]\n\
+         \x20 replay  --trajectories <path.jsonl> [--config PATH] [--backend NAME]",
         env!("CARGO_PKG_VERSION")
     );
 }

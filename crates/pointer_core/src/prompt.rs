@@ -167,6 +167,16 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
 }
 
 fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
+    if let Some(diff) = &ctx.git_diff_context
+        && !diff.is_empty()
+    {
+        out.push_str("### Uncommitted Git Diff (Workspace)\n```diff\n");
+        out.push_str(diff);
+        if !diff.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
     if ctx.cross_file_snippets.is_empty() {
         return;
     }
@@ -296,6 +306,52 @@ struct RawJump {
     reason: Option<String>,
 }
 
+/// Strip trailing characters from a single-line `insertion` that duplicate text already
+/// sitting immediately after `cursor_col` on `line` (prevents `foo(x))` / `bar];]`).
+pub fn strip_overlapping_suffix(line: &str, cursor_col: usize, insertion: &str) -> String {
+    if insertion.is_empty() || insertion.contains('\n') {
+        return insertion.to_owned();
+    }
+    let after: Vec<char> = line.chars().skip(cursor_col).collect();
+    if after.is_empty() {
+        return insertion.to_owned();
+    }
+    let ins: Vec<char> = insertion.chars().collect();
+    let max_k = ins.len().min(after.len());
+    for k in (1..=max_k).rev() {
+        if ins[ins.len() - k..] == after[..k] {
+            return ins[..ins.len() - k].iter().collect();
+        }
+    }
+    insertion.to_owned()
+}
+
+fn dedup_edit_suffixes(ctx: &PredictionContext, edits: Vec<TextEdit>) -> Vec<TextEdit> {
+    let mut out = Vec::with_capacity(edits.len());
+    for mut edit in edits {
+        if edit.is_pure_insertion()
+            && !edit.new_text.contains('\n')
+            && let Some(rel) = edit.range.start.line.checked_sub(ctx.editable_start_line)
+            && let Some(line) = ctx.editable_lines.get(rel)
+        {
+            let trimmed = strip_overlapping_suffix(line, edit.range.start.column, &edit.new_text);
+            if trimmed.is_empty() {
+                continue;
+            }
+            edit.new_text = trimmed;
+        }
+        out.push(edit);
+    }
+    out
+}
+
+fn is_suspicious_truncation(ctx: &PredictionContext, new_lines: &[String]) -> bool {
+    matches!(ctx.trigger, crate::types::TriggerKind::Automatic)
+        && ctx.editable_lines.len() >= 10
+        && new_lines.len() * 2 < ctx.editable_lines.len()
+        && (ctx.editable_lines.len() - new_lines.len()) >= 6
+}
+
 /// Parse a raw backend completion string into a normalized `PredictionAction`.
 pub fn parse_completion(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> PredictionAction {
     let trimmed = raw.trim();
@@ -308,16 +364,34 @@ pub fn parse_completion(ctx: &PredictionContext, format: PromptFormat, raw: &str
             if raw.is_empty() {
                 return PredictionAction::Keep;
             }
+            let deduped = ctx
+                .cursor
+                .line
+                .checked_sub(ctx.editable_start_line)
+                .and_then(|rel| ctx.editable_lines.get(rel))
+                .map_or_else(
+                    || raw.to_owned(),
+                    |line| strip_overlapping_suffix(line, ctx.cursor.column, raw),
+                );
+            if deduped.is_empty() {
+                return PredictionAction::Keep;
+            }
             PredictionAction::Edit {
                 uri: ctx.uri.clone(),
-                edits: vec![TextEdit::new(Range::empty_at(ctx.cursor), raw.to_owned())],
+                edits: vec![TextEdit::new(Range::empty_at(ctx.cursor), deduped)],
                 next_jump: ctx.jump_candidates.first().map(|c| c.target.clone()),
             }
         }
         PromptFormat::EditRegion => {
             let cleaned = strip_region_markers(raw);
             let new_lines = split_lines(&cleaned);
-            let edits = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines);
+            if is_suspicious_truncation(ctx, &new_lines) {
+                return PredictionAction::Keep;
+            }
+            let edits = dedup_edit_suffixes(
+                ctx,
+                compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines),
+            );
             if edits.is_empty() {
                 // No local edit -> if there is a high-confidence jump candidate, offer a jump!
                 if let Some(top) = ctx.jump_candidates.first().filter(|c| c.score >= 100) {
@@ -337,7 +411,7 @@ pub fn parse_completion(ctx: &PredictionContext, format: PromptFormat, raw: &str
 }
 
 fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction {
-    let json_slice = extract_json_object(raw).unwrap_or(raw);
+    let json_slice = extract_balanced_json_object(raw).unwrap_or(raw);
     let Ok(parsed) = serde_json::from_str::<StructuredResponse>(json_slice) else {
         // Fallback: if a model returned plain code instead of JSON, treat it as EditRegion.
         return parse_completion(ctx, PromptFormat::EditRegion, raw);
@@ -355,7 +429,13 @@ fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction
         StructuredResponse::Edit { rewritten_region, next_jump } => {
             let cleaned = strip_region_markers(&rewritten_region);
             let new_lines = split_lines(&cleaned);
-            let edits = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines);
+            if is_suspicious_truncation(ctx, &new_lines) {
+                return PredictionAction::Keep;
+            }
+            let edits = dedup_edit_suffixes(
+                ctx,
+                compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines),
+            );
             if edits.is_empty() {
                 return match next_jump {
                     Some(j) => PredictionAction::Jump {
@@ -403,10 +483,37 @@ fn strip_region_markers(raw: &str) -> String {
     text.replace(CURSOR_MARKER, "")
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
+/// Extract the first brace-balanced JSON object slice, safely ignoring strings,
+/// escaped quotes, and any trailing prose containing braces.
+fn extract_balanced_json_object(raw: &str) -> Option<&str> {
     let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    (end >= start).then_some(&raw[start..=end])
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (offset, ch) in raw[start..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&raw[start..=start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -440,5 +547,50 @@ mod tests {
             }
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_balanced_json_ignoring_trailing_braces() {
+        let raw = r#"Here is the prediction:
+{"action":"jump","uri":"src/foo.rs","line":4,"column":2,"reason":"fix {brace}"}
+Note: this ignores trailing {noise} text!"#;
+        let slice = extract_balanced_json_object(raw).expect("balanced json");
+        assert!(slice.ends_with(r#""reason":"fix {brace}"}"#));
+        assert!(!slice.contains("{noise}"));
+    }
+
+    #[test]
+    fn strips_overlapping_closing_delimiters_on_inline_insert() {
+        assert_eq!(strip_overlapping_suffix("render(title);", 12, ", count);"), ", count");
+        assert_eq!(strip_overlapping_suffix("items[0]", 7, ", 1]"), ", 1");
+        assert_eq!(strip_overlapping_suffix("let x = 1", 9, ";"), ";");
+
+        let mut ws = WorkspaceContext::default();
+        let history = EditHistory::default();
+        ws.open_document("src/view.ts".into(), "typescript".into(), "render(title);", 1);
+        let ctx = ws
+            .build_context("src/view.ts", Position::new(0, 12), TriggerKind::Explicit, &history, &ContextConfig::default())
+            .unwrap();
+        let action = parse_completion(&ctx, PromptFormat::Fim, ", count);");
+        match action {
+            PredictionAction::Edit { edits, .. } => {
+                assert_eq!(edits[0].new_text, ", count");
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guards_against_automatic_hallucinated_truncation() {
+        let mut ws = WorkspaceContext::default();
+        let history = EditHistory::default();
+        let body: String = (0..14).map(|i| format!("let v{i} = {i};")).collect::<Vec<_>>().join("\n");
+        ws.open_document("src/long.rs".into(), "rust".into(), &body, 1);
+        let ctx = ws
+            .build_context("src/long.rs", Position::new(0, 5), TriggerKind::Automatic, &history, &ContextConfig::default())
+            .unwrap();
+        let truncated = "let v0 = 99;\nlet v1 = 1;";
+        let action = parse_completion(&ctx, PromptFormat::EditRegion, truncated);
+        assert_eq!(action, PredictionAction::Keep);
     }
 }

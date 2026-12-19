@@ -110,10 +110,28 @@ fn tune_e2e_trajectory_export_and_recipe_generation() {
 #[test]
 fn tune_e2e_nep_benchmark_evaluates_copilot_sdk_backend() {
     let backend = copilot_sim_backend();
-    let report = evaluate_backend(backend).unwrap();
-    assert_eq!(report.total_cases, 8);
+    let report = evaluate_backend(backend.clone()).unwrap();
+    assert_eq!(report.total_cases, 12);
     assert_eq!(report.exact_match_rate, 1.0, "expected 100% EMR on Copilot SDK sim: {report:?}");
     assert_eq!(report.position_accuracy, 1.0);
     assert_eq!(report.keep_accuracy, 1.0);
     assert!(report.avg_edit_similarity >= 0.99);
+
+    let reports = pointer_tune::compare_backends(vec![backend.clone()]).unwrap();
+    let table = pointer_tune::format_comparison_table(&reports);
+    assert!(table.contains("copilot-sdk-sim") && table.contains("100%"));
+
+    let mut engine = PointerEngine::new(
+        backend.clone(),
+        EngineConfig {
+            enable_calibration_gate: false,
+            ..EngineConfig::default()
+        },
+    );
+    engine.did_open("src/calc.rs".into(), "rust".into(), "fn run(items: &[i32]) {\n    let total = comp\n}\n", 1);
+    let p = engine.predict("src/calc.rs", Position::new(1, 20), TriggerKind::Explicit).unwrap();
+    engine.record_feedback(&p.id, FeedbackOutcome::Accepted);
+    let replay = pointer_tune::replay_trajectories(engine.trajectories(), backend).unwrap();
+    assert_eq!(replay.total_replayed, 1);
+    assert!(replay.accepted_avg_similarity >= 0.99);
 }

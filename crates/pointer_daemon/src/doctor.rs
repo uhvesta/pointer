@@ -84,6 +84,31 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
                 };
                 ("dual_stage", ok, msg)
             }
+            BackendSpec::Fallback { backends: members, .. } => {
+                let existing: Vec<&str> = members
+                    .iter()
+                    .filter(|m| config.backends.iter().any(|b| b.name() == m.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                let all_present = existing.len() == members.len() && !members.is_empty();
+                let msg = if all_present {
+                    format!("chain [{}]", members.join(" -> "))
+                } else {
+                    format!("missing member(s) in [{}]", members.join(", "))
+                };
+                ("fallback", all_present, msg)
+            }
+            BackendSpec::Router { fast, deep, complexity_chars, .. } => {
+                let has_fast = config.backends.iter().any(|b| b.name() == fast);
+                let has_deep = config.backends.iter().any(|b| b.name() == deep);
+                let ok = has_fast && has_deep;
+                let msg = if ok {
+                    format!("fast `{fast}` / deep `{deep}` (threshold {complexity_chars} chars)")
+                } else {
+                    format!("missing route(s): fast={has_fast}, deep={has_deep}")
+                };
+                ("router", ok, msg)
+            }
             BackendSpec::Mock { .. } => ("mock", true, "ready (in-process test backend)".to_owned()),
         };
         out.push(BackendHealth {
@@ -95,6 +120,50 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
         });
     }
     out
+}
+
+/// Probe the local environment and generate a zero-friction `PointerConfig` for `pointerd --init`.
+pub fn generate_init_config() -> (PointerConfig, String) {
+    let mut cfg = PointerConfig::default();
+    let probe = run_doctor(&cfg, &cfg.active_backend);
+
+    let ready_names: Vec<String> = probe
+        .iter()
+        .filter(|h| h.ready && h.kind != "mock")
+        .map(|h| h.name.clone())
+        .collect();
+
+    let preferred_order = ["copilot-sdk", "gemini-flash", "openai", "claude-sonnet", "ollama-qwen", "llamacpp"];
+    let mut fallback_chain = Vec::new();
+    for name in preferred_order {
+        if ready_names.iter().any(|r| r == name) {
+            fallback_chain.push(name.to_owned());
+        }
+    }
+
+    let chosen_active = if !fallback_chain.is_empty() {
+        cfg.backends.push(BackendSpec::Fallback {
+            name: "resilient-auto".to_owned(),
+            backends: fallback_chain.clone(),
+            failure_threshold: 3,
+            cooldown_secs: 30,
+        });
+        "resilient-auto".to_owned()
+    } else {
+        "copilot-sdk".to_owned()
+    };
+    cfg.active_backend = chosen_active.clone();
+
+    let summary = if fallback_chain.is_empty() {
+        "No live API keys, local servers, or installed Copilot SDK detected yet; defaulted active_backend to `copilot-sdk`.".to_owned()
+    } else {
+        format!(
+            "Detected {} ready backend(s): [{}]. Set active_backend to `{chosen_active}`.",
+            fallback_chain.len(),
+            fallback_chain.join(" -> ")
+        )
+    };
+    (cfg, summary)
 }
 
 /// Format a doctor report as a readable terminal table.

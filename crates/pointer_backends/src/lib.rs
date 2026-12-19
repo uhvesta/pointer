@@ -9,6 +9,7 @@ pub mod gemini;
 pub mod mock;
 pub mod ollama;
 pub mod openai_compat;
+pub mod resilient;
 
 pub use anthropic::{AnthropicBackend, AnthropicConfig};
 pub use command::{CommandBackend, CommandBackendConfig};
@@ -19,3 +20,4 @@ pub use gemini::{GeminiBackend, GeminiConfig};
 pub use mock::MockBackend;
 pub use ollama::{OllamaBackend, OllamaConfig};
 pub use openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
+pub use resilient::{FallbackBackend, RouterBackend};

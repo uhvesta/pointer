@@ -194,31 +194,38 @@ async function main() {
       throw new Error(`Neovim E2E did not emit JSON result:\n${nvimOut}`);
     }
     const nvimResult = JSON.parse(nvimOut.slice(idx + marker.length).trim());
-    if (nvimResult.scenarios.length !== 12) {
-      throw new Error(`Expected 12 Neovim scenarios, got ${nvimResult.scenarios.length}`);
+    if (nvimResult.scenarios.length !== 14) {
+      throw new Error(`Expected 14 Neovim scenarios, got ${nvimResult.scenarios.length}`);
     }
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 
     console.log("\n=== [3/4] Running Live VS Code Extension E2E UX Suite ===");
     const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath });
-    if (vscodeResult.scenarios.length !== 10) {
-      throw new Error(`Expected 10 VS Code scenarios, got ${vscodeResult.scenarios.length}`);
+    if (vscodeResult.scenarios.length !== 12) {
+      throw new Error(`Expected 12 VS Code scenarios, got ${vscodeResult.scenarios.length}`);
     }
     console.log(`VS Code extension: ${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} UX scenarios passed`);
 
-    console.log("\n=== [4/4] Running pointer-tune 8-Scenario Eval & KV-Cache Stability Check ===");
+    console.log("\n=== [4/4] Running pointer-tune 12-Scenario Eval, Compare & KV-Cache Stability Check ===");
     const { stdout: tuneOut } = await execFileAsync(
       pointerTuneBin,
       ["eval", "--config", configPath, "--backend", "copilot-sdk"],
       { cwd: repoRoot, encoding: "utf8" }
     );
     const evalReport = JSON.parse(tuneOut);
-    if (evalReport.total_cases !== 8 || evalReport.exact_match_rate < 1.0) {
+    if (evalReport.total_cases !== 12 || evalReport.exact_match_rate < 1.0) {
       throw new Error(`pointer-tune eval failed: ${JSON.stringify(evalReport, null, 2)}`);
     }
     console.log(
       `pointer-tune eval: ${evalReport.total_cases}/${evalReport.total_cases} cases, EMR=${Math.round(evalReport.exact_match_rate * 100)}%, p50=${evalReport.p50_latency_ms}ms, p95=${evalReport.p95_latency_ms}ms`
     );
+
+    const { stdout: compareOut } = await execFileAsync(
+      pointerTuneBin,
+      ["compare", "--config", configPath, "--backends", "copilot-sdk,gemini-neon"],
+      { cwd: repoRoot, encoding: "utf8" }
+    );
+    console.log(compareOut.trimEnd());
 
     const kvMetrics = await measureKvCacheStability(kvConfigPath, kvNeon.port);
     if (kvMetrics.avg_kv_prefix_ratio < 0.75) {
@@ -227,15 +234,15 @@ async function main() {
     const neonMetricsResp = await fetch(`http://127.0.0.1:${neon.port}/metrics`);
     const neonMetrics = await neonMetricsResp.json();
 
-    console.log("\n=================================================================");
-    console.log("  POINTER END-USER UX SCORECARD (Rust Core + Neovim + VS Code + Tune)");
-    console.log("=================================================================");
-    console.log(`  Rust / pointerd E2E : PASS (10/10 tests: async 120 WPM rebase, unopened auto-prefetch, doctor, RL, DualStage)`);
-    console.log(`  Neovim v${nvimResult.nvim_version}       : PASS (${nvimResult.scenarios.length}/${nvimResult.scenarios.length} scenarios, multi-hunk, UTF-8, partial accept, yank, 0ms cache)`);
-    console.log(`  VS Code Extension   : PASS (${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} scenarios, InlineCompletion, multi-hunk, QuickPick, decorations, 0ms cache)`);
+    console.log("\n=====================================================================");
+    console.log("  POINTER v2 END-USER UX SCORECARD (Rust Core + Neovim + VS Code + Tune)");
+    console.log("=====================================================================");
+    console.log(`  Rust / pointerd E2E : PASS (14/14 tests: SSE cancel, fallback CB, router, git diff, --init, 120 WPM rebase)`);
+    console.log(`  Neovim v${nvimResult.nvim_version}       : PASS (${nvimResult.scenarios.length}/${nvimResult.scenarios.length} scenarios, cancel, dedup, didSave, stats, multi-hunk, UTF-8)`);
+    console.log(`  VS Code Extension   : PASS (${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} scenarios, CancelToken, viewport, didSave, stats, multi-hunk, QuickPick)`);
     console.log(`  pointer-tune eval   : PASS (${evalReport.total_cases}/${evalReport.total_cases} cases, EMR=${Math.round(evalReport.exact_match_rate * 100)}%, ES=${evalReport.avg_edit_similarity.toFixed(2)}, keep=${Math.round(evalReport.keep_accuracy * 100)}%)`);
     console.log(`  Gemini Neon KV      : PASS (speculative_drafts=${kvMetrics.speculative_drafts}, avg_kv_prefix_ratio=${kvMetrics.avg_kv_prefix_ratio} >= 0.75; editor_reqs=${neonMetrics.requests})`);
-    console.log("=================================================================");
+    console.log("=====================================================================");
   } finally {
     neon.server.close();
     kvNeon.server.close();

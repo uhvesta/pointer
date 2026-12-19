@@ -30,6 +30,7 @@ local debounce_timer = nil
 local applying_edit = false
 local buf_versions = {}
 local last_synced_tick = {}
+local in_flight_req_id = nil
 
 local function buf_uri(bufnr)
   local name = vim.api.nvim_buf_get_name(bufnr)
@@ -107,13 +108,22 @@ function M.trigger(kind)
   local bufnr = vim.api.nvim_get_current_buf()
   if vim.bo[bufnr].buftype ~= "" then return end
 
+  if in_flight_req_id then
+    rpc.notify("$/cancelRequest", { id = in_flight_req_id })
+    in_flight_req_id = nil
+  end
+
   local uri = buf_uri(bufnr)
   local pos = cursor_pos(bufnr)
-  rpc.request("pointer/predict", {
+  local my_id
+  my_id = rpc.request("pointer/predict", {
     uri = uri,
     position = pos,
     trigger = kind or "automatic",
   }, function(err, pred)
+    if in_flight_req_id == my_id then
+      in_flight_req_id = nil
+    end
     if err or type(pred) ~= "table" or type(pred.action) ~= "table" then return end
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
     if bufnr ~= vim.api.nvim_get_current_buf() then return end
@@ -131,6 +141,7 @@ function M.trigger(kind)
     active_bufnr = bufnr
     ui.render_prediction(bufnr, pred)
   end)
+  in_flight_req_id = my_id
 end
 
 local function schedule_trigger()
@@ -307,6 +318,33 @@ function M.doctor(cb)
   end)
 end
 
+function M.stats(cb)
+  rpc.request("pointer/telemetry", {}, function(err, res)
+    if cb then
+      cb(err, res)
+      return
+    end
+    if err then
+      vim.notify("[pointer.nvim] stats error: " .. tostring(err.message), vim.log.levels.ERROR)
+      return
+    end
+    vim.notify(
+      string.format(
+        "[pointer.nvim] backend=%s preds=%d cache=%d prefetch=%d cancelled=%d p50=%dms p95=%dms accept=%.0f%%",
+        res.active_backend or "?",
+        res.total_predictions or 0,
+        res.speculative_cache_hits or 0,
+        res.prefetch_hits or 0,
+        res.cancelled_requests or 0,
+        res.p50_latency_ms or 0,
+        res.p95_latency_ms or 0,
+        (res.accept_rate or 0) * 100
+      ),
+      vim.log.levels.INFO
+    )
+  end)
+end
+
 function M.switch_backend(name)
   rpc.request("pointer/switchBackend", { name = name }, function(err, res)
     if err then
@@ -409,6 +447,10 @@ function M.setup(opts)
       if last_synced_tick[ev.buf] == tick then return end
       last_synced_tick[ev.buf] = tick
       buf_versions[ev.buf] = (buf_versions[ev.buf] or 1) + 1
+      if in_flight_req_id and not applying_edit then
+        rpc.notify("$/cancelRequest", { id = in_flight_req_id })
+        in_flight_req_id = nil
+      end
       rpc.notify("pointer/didChange", {
         uri = buf_uri(ev.buf),
         text = buf_text(ev.buf),
@@ -482,11 +524,20 @@ function M.setup(opts)
     end,
   })
 
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function(ev)
+      if vim.bo[ev.buf].buftype ~= "" then return end
+      rpc.notify("pointer/didSave", { uri = buf_uri(ev.buf) })
+    end,
+  })
+
   vim.api.nvim_create_autocmd("BufDelete", {
     group = group,
     callback = function(ev)
       rpc.notify("pointer/didClose", { uri = buf_uri(ev.buf) })
       buf_versions[ev.buf] = nil
+      last_synced_tick[ev.buf] = nil
     end,
   })
 
@@ -542,6 +593,9 @@ function M.setup(opts)
   })
 
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
+  vim.api.nvim_create_user_command("PointerStats", function()
+    M.stats()
+  end, { desc = "Show Pointer latency, cache-hit, and cancellation telemetry" })
   vim.api.nvim_create_user_command("PointerDoctor", function()
     M.doctor()
   end, { desc = "Run Pointer backend health check" })

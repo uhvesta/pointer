@@ -329,6 +329,44 @@ record(
   { content = dto_after, statusline = status_str }
 )
 
+-- === Scenario 13: BufWritePost didSave + telemetry stats ===
+vim.cmd("write")
+vim.wait(40)
+local stats_done = false
+local stats_res = nil
+pointer.stats(function(_, res)
+  stats_res = res
+  stats_done = true
+end)
+wait_for(function() return stats_done end, 2000, "telemetry stats response")
+record(
+  "nvim_did_save_and_telemetry_stats",
+  stats_res ~= nil
+    and (stats_res.total_predictions or 0) >= 8
+    and (stats_res.speculative_cache_hits or 0) >= 1,
+  { stats = stats_res }
+)
+
+-- === Scenario 14: Duplicate closing-delimiter dedup & in-flight cancel ===
+local view_lines = { "render(title);" }
+vim.fn.writefile(view_lines, work_dir .. "/src/view.ts")
+vim.cmd.edit("src/view.ts")
+local view_buf = vim.api.nvim_get_current_buf()
+vim.bo[view_buf].filetype = "typescript"
+vim.api.nvim_win_set_cursor(0, { 1, 12 })
+vim.wait(60)
+-- Rapid double trigger exercises $/cancelRequest on the first in-flight request.
+pointer.trigger("explicit")
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "dedup suffix prediction")
+assert(pointer.accept_or_jump(), "expected Tab to apply deduped edit")
+local view_after = vim.api.nvim_buf_get_lines(view_buf, 0, 1, false)[1]
+record(
+  "nvim_inflight_cancel_and_dedup_suffix",
+  view_after == "render(title, count);",
+  { line = view_after }
+)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

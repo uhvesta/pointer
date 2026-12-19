@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use pointer_backends::PointerConfig;
-use pointer_daemon::doctor::{format_doctor_table, run_doctor};
+use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor};
 use pointer_daemon::protocol::{DaemonState, serve_connection};
 
 fn main() -> Result<()> {
@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     let mut backend_override: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut doctor_mode = false;
+    let mut init_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -26,15 +27,31 @@ fn main() -> Result<()> {
             "--socket" => socket_path = args.next().map(PathBuf::from),
             "--stdio" => {}
             "--doctor" => doctor_mode = true,
+            "--init" => init_mode = true,
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --init]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument: {other}"),
         }
+    }
+
+    if init_mode {
+        let out_path = config_path.unwrap_or_else(|| PathBuf::from(".pointer.json"));
+        let (cfg, summary) = generate_init_config();
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&out_path, serde_json::to_string_pretty(&cfg)?)?;
+        println!("Wrote {}\n{summary}\n", out_path.display());
+        let report = run_doctor(&cfg, &cfg.active_backend);
+        print!("{}", format_doctor_table(&report));
+        return Ok(());
     }
 
     let mut cfg = match config_path {

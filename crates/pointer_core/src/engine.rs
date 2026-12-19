@@ -2,8 +2,10 @@
 //! on-disk workspace indexing, passive viewport memory, speculative caching & prefetching,
 //! partial acceptance, backend dispatch, trajectory recording, and online calibration.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -32,6 +34,18 @@ pub trait PredictionBackend: Send + Sync {
 
     /// Execute a completion request against the backend.
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion>;
+
+    /// Execute a completion request cooperatively honoring `cancel` (streaming backends abort immediately).
+    fn complete_cancellable(
+        &self,
+        prompt: &CompiledPrompt,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCompletion> {
+        if cancel.load(Ordering::SeqCst) {
+            anyhow::bail!("prediction cancelled");
+        }
+        self.complete(prompt)
+    }
 }
 
 /// Engine-level configuration.
@@ -88,6 +102,33 @@ pub struct TrajectoryRecord {
     pub confidence: f32,
 }
 
+/// Per-backend runtime telemetry snapshot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BackendTelemetry {
+    pub requests: u64,
+    pub cache_hits: u64,
+    pub total_latency_ms: u64,
+    pub avg_latency_ms: u64,
+}
+
+/// Full engine telemetry snapshot returned by `pointer/telemetry` / `:PointerStats`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineTelemetry {
+    pub active_backend: String,
+    pub total_predictions: u64,
+    pub speculative_cache_hits: u64,
+    pub prefetch_hits: u64,
+    pub cancelled_requests: u64,
+    pub accepted_count: u64,
+    pub rejected_count: u64,
+    pub accept_rate: f32,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub consecutive_rejections: u32,
+    pub per_backend: BTreeMap<String, BackendTelemetry>,
+    pub language_biases: BTreeMap<String, f32>,
+}
+
 /// Diagnostic snapshot of engine state for UI status bars / `:PointerStatus`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -129,6 +170,12 @@ pub struct PointerEngine {
     request_epoch: u64,
     pending_trajectory: Option<(String, PendingTrajectory)>,
     trajectories: Vec<TrajectoryRecord>,
+    total_predictions: u64,
+    speculative_cache_hits: u64,
+    prefetch_hits: u64,
+    cancelled_requests: u64,
+    recent_latencies: VecDeque<u64>,
+    per_backend: BTreeMap<String, BackendTelemetry>,
 }
 
 impl PointerEngine {
@@ -148,11 +195,29 @@ impl PointerEngine {
             request_epoch: 0,
             pending_trajectory: None,
             trajectories: Vec::new(),
+            total_predictions: 0,
+            speculative_cache_hits: 0,
+            prefetch_hits: 0,
+            cancelled_requests: 0,
+            recent_latencies: VecDeque::with_capacity(128),
+            per_backend: BTreeMap::new(),
         }
     }
 
     pub fn index_workspace(&mut self, root: &Path) {
         self.workspace.index_workspace(root);
+    }
+
+    pub fn did_save(&mut self, uri: &str) {
+        self.workspace.did_save(uri);
+    }
+
+    pub fn set_git_diff_context(&mut self, diff: Option<String>) {
+        self.workspace.set_git_diff_context(diff);
+    }
+
+    pub fn record_cancelled(&mut self) {
+        self.cancelled_requests += 1;
     }
 
     pub fn set_backend(&mut self, backend: Arc<dyn PredictionBackend>) {
@@ -409,18 +474,23 @@ impl PointerEngine {
     /// Stage 1 (lock-held, <0.2ms): check pending Tab-Tab-Tab jump, prefetch cache,
     /// and zero-latency speculative forward-stability cache.
     pub fn try_fast_predict(&mut self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<Prediction> {
+        self.total_predictions += 1;
         let doc_version = self.workspace.document(uri).map_or(0, |d| d.version);
 
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
         if matches!(trigger, TriggerKind::AfterAccept)
             && let Some(target) = self.cache.take_pending_jump()
         {
+            self.prefetch_hits += 1;
+            let backend_name = self.backend.name().to_owned();
+            let entry = self.per_backend.entry(backend_name.clone()).or_default();
+            entry.cache_hits += 1;
             let id = self.alloc_id();
             let pred = Prediction {
                 id,
                 action: PredictionAction::Jump { target },
                 confidence: 0.9,
-                backend: self.backend.name().to_owned(),
+                backend: backend_name,
                 document_version: doc_version,
                 latency_ms: 0,
                 from_cache: true,
@@ -434,6 +504,9 @@ impl PointerEngine {
             && !matches!(trigger, TriggerKind::Explicit)
             && let Some(prefetched) = self.cache.take_prefetched(uri, cursor.line)
         {
+            self.prefetch_hits += 1;
+            let entry = self.per_backend.entry(prefetched.backend.clone()).or_default();
+            entry.cache_hits += 1;
             self.cache.store(prefetched.clone());
             return Some(prefetched);
         }
@@ -444,6 +517,9 @@ impl PointerEngine {
             && let Some(doc) = self.workspace.document(uri)
             && let Some(hit) = self.cache.try_speculative_hit(&doc.uri, &doc.lines, cursor, doc.version)
         {
+            self.speculative_cache_hits += 1;
+            let entry = self.per_backend.entry(hit.backend.clone()).or_default();
+            entry.cache_hits += 1;
             return Some(hit);
         }
 
@@ -474,8 +550,49 @@ impl PointerEngine {
         elapsed_ms: u64,
     ) -> Prediction {
         let latency_ms = completion.latency_ms.max(elapsed_ms);
+        if self.recent_latencies.len() >= 128 {
+            self.recent_latencies.pop_front();
+        }
+        self.recent_latencies.push_back(latency_ms);
+        {
+            let bstat = self.per_backend.entry(completion.backend_name.clone()).or_default();
+            bstat.requests += 1;
+            bstat.total_latency_ms += latency_ms;
+            bstat.avg_latency_ms = bstat.total_latency_ms / bstat.requests;
+        }
+
         let mut action = parse_completion(&prepared.ctx, prepared.format, &completion.text);
         let mut out_version = prepared.ctx.document_version;
+
+        // Validate / clamp jump targets against known workspace files when workspace is populated.
+        let has_multi_file_view =
+            self.workspace.indexed_file_count() > 0 || self.workspace.document_count() > 1;
+        action = match action {
+            PredictionAction::Jump { mut target } => {
+                if has_multi_file_view && target.uri != prepared.ctx.uri && !self.workspace.has_file(&target.uri) {
+                    PredictionAction::Keep
+                } else {
+                    if let Some(lines) = self.workspace.file_line_count(&target.uri) {
+                        target.position.line = target.position.line.min(lines.saturating_sub(1));
+                    }
+                    PredictionAction::Jump { target }
+                }
+            }
+            PredictionAction::Edit { uri, edits, next_jump } => {
+                let valid_jump = next_jump.and_then(|mut target| {
+                    if has_multi_file_view && target.uri != prepared.ctx.uri && !self.workspace.has_file(&target.uri) {
+                        None
+                    } else {
+                        if let Some(lines) = self.workspace.file_line_count(&target.uri) {
+                            target.position.line = target.position.line.min(lines.saturating_sub(1));
+                        }
+                        Some(target)
+                    }
+                });
+                PredictionAction::Edit { uri, edits, next_jump: valid_jump }
+            }
+            PredictionAction::Keep => PredictionAction::Keep,
+        };
 
         // Post-hoc in-flight rebasing when document advanced while LLM request was running.
         if let Some(cur_doc) = self.workspace.document(&prepared.ctx.uri)
@@ -522,7 +639,12 @@ impl PointerEngine {
         }
 
         let id = self.alloc_id();
-        let confidence = self.calibrator.score_and_track(&id, &prepared.ctx, &action);
+        let confidence = self.calibrator.score_and_track_with_backend(
+            &id,
+            &prepared.ctx,
+            &action,
+            &completion.backend_name,
+        );
         let gated_action = if self.config.enable_calibration_gate
             && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
         {
@@ -574,7 +696,7 @@ impl PointerEngine {
         let Some(prepared) = self.prepare_prediction(uri, cursor, trigger) else {
             return Ok(self.keep_prediction(doc_version, 0));
         };
-        let (completion, elapsed_ms) = prepared.execute()?;
+        let (completion, elapsed_ms) = prepared.execute_cancellable(&AtomicBool::new(false))?;
         Ok(self.finalize_prediction(prepared, completion, elapsed_ms))
     }
 
@@ -594,6 +716,35 @@ impl PointerEngine {
     /// Return captured trajectories for fine-tuning export.
     pub fn trajectories(&self) -> &[TrajectoryRecord] {
         &self.trajectories
+    }
+
+    /// Return rich latency, cache-hit, cancellation, and per-backend telemetry.
+    pub fn telemetry(&self) -> EngineTelemetry {
+        let mut sorted: Vec<u64> = self.recent_latencies.iter().copied().collect();
+        sorted.sort_unstable();
+        let p50 = sorted.get(sorted.len() / 2).copied().unwrap_or(0);
+        let p95 = sorted.get((sorted.len() * 95) / 100).copied().unwrap_or(p50);
+        let language_biases: BTreeMap<String, f32> = self
+            .calibrator
+            .language_biases
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        EngineTelemetry {
+            active_backend: self.backend.name().to_owned(),
+            total_predictions: self.total_predictions,
+            speculative_cache_hits: self.speculative_cache_hits,
+            prefetch_hits: self.prefetch_hits,
+            cancelled_requests: self.cancelled_requests,
+            accepted_count: self.calibrator.accepted_count,
+            rejected_count: self.calibrator.rejected_count,
+            accept_rate: self.calibrator.accept_rate(),
+            p50_latency_ms: p50,
+            p95_latency_ms: p95,
+            consecutive_rejections: self.calibrator.consecutive_rejections,
+            per_backend: self.per_backend.clone(),
+            language_biases,
+        }
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -636,6 +787,13 @@ impl PreparedPrediction {
     pub fn execute(&self) -> Result<(BackendCompletion, u64)> {
         let started = Instant::now();
         let completion = self.backend.complete(&self.prompt)?;
+        Ok((completion, started.elapsed().as_millis() as u64))
+    }
+
+    /// Execute cooperatively honoring `cancel` (aborts SSE streams immediately).
+    pub fn execute_cancellable(&self, cancel: &AtomicBool) -> Result<(BackendCompletion, u64)> {
+        let started = Instant::now();
+        let completion = self.backend.complete_cancellable(&self.prompt, cancel)?;
         Ok((completion, started.elapsed().as_millis() as u64))
     }
 }

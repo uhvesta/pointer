@@ -21,6 +21,7 @@
       { "command": "pointer.switchBackend", "title": "Pointer: Switch Backend" },
       { "command": "pointer.doctor", "title": "Pointer: Run Backend Doctor" },
       { "command": "pointer.exportTrajectories", "title": "Pointer: Export Trajectories" },
+      { "command": "pointer.stats", "title": "Pointer: Show Telemetry Stats" },
       { "command": "pointer.status", "title": "Pointer: Show Status" }
     ],
     "keybindings": [

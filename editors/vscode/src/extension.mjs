@@ -225,16 +225,46 @@ export function createPointerExtension(vscode) {
       })
     );
 
+    if (typeof vscode.workspace.onDidSaveTextDocument === "function") {
+      disposables.push(
+        vscode.workspace.onDidSaveTextDocument((doc) => {
+          client.notify("pointer/didSave", { uri: uriKey(doc) });
+        })
+      );
+    }
+
+    if (typeof vscode.window.onDidChangeTextEditorVisibleRanges === "function") {
+      disposables.push(
+        vscode.window.onDidChangeTextEditorVisibleRanges((ev) => {
+          const doc = ev.textEditor?.document;
+          const vr = ev.visibleRanges?.[0];
+          if (!doc || !vr) return;
+          client.notify("pointer/didView", {
+            uri: uriKey(doc),
+            start_line: vr.start.line,
+            end_line: vr.end.line + 1,
+          });
+        })
+      );
+    }
+
     // InlineCompletionItemProvider for native VS Code ghost text + multi-hunk follow-up edits!
     const provider = {
-      async provideInlineCompletionItems(document, position, inlineContext) {
+      async provideInlineCompletionItems(document, position, inlineContext, token) {
         const uri = uriKey(document);
         const trigger = inlineContext?.triggerKind === 1 ? "explicit" : "automatic";
-        const pred = await client.request("pointer/predict", {
-          uri,
-          position: { line: position.line, column: position.character },
-          trigger,
-        });
+        const pred = await client.requestWithCancel(
+          "pointer/predict",
+          {
+            uri,
+            position: { line: position.line, column: position.character },
+            trigger,
+          },
+          token
+        );
+        if (token?.isCancellationRequested) {
+          return { items: [] };
+        }
         activePrediction = pred;
         updateJumpHint(pred);
 
@@ -429,6 +459,18 @@ export function createPointerExtension(vscode) {
     disposables.push(
       vscode.commands.registerCommand("pointer.status", async () => {
         return client.request("pointer/status", {});
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.stats", async () => {
+        return client.request("pointer/telemetry", {});
+      })
+    );
+
+    disposables.push(
+      vscode.commands.registerCommand("pointer.didYank", async (uri, text) => {
+        return client.notify("pointer/didYank", { uri, text });
       })
     );
 

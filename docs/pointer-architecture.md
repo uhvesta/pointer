@@ -42,29 +42,31 @@ For every document edit event `(uri, pre_lines, post_lines)`:
 3. If the new edit is in a different file or outside the merge radius, push $\Delta_{\text{active}}$ into the bounded ring buffer $\mathcal{H}$ (default capacity `7`, configurable) and start a new $\Delta_{\text{active}}$.
 4. Format each hunk in **NES line-numbered diff format**, detect deterministic identifier renames (`EditHunk::detect_renames`), and extract added/removed symbols (filtering language keywords and primitive types) to drive cross-file retrieval and refactoring intent signals.
 
-### 2.2 Cross-File Intent, Yank Signals & Block-Quantized Context (`pointer_core::context`)
+### 2.2 Cross-File Intent, Git Diff, Yank Signals & Block-Quantized Context (`pointer_core::context`)
 To infer developer intent across a file and across files without a proprietary cloud index:
 1. **Multi-File Edit Trajectory**: Recent merged hunks across *all* edited files stay in chronological order. Editing a type or function signature in `types.rs` immediately informs edits in `handler.rs`.
-2. **Changed-Symbol & Enclosing-Declaration Propagation**: Extract identifiers added/removed/renamed in the last $k$ merged hunks, plus the **enclosing declaration symbol** (e.g. `ButtonProps` when adding a field `aria_label` inside `pub struct ButtonProps`). Scan open buffers and the inverted on-disk `WorkspaceIndex` so even **unopened** callers are discovered and prefetched.
-3. **Yank / Clipboard Intent (`pointer/didYank`)**: Recent yanks (`TextYankPost` in Neovim) are surfaced inside `### Recent Yank / Clipboard` so struct-to-DTO and copy-adapt edits are inferred naturally.
-4. **Dependency / Import Neighborhood**: Lightweight language-aware import extraction (Rust `use`/`mod`, TS/JS `import`, Python `import`/`from`, Go `import`, C/C++ `#include`) boosts files directly imported by or importing the active file.
-5. **Diagnostic-Driven Intent**: Active LSP/compiler diagnostics (type errors, missing fields, arity mismatches, undefined identifiers) in both the active file and other open files are included and scored as high-priority jump targets.
-6. **16-Line Block-Quantized KV-Cache Layout**: Editable bounds snap to 16-line blocks and `prefix_start` snaps down to 32-line boundaries. Context sections are ordered strictly **stable → volatile**, splitting at `\n### Session Signals\n` (used by Anthropic ephemeral prompt caching):
+2. **Changed-Symbol & Enclosing-Declaration Propagation**: Extract identifiers added/removed/renamed in the last $k$ merged hunks, plus the **enclosing declaration symbol** (e.g. `ButtonProps` when adding field `aria_label` inside `pub struct ButtonProps`, or `compute_score` when adding parameter `weight`). Scans both distant same-file call sites, open buffers, and the inverted on-disk `WorkspaceIndex` so even **unopened** callers are discovered and prefetched.
+3. **Imported Unopened Module Outlines & $O(k)$ Incremental Re-indexing**: `WorkspaceIndex` tracks per-file symbol lists for $O(\text{file symbols})$ eviction on save (`pointer/didSave`) and injects compact outlines of unopened modules directly imported by the active file.
+4. **Uncommitted `git diff` Session Seeding**: Refreshed on workspace index and save, placed at the top of the stable prefix so KV-cache reuse stays high across keystrokes.
+5. **Yank / Clipboard Intent (`pointer/didYank`)**: Recent yanks (`TextYankPost` in Neovim) are surfaced inside `### Recent Yank / Clipboard` so struct-to-DTO and copy-adapt edits are inferred naturally.
+6. **Diagnostic-Driven Intent**: Active LSP/compiler diagnostics (type errors, missing fields, arity mismatches, undefined identifiers) in both the active file and other open files are included and scored as high-priority jump targets.
+7. **16-Line Block-Quantized KV-Cache Layout**: Editable bounds snap to 16-line blocks and `prefix_start` snaps down to 32-line boundaries. Context sections are ordered strictly **stable → volatile**, splitting at `\n### Session Signals\n` (used by Anthropic ephemeral prompt caching):
    1. System instructions / task schema
-   2. Stable cross-file symbol & dependency excerpts (sorted deterministically by `(uri, start_line)`)
+   2. Uncommitted `git diff` + stable cross-file excerpts & imported outlines (sorted deterministically by `(uri, start_line)`)
    3. Active file header (no volatile line numbers) + read-only prefix & suffix
    4. `### Session Signals` — Inferred Refactoring Intent, Recent Yank / Clipboard, Active Diagnostics, Recent Edit History ($\mathcal{H}$), Candidate Next-Edit Locations
    5. Editable region around cursor with `<|user_cursor_is_here|>`
 
-### 2.3 Speculative Prefix Reuse, Post-Hoc In-Flight Rebasing & Auto-Prefetch (`pointer_core::speculative`, `engine`)
-- When a backend returns a rewritten editable region, Pointer runs a line + character LCS diff against the current buffer to produce **multiple minimal disjoint `TextEdit` hunks** (and detects no-ops as `KEEP`).
-- **Post-Hoc In-Flight Rebasing**: Predictions execute in 3 stages (`try_fast_predict` → lock-free `PreparedPrediction::execute()` → `finalize_prediction`). If the user kept typing at 120+ WPM while an LLM call was in flight, pure single- or multi-line insertions are rebased onto the latest buffer/cursor position, while stale incompatible replacements are cleanly suppressed.
+### 2.3 Guardrails, Speculative Prefix Reuse, Post-Hoc Rebasing & SSE Cancellation (`pointer_core::prompt`, `speculative`, `engine`)
+- **Balanced JSON, Suffix Dedup & Truncation Guard**: Uses a brace-balanced, string-aware JSON extractor (ignoring trailing prose containing `{}`), strips duplicate closing delimiters (`strip_overlapping_suffix` preventing `foo(x))`), rejects suspicious automatic region truncations, and validates/clamps jump targets against known workspace files.
+- **Post-Hoc In-Flight Rebasing**: Predictions execute in 3 stages (`try_fast_predict` → lock-free `PreparedPrediction::execute_cancellable()` → `finalize_prediction`). If the user kept typing at 120+ WPM while an LLM call was in flight, pure single- or multi-line insertions are rebased onto the latest buffer/cursor position, while stale incompatible replacements are cleanly suppressed.
+- **Cooperative SSE Cancellation & Pre-Warmed Clean Sessions**: Streaming OpenAI-compatible backends abort immediately on `$/cancelRequest` or stop-sequence hit. The Copilot SDK bridge (`tools/copilot-bridge/index.mjs`) pre-warms clean single-turn sessions with `availableTools: []` and supports `{cancel: id}` aborts.
 - **Zero-Latency Forward Stability & Auto-Prefetch**: Typing ahead against a cached prediction advances locally in 0 ms. Whenever `pointerd`'s worker thread is idle, it speculatively prefetches the active `next_jump` target (including unopened disk files via `WorkspaceIndex`), turning `Tab → Tab → Tab` jumps into instant 0 ms hits.
 
-### 2.4 Online Adaptive Confidence Gate (`pointer_core::calibration`)
-- Extracts a compact feature vector $x \in \mathbb{R}^{10}$ per candidate prediction (trigger kind, edit size, diagnostics proximity, symbol overlap, end-of-line position, recent accept rate EMA, jump vs. inline edit, etc.).
-- Computes $p = \sigma(w^\top x + b)$ and suppresses low-confidence automatic suggestions when $p < \tau$ (default $\tau = 0.25$, bypassed on explicit trigger).
-- Distinguishes explicit `Rejected` from `Ignored` (moving away in Normal mode), performs online SGD updates with L2 regularization, and auto-saves calibrator weights periodically (every 25 feedback events) and on shutdown.
+### 2.4 Per-Language & Per-Backend Online Adaptive Confidence Gate (`pointer_core::calibration`)
+- Extracts a compact feature vector $x \in \mathbb{R}^{8}$ per candidate prediction (trigger kind, edit size, diagnostics proximity, history, cross-file context, jump vs. inline edit, end-of-line position, recent accept rate EMA).
+- Combines global weights with adaptive **per-language** and **per-backend** biases: $p = \sigma(w^\top x + b + b_{\text{lang}} + b_{\text{backend}})$.
+- Enforces a **3-rejection cooldown** (temporarily raising the automatic threshold by `+0.15`, bypassed on explicit trigger), distinguishes explicit `Rejected` from `Ignored`, and auto-saves weights periodically (every 25 feedback events) and on shutdown.
 
 ---
 
@@ -76,33 +78,34 @@ To infer developer intent across a file and across files without a proprietary c
 │  ┌──────────────────────────┐    ┌───────────────────────────────────┐  │
 │  │  Neovim (editors/nvim)   │    │  VS Code / VSCodium               │  │
 │  │  0.9+ overlay / 0.10+    │    │  editors/vscode                   │  │
-│  │  UTF-8, Yank, Statusline │    │  InlineCompletion, QuickPick      │  │
+│  │  Cancel, didSave, Stats  │    │  CancelToken, Viewport, QuickPick │  │
 │  └────────────┬─────────────┘    └────────────────┬──────────────────┘  │
 └───────────────┼───────────────────────────────────┼─────────────────────┘
                 │ JSON-RPC 2.0 (stdio / Unix socket)│
                 ▼                                   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                     pointerd (crates/pointer_daemon)                    │
-│  • Single-flight latest-wins async worker (lock-free backend execution) │
-│  • $/cancelRequest, pointer/didYank, pointer/doctor, idle auto-prefetch │
+│  • Single-flight latest-wins async worker (lock-free SSE cancellation)  │
+│  • $/cancelRequest, didSave, didYank, telemetry, doctor, --init         │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                        pointer_core (Rust crate)                        │
 │  • EditHistory (Alg 1: Incremental Diff + Instant Merge + Renames)      │
-│  • WorkspaceIndex + ContextEngine (cross-file, enclosing decls, yank)   │
-│  • PromptCompiler (EditRegion / StructuredJson / FIM, cache-ordered)    │
+│  • WorkspaceIndex + ContextEngine (O(k) save, outlines, git diff, yank) │
+│  • PromptCompiler (balanced JSON, suffix dedup, truncation guard)       │
 │  • SpeculativeCache (LCS multi-hunk, rebasing, partial accept, prefetch)│
-│  • OnlineCalibrator (online logistic accept/reject gate + persistence)  │
+│  • OnlineCalibrator (per-lang/backend biases + rejection cooldown)      │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │ PredictionBackend trait
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                      pointer_backends (Rust crate)                      │
-│  • CopilotSdkBackend (warm session-pooled tools/copilot-bridge)         │
+│  • FallbackBackend (circuit breaker + cooldown) / RouterBackend         │
+│  • CopilotSdkBackend (pre-warmed single-turn tools/copilot-bridge)      │
 │  • GeminiBackend / AnthropicBackend (ephemeral cache split)             │
-│  • OpenAiCompatBackend (Speculative Edits `prediction.content`)         │
+│  • OpenAiCompatBackend (Speculative Edits + SSE streaming cancel)       │
 │  • OllamaBackend / DualStageBackend / CommandBackend / MockBackend      │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -111,11 +114,11 @@ To infer developer intent across a file and across files without a proprietary c
 
 ## 4. Workspace Layout
 
-- `crates/pointer_core` — Core NEP algorithms, zero UI dependencies.
-- `crates/pointer_backends` — Pluggable backend trait, registry, config loader, and built-in backends.
-- `crates/pointer_daemon` — `pointerd` async JSON-RPC 2.0 daemon (stdio + Unix socket) and `--doctor` health diagnostics.
-- `crates/pointer_tune` — `pointer-tune` CLI for SFT/DPO/NEP/Zeta export, LoRA/MLX/Ollama recipes, and the 8-scenario NEP evaluator.
-- `editors/nvim/` — Neovim Lua plugin (`pointer.nvim`) with UTF-8 extmarks, multi-hunk diff previews, partial acceptance, yank intent, statusline, and `:PointerDoctor`.
-- `editors/vscode/` — VS Code extension with multi-hunk `InlineCompletionItemProvider`, partial acceptance, context keys, jump decorations, QuickPick switching, and `pointer.doctor`.
-- `tools/copilot-bridge/` — Lightweight session-pooled Node/Bun bridge for `@github/copilot-sdk`.
-- `tests/e2e/` — Copilot SDK & Gemini Neon simulators plus unified Rust/Neovim/VS Code/`pointer-tune`/KV-cache E2E harness (`run_all.mjs`).
+- `crates/pointer_core` — Core NEP algorithms, guardrails, telemetry, zero UI dependencies.
+- `crates/pointer_backends` — Pluggable backend trait, registry, SSE streaming, circuit-breaker `FallbackBackend`, `RouterBackend`, and providers.
+- `crates/pointer_daemon` — `pointerd` async JSON-RPC 2.0 daemon (stdio + Unix socket), `--doctor`, and `--init`.
+- `crates/pointer_tune` — `pointer-tune` CLI for SFT/DPO/NEP/Zeta export, LoRA/MLX/Ollama recipes, 12-scenario `eval`, `compare`, and `replay`.
+- `editors/nvim/` — Neovim Lua plugin (`pointer.nvim`) with UTF-8 extmarks, live cancel, `didSave`, multi-hunk previews, partial accept, yank intent, statusline, `:PointerDoctor`, and `:PointerStats`.
+- `editors/vscode/` — VS Code extension with `CancellationToken`-wired multi-hunk `InlineCompletionItemProvider`, viewport/`didSave` hooks, partial accept, context keys, jump decorations, QuickPick switching, `pointer.doctor`, and `pointer.stats`.
+- `tools/copilot-bridge/` — Pre-warmed single-turn Node/Bun bridge for `@github/copilot-sdk` with `availableTools: []` and abort/cancel support.
+- `tests/e2e/` — Streaming Gemini Neon & Copilot SDK simulators plus unified Rust (14/14), Neovim (14/14), VS Code (12/12), `pointer-tune` (12/12 + `compare`), and KV-cache E2E harness (`run_all.mjs`).

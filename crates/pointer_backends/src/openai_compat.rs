@@ -4,6 +4,8 @@
 //! DeepSeek, Groq, and Together. Supports Cursor-style **Speculative Edits** via
 //! the `prediction: { type: "content", content: ... }` API field when enabled.
 
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -28,6 +30,9 @@ pub struct OpenAiCompatConfig {
     /// Send `prediction: { type: "content", content }` for Speculative Edits / Predicted Outputs.
     #[serde(default = "default_true")]
     pub speculative_edits: bool,
+    /// Use Server-Sent Events streaming so cancelled requests abort immediately mid-stream.
+    #[serde(default)]
+    pub streaming: bool,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
@@ -79,21 +84,8 @@ impl OpenAiCompatBackend {
             .and_then(|var| std::env::var(var).ok())
             .filter(|v| !v.is_empty())
     }
-}
 
-impl PredictionBackend for OpenAiCompatBackend {
-    fn name(&self) -> &str {
-        &self.config.name
-    }
-
-    fn prompt_format(&self) -> PromptFormat {
-        self.config.prompt_format
-    }
-
-    fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
-        let started = Instant::now();
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
-
+    fn build_request_body(&self, prompt: &CompiledPrompt, stream: bool) -> Value {
         let mut messages = Vec::new();
         if !prompt.system.is_empty() {
             messages.push(json!({ "role": "system", "content": prompt.system }));
@@ -106,7 +98,9 @@ impl PredictionBackend for OpenAiCompatBackend {
             "temperature": self.config.temperature,
             "max_tokens": prompt.max_tokens,
         });
-
+        if stream {
+            body["stream"] = json!(true);
+        }
         if !prompt.stop.is_empty() {
             body["stop"] = json!(prompt.stop);
         }
@@ -126,6 +120,23 @@ impl PredictionBackend for OpenAiCompatBackend {
                 "content": draft,
             });
         }
+        body
+    }
+}
+
+impl PredictionBackend for OpenAiCompatBackend {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn prompt_format(&self) -> PromptFormat {
+        self.config.prompt_format
+    }
+
+    fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
+        let started = Instant::now();
+        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let body = self.build_request_body(prompt, false);
 
         let mut req = self.agent.post(&url).header("Content-Type", "application/json");
         if let Some(key) = self.resolve_api_key() {
@@ -148,6 +159,71 @@ impl PredictionBackend for OpenAiCompatBackend {
 
         Ok(BackendCompletion {
             text,
+            backend_name: self.config.name.clone(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn complete_cancellable(
+        &self,
+        prompt: &CompiledPrompt,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCompletion> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("prediction cancelled"));
+        }
+        if !self.config.streaming {
+            return self.complete(prompt);
+        }
+
+        let started = Instant::now();
+        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let body = self.build_request_body(prompt, true);
+
+        let mut req = self.agent.post(&url).header("Content-Type", "application/json");
+        if let Some(key) = self.resolve_api_key() {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+
+        let resp = req
+            .send_json(&body)
+            .with_context(|| format!("OpenAI-compatible streaming request to {url} failed"))?;
+        let reader = BufReader::new(resp.into_body().into_reader());
+        let mut accum = String::new();
+
+        for line in reader.lines() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(anyhow!("prediction cancelled mid-stream"));
+            }
+            let line = line.context("error reading SSE stream line")?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let payload_str = data.trim();
+            if payload_str == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(payload_str) else {
+                continue;
+            };
+            if let Some(delta) = chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .or_else(|| chunk["choices"][0]["text"].as_str())
+            {
+                accum.push_str(delta);
+                if let Some(stop_pos) = prompt.stop.iter().filter(|s| !s.is_empty()).filter_map(|s| accum.find(s)).min() {
+                    accum.truncate(stop_pos);
+                    break;
+                }
+            }
+        }
+
+        Ok(BackendCompletion {
+            text: accum,
             backend_name: self.config.name.clone(),
             latency_ms: started.elapsed().as_millis() as u64,
         })

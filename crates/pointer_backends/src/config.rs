@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use pointer_core::{PredictionBackend, PromptFormat};
@@ -22,6 +23,19 @@ use crate::gemini::{GeminiBackend, GeminiConfig};
 use crate::mock::MockBackend;
 use crate::ollama::{OllamaBackend, OllamaConfig};
 use crate::openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
+use crate::resilient::{FallbackBackend, RouterBackend};
+
+fn default_failure_threshold() -> u32 {
+    3
+}
+
+fn default_cooldown_secs() -> u64 {
+    30
+}
+
+fn default_complexity_chars() -> usize {
+    4_000
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -37,6 +51,23 @@ pub enum BackendSpec {
         name: String,
         localizer: String,
         editor: String,
+    },
+    /// Priority-ordered fallback chain with per-backend circuit breakers.
+    Fallback {
+        name: String,
+        backends: Vec<String>,
+        #[serde(default = "default_failure_threshold")]
+        failure_threshold: u32,
+        #[serde(default = "default_cooldown_secs")]
+        cooldown_secs: u64,
+    },
+    /// Complexity-aware router dispatching fast inline edits vs deep cross-file/diagnostic refactors.
+    Router {
+        name: String,
+        fast: String,
+        deep: String,
+        #[serde(default = "default_complexity_chars")]
+        complexity_chars: usize,
     },
     Mock {
         name: String,
@@ -57,6 +88,8 @@ impl BackendSpec {
             Self::CopilotSdk(c) => &c.name,
             Self::Command(c) => &c.name,
             Self::DualStage { name, .. } => name,
+            Self::Fallback { name, .. } => name,
+            Self::Router { name, .. } => name,
             Self::Mock { name, .. } => name,
         }
     }
@@ -74,7 +107,7 @@ impl BackendSpec {
                 *prompt_format,
                 default_response.clone(),
             ))),
-            Self::DualStage { .. } => None,
+            Self::DualStage { .. } | Self::Fallback { .. } | Self::Router { .. } => None,
         }
     }
 }
@@ -106,6 +139,7 @@ impl Default for PointerConfig {
                     api_key: None,
                     prompt_format: PromptFormat::EditRegion,
                     speculative_edits: true,
+                    streaming: false,
                     timeout_ms: 10_000,
                     temperature: 0.0,
                     reasoning_effort: None,
@@ -119,6 +153,7 @@ impl Default for PointerConfig {
                     api_key: None,
                     prompt_format: PromptFormat::StructuredJson,
                     speculative_edits: true,
+                    streaming: false,
                     timeout_ms: 12_000,
                     temperature: 0.0,
                     reasoning_effort: Some("minimal".to_owned()),
@@ -213,18 +248,64 @@ impl BackendRegistry {
                 backends.insert(spec.name().to_owned(), b);
             }
         }
-        // Pass 2: composite DualStage backends.
+        // Pass 2: composite DualStage, Fallback, and Router backends.
         for spec in &config.backends {
-            if let BackendSpec::DualStage { name, localizer, editor } = spec {
-                let loc = backends
-                    .get(localizer)
-                    .ok_or_else(|| anyhow!("DualStage `{name}` references unknown localizer `{localizer}`"))?
-                    .clone();
-                let ed = backends
-                    .get(editor)
-                    .ok_or_else(|| anyhow!("DualStage `{name}` references unknown editor `{editor}`"))?
-                    .clone();
-                backends.insert(name.clone(), Arc::new(DualStageBackend::new(name.clone(), loc, ed)));
+            match spec {
+                BackendSpec::DualStage { name, localizer, editor } => {
+                    let loc = backends
+                        .get(localizer)
+                        .ok_or_else(|| anyhow!("DualStage `{name}` references unknown localizer `{localizer}`"))?
+                        .clone();
+                    let ed = backends
+                        .get(editor)
+                        .ok_or_else(|| anyhow!("DualStage `{name}` references unknown editor `{editor}`"))?
+                        .clone();
+                    backends.insert(name.clone(), Arc::new(DualStageBackend::new(name.clone(), loc, ed)));
+                }
+                BackendSpec::Fallback {
+                    name,
+                    backends: members,
+                    failure_threshold,
+                    cooldown_secs,
+                } => {
+                    let mut list = Vec::with_capacity(members.len());
+                    for member in members {
+                        let b = backends
+                            .get(member)
+                            .ok_or_else(|| anyhow!("Fallback `{name}` references unknown backend `{member}`"))?
+                            .clone();
+                        list.push(b);
+                    }
+                    backends.insert(
+                        name.clone(),
+                        Arc::new(FallbackBackend::new(
+                            name.clone(),
+                            list,
+                            *failure_threshold,
+                            Duration::from_secs(*cooldown_secs),
+                        )),
+                    );
+                }
+                BackendSpec::Router {
+                    name,
+                    fast,
+                    deep,
+                    complexity_chars,
+                } => {
+                    let fast_b = backends
+                        .get(fast)
+                        .ok_or_else(|| anyhow!("Router `{name}` references unknown fast backend `{fast}`"))?
+                        .clone();
+                    let deep_b = backends
+                        .get(deep)
+                        .ok_or_else(|| anyhow!("Router `{name}` references unknown deep backend `{deep}`"))?
+                        .clone();
+                    backends.insert(
+                        name.clone(),
+                        Arc::new(RouterBackend::new(name.clone(), fast_b, deep_b, *complexity_chars)),
+                    );
+                }
+                _ => {}
             }
         }
         if !backends.contains_key(&config.active_backend) {

@@ -57,7 +57,9 @@ function applyTextEdit(text, range, newText) {
 function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) {
   const onDidOpen = new EventEmitter();
   const onDidChange = new EventEmitter();
+  const onDidSave = new EventEmitter();
   const onDidSelect = new EventEmitter();
+  const onDidVisible = new EventEmitter();
   const onDidDiags = new EventEmitter();
 
   const docs = new Map();
@@ -137,6 +139,7 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
       },
       onDidOpenTextDocument: onDidOpen.event,
       onDidChangeTextDocument: onDidChange.event,
+      onDidSaveTextDocument: onDidSave.event,
       async openTextDocument(uriPath) {
         const doc = docs.get(uriPath);
         if (!doc) throw new Error(`document not found: ${uriPath}`);
@@ -148,6 +151,7 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
         return activeEditor;
       },
       onDidChangeTextEditorSelection: onDidSelect.event,
+      onDidChangeTextEditorVisibleRanges: onDidVisible.event,
       createStatusBarItem() {
         return { text: "", tooltip: "", visible: false, show() { this.visible = true; }, dispose() {} };
       },
@@ -193,6 +197,19 @@ function createVscodeHarness({ daemonPath, configPath, backend, initialFiles }) 
       doc._text = text;
       doc.version += 1;
       onDidChange.fire({ document: doc });
+    },
+    _fireDidSave(uriPath) {
+      const doc = docs.get(uriPath);
+      if (doc) onDidSave.fire(doc);
+    },
+    _fireVisibleRanges(uriPath, startLine, endLine) {
+      const doc = docs.get(uriPath);
+      if (doc) {
+        onDidVisible.fire({
+          textEditor: { document: doc },
+          visibleRanges: [new Range(new Position(startLine, 0), new Position(endLine, 0))],
+        });
+      }
     },
     _setDiagnostics(uriPath, list) {
       diagnostics.set(uriPath, list);
@@ -400,6 +417,35 @@ export async function runVscodeUxSuite({ daemonPath, configPath }) {
       `expected full line text after acceptLine, got: ${partialDoc.getText()}`
     );
     scenarios.push({ name: "vscode_partial_accept_word_and_line", passed: true });
+
+    // 11. CancellationToken support & visible viewport tracking (`onDidChangeTextEditorVisibleRanges`)
+    vscode._fireVisibleRanges("src/types.rs", 0, 10);
+    let cancelFn = null;
+    const mockToken = {
+      isCancellationRequested: false,
+      onCancellationRequested(fn) {
+        cancelFn = fn;
+        return { dispose() {} };
+      },
+    };
+    const cancelPromise = provider.provideInlineCompletionItems(
+      partialDoc,
+      new Position(1, 20),
+      { triggerKind: 1 },
+      mockToken
+    );
+    mockToken.isCancellationRequested = true;
+    cancelFn?.();
+    const cancelRes = await cancelPromise;
+    assert.equal(cancelRes.items.length, 0);
+    scenarios.push({ name: "vscode_cancellation_token_and_visible_viewport", passed: true });
+
+    // 12. onDidSaveTextDocument + telemetry stats (`pointer.stats`)
+    vscode._fireDidSave("src/types.rs");
+    const stats = await vscode.commands.executeCommand("pointer.stats");
+    assert.ok(stats.total_predictions >= 8, `expected total_predictions >= 8, got: ${JSON.stringify(stats)}`);
+    assert.ok(stats.speculative_cache_hits >= 1, `expected speculative_cache_hits >= 1, got: ${JSON.stringify(stats)}`);
+    scenarios.push({ name: "vscode_did_save_and_telemetry_stats", passed: true });
 
     return { editor: "vscode", scenarios };
   } finally {

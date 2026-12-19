@@ -8,5 +8,8 @@ pub use dataset::{
     ExportFormat, ExportStats, append_trajectory, cursor_online_rl_reward, edit_similarity,
     export_dataset, load_trajectories, nes_dapo_reward,
 };
-pub use eval::{EvalCaseResult, EvalReport, evaluate_backend};
+pub use eval::{
+    EvalCaseResult, EvalReport, ReplayReport, compare_backends, evaluate_backend,
+    format_comparison_table, replay_trajectories,
+};
 pub use recipes::{RecipeTarget, generate_recipe};

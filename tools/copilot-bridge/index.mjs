@@ -5,21 +5,23 @@
  *
  * Optimizations for low-latency Cursor-Tab-style completions:
  * - Keeps a single warm `CopilotClient` alive across all keystrokes.
- * - Maintains a warm session pool keyed by `(model, systemPromptHash)` with automatic
- *   periodic rotation (every `MAX_TURNS_PER_SESSION` turns) so context never bloats
- *   while avoiding cold session-creation latency on every keystroke.
+ * - Pre-warms clean single-turn sessions keyed by `(model, systemPromptHash)` with
+ *   `availableTools: []` so every prediction has zero conversation bloat AND zero
+ *   cold-start session latency.
+ * - Supports mid-flight cancellation via `{ "cancel": <id> }`.
  *
  * Protocol (one JSON object per line):
- *   stdin  -> { "model": "gpt-4.1", "system": "...", "prompt": "...", "max_tokens": 512 }
- *   stdout -> { "text": "..." } | { "error": "..." }
+ *   stdin  -> { "id"?: 1, "model": "gpt-4.1", "system": "...", "prompt": "...", "max_tokens": 512 }
+ *          -> { "cancel": 1 }
+ *   stdout -> { "id"?: 1, "text": "..." } | { "id"?: 1, "error": "..." } | { "id": 1, "cancelled": true }
  */
 
 import crypto from "node:crypto";
 import readline from "node:readline";
 
-const MAX_TURNS_PER_SESSION = Number(process.env.POINTER_COPILOT_MAX_TURNS ?? 12);
 let clientPromise = null;
-const sessionPool = new Map();
+const warmPool = new Map();
+const activeRequests = new Map();
 
 async function getClient() {
   if (!clientPromise) {
@@ -38,47 +40,60 @@ function sessionKey(model, system) {
   return `${model}:${hash}`;
 }
 
-async function acquireSession(model, system) {
-  const key = sessionKey(model, system);
-  const existing = sessionPool.get(key);
-  if (existing && existing.turns < MAX_TURNS_PER_SESSION) {
-    existing.turns += 1;
-    return { key, entry: existing };
-  }
-  if (existing) {
-    sessionPool.delete(key);
-    if (typeof existing.session.destroy === "function") {
-      await existing.session.destroy().catch(() => {});
-    }
-  }
+async function createFreshSession(model, system) {
   const client = await getClient();
-  const session = await client.createSession({
+  return client.createSession({
     model,
+    availableTools: [],
     systemMessage: system ? { mode: "replace", content: system } : undefined,
   });
-  const entry = { session, turns: 1 };
-  sessionPool.set(key, entry);
-  return { key, entry };
+}
+
+function prewarmNext(key, model, system) {
+  if (warmPool.has(key)) return;
+  const promise = createFreshSession(model, system).catch(() => null);
+  warmPool.set(key, promise);
+}
+
+async function takeFreshSession(model, system) {
+  const key = sessionKey(model, system);
+  const existing = warmPool.get(key);
+  warmPool.delete(key);
+  let session = existing ? await existing : null;
+  if (!session) {
+    session = await createFreshSession(model, system);
+  }
+  // Immediately warm the next single-turn session in the background.
+  prewarmNext(key, model, system);
+  return session;
+}
+
+function destroySessionAsync(session) {
+  if (session && typeof session.destroy === "function") {
+    session.destroy().catch(() => {});
+  }
 }
 
 async function handleRequest(req) {
   const model = req.model || "gpt-4.1";
-  const { key, entry } = await acquireSession(model, req.system);
+  const reqId = req.id;
+  const session = await takeFreshSession(model, req.system);
+  if (reqId !== undefined) {
+    activeRequests.set(reqId, session);
+  }
 
   try {
-    const response = await entry.session.sendAndWait({ prompt: req.prompt });
+    const response = await session.sendAndWait({ prompt: req.prompt });
     const text =
       typeof response === "string"
         ? response
         : response?.data?.content ?? response?.content ?? "";
-    return { text };
-  } catch (err) {
-    // Evict broken session so next request gets a clean one.
-    sessionPool.delete(key);
-    if (typeof entry.session.destroy === "function") {
-      await entry.session.destroy().catch(() => {});
+    return reqId !== undefined ? { id: reqId, text } : { text };
+  } finally {
+    if (reqId !== undefined) {
+      activeRequests.delete(reqId);
     }
-    throw err;
+    destroySessionAsync(session);
   }
 }
 
@@ -90,23 +105,44 @@ const rl = readline.createInterface({
 rl.on("line", async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
+  let req;
   try {
-    const req = JSON.parse(trimmed);
+    req = JSON.parse(trimmed);
+  } catch (err) {
+    process.stdout.write(`${JSON.stringify({ error: String(err) })}\n`);
+    return;
+  }
+
+  if (req.cancel !== undefined) {
+    const session = activeRequests.get(req.cancel);
+    if (session && typeof session.abort === "function") {
+      await session.abort().catch(() => {});
+    }
+    activeRequests.delete(req.cancel);
+    process.stdout.write(`${JSON.stringify({ id: req.cancel, cancelled: true })}\n`);
+    return;
+  }
+
+  try {
     const res = await handleRequest(req);
     process.stdout.write(`${JSON.stringify(res)}\n`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    process.stdout.write(`${JSON.stringify({ error: message })}\n`);
+    const payload = req.id !== undefined ? { id: req.id, error: message } : { error: message };
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
   }
 });
 
 rl.on("close", async () => {
-  for (const { session } of sessionPool.values()) {
-    if (typeof session.destroy === "function") {
-      await session.destroy().catch(() => {});
-    }
+  for (const session of activeRequests.values()) {
+    destroySessionAsync(session);
   }
-  sessionPool.clear();
+  activeRequests.clear();
+  for (const promise of warmPool.values()) {
+    const session = await promise.catch(() => null);
+    destroySessionAsync(session);
+  }
+  warmPool.clear();
   if (clientPromise) {
     const client = await clientPromise.catch(() => null);
     if (client && typeof client.stop === "function") {

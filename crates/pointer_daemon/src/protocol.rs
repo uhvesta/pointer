@@ -203,6 +203,8 @@ fn rpc_id_key(id: &Value) -> String {
     }
 }
 
+type InFlightSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
+
 /// Serve a single editor connection with a non-blocking reader thread and a dedicated
 /// latest-wins prediction worker thread (plus idle auto-prefetch).
 pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
@@ -213,6 +215,7 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
     let writer = Arc::new(Mutex::new(writer));
     let latest_ticket = Arc::new(AtomicU64::new(0));
     let cancelled_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let in_flight: InFlightSlot = Arc::new(Mutex::new(None));
     let conn_shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<PredictJob>();
 
@@ -220,6 +223,7 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
     let worker_writer = Arc::clone(&writer);
     let worker_latest = Arc::clone(&latest_ticket);
     let worker_cancelled = Arc::clone(&cancelled_ids);
+    let worker_in_flight = Arc::clone(&in_flight);
     let worker_shutdown = Arc::clone(&conn_shutdown);
 
     let worker = std::thread::spawn(move || {
@@ -240,10 +244,10 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
                     .ok()
                     .is_some_and(|mut set| set.remove(&id_key));
                 if is_cancelled {
-                    let keep = worker_state
-                        .lock()
-                        .ok()
-                        .map(|mut g| g.engine.keep_prediction(job.prepared.ctx.document_version, 0));
+                    let keep = worker_state.lock().ok().map(|mut g| {
+                        g.engine.record_cancelled();
+                        g.engine.keep_prediction(job.prepared.ctx.document_version, 0)
+                    });
                     if let Some(pred) = keep
                         && let Ok(val) = serde_json::to_value(pred)
                     {
@@ -256,10 +260,10 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
                         && !chosen.as_ref().is_some_and(|c| matches!(c.trigger, TriggerKind::Explicit)))
                 {
                     if let Some(prev) = chosen.replace(job) {
-                        let keep = worker_state
-                            .lock()
-                            .ok()
-                            .map(|mut g| g.engine.keep_prediction(prev.prepared.ctx.document_version, 0));
+                        let keep = worker_state.lock().ok().map(|mut g| {
+                            g.engine.record_cancelled();
+                            g.engine.keep_prediction(prev.prepared.ctx.document_version, 0)
+                        });
                         if let Some(pred) = keep
                             && let Ok(val) = serde_json::to_value(pred)
                         {
@@ -267,10 +271,10 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
                         }
                     }
                 } else {
-                    let keep = worker_state
-                        .lock()
-                        .ok()
-                        .map(|mut g| g.engine.keep_prediction(job.prepared.ctx.document_version, 0));
+                    let keep = worker_state.lock().ok().map(|mut g| {
+                        g.engine.record_cancelled();
+                        g.engine.keep_prediction(job.prepared.ctx.document_version, 0)
+                    });
                     if let Some(pred) = keep
                         && let Ok(val) = serde_json::to_value(pred)
                     {
@@ -284,23 +288,44 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
                 break;
             }
 
-            // Execute backend HTTP/SDK call **without holding DaemonState mutex**!
-            let exec_res = job.prepared.execute();
-            let mut prefetch_job = None;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let job_id_key = rpc_id_key(&job.id);
+            if let Ok(mut slot) = worker_in_flight.lock() {
+                *slot = Some((job_id_key.clone(), Arc::clone(&cancel_flag)));
+            }
 
-            let resp = match exec_res {
-                Ok((completion, elapsed_ms)) => {
-                    let mut guard = worker_state.lock().expect("daemon mutex");
-                    let pred = guard.engine.finalize_prediction(job.prepared, completion, elapsed_ms);
-                    if guard.engine.enable_prefetch() {
-                        prefetch_job = guard.engine.prepare_prefetch();
-                    }
-                    match serde_json::to_value(pred) {
-                        Ok(val) => RpcResponse::ok(job.id, val),
-                        Err(e) => RpcResponse::err(job.id, -32000, e.to_string()),
-                    }
+            // Execute backend HTTP/SSE/SDK call **without holding DaemonState mutex**!
+            let exec_res = job.prepared.execute_cancellable(&cancel_flag);
+            if let Ok(mut slot) = worker_in_flight.lock()
+                && slot.as_ref().is_some_and(|(k, _)| k == &job_id_key)
+            {
+                *slot = None;
+            }
+
+            let mut prefetch_job = None;
+            let resp = if cancel_flag.load(Ordering::SeqCst) {
+                let mut guard = worker_state.lock().expect("daemon mutex");
+                guard.engine.record_cancelled();
+                let pred = guard.engine.keep_prediction(job.prepared.ctx.document_version, 0);
+                match serde_json::to_value(pred) {
+                    Ok(val) => RpcResponse::ok(job.id, val),
+                    Err(e) => RpcResponse::err(job.id, -32000, e.to_string()),
                 }
-                Err(err) => RpcResponse::err(job.id, -32000, err.to_string()),
+            } else {
+                match exec_res {
+                    Ok((completion, elapsed_ms)) => {
+                        let mut guard = worker_state.lock().expect("daemon mutex");
+                        let pred = guard.engine.finalize_prediction(job.prepared, completion, elapsed_ms);
+                        if guard.engine.enable_prefetch() {
+                            prefetch_job = guard.engine.prepare_prefetch();
+                        }
+                        match serde_json::to_value(pred) {
+                            Ok(val) => RpcResponse::ok(job.id, val),
+                            Err(e) => RpcResponse::err(job.id, -32000, e.to_string()),
+                        }
+                    }
+                    Err(err) => RpcResponse::err(job.id, -32000, err.to_string()),
+                }
             };
             write_shared(&worker_writer, &resp, job.framing);
 
@@ -308,21 +333,41 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
             if let Some((target, pf_prep)) = prefetch_job
                 && !worker_shutdown.load(Ordering::SeqCst)
                 && worker_latest.load(Ordering::SeqCst) == job.ticket
-                && let Ok((pf_completion, _)) = pf_prep.execute()
-                && worker_latest.load(Ordering::SeqCst) == job.ticket
             {
-                let mut guard = worker_state.lock().expect("daemon mutex");
-                guard.engine.finalize_prefetch(target, pf_prep, pf_completion);
+                let pf_cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut slot) = worker_in_flight.lock() {
+                    *slot = Some(("__prefetch__".to_owned(), Arc::clone(&pf_cancel)));
+                }
+                let pf_res = pf_prep.execute_cancellable(&pf_cancel);
+                if let Ok(mut slot) = worker_in_flight.lock()
+                    && slot.as_ref().is_some_and(|(k, _)| k == "__prefetch__")
+                {
+                    *slot = None;
+                }
+                if let Ok((pf_completion, _)) = pf_res
+                    && !pf_cancel.load(Ordering::SeqCst)
+                    && worker_latest.load(Ordering::SeqCst) == job.ticket
+                {
+                    let mut guard = worker_state.lock().expect("daemon mutex");
+                    guard.engine.finalize_prefetch(target, pf_prep, pf_completion);
+                }
             }
         }
     });
 
     while let Some((req, framing)) = read_message(&mut reader)? {
         if req.method == "$/cancelRequest" {
-            if let Some(cancel_id) = req.params.get("id")
-                && let Ok(mut set) = cancelled_ids.lock()
-            {
-                set.insert(rpc_id_key(cancel_id));
+            if let Some(cancel_id) = req.params.get("id") {
+                let key = rpc_id_key(cancel_id);
+                if let Ok(mut set) = cancelled_ids.lock() {
+                    set.insert(key.clone());
+                }
+                if let Ok(slot) = in_flight.lock()
+                    && let Some((active_key, flag)) = slot.as_ref()
+                    && active_key == &key
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
             }
             continue;
         }
@@ -375,6 +420,15 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
                     write_shared(&writer, &RpcResponse::ok(id, val), framing);
                 }
                 Ok(Some((None, Some(prepared)))) => {
+                    // Abort any stale in-flight stream immediately when a newer request arrives
+                    // (except when the existing in-flight request is a same-document Explicit prediction
+                    // so post-hoc in-flight rebasing continues to work cleanly).
+                    if let Ok(slot) = in_flight.lock()
+                        && let Some((active_key, flag)) = slot.as_ref()
+                        && active_key == "__prefetch__"
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                     let ticket = latest_ticket.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = tx.send(PredictJob {
                         id,
@@ -396,6 +450,11 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
         }
         if is_shutdown || state.lock().expect("daemon mutex").shutdown {
             conn_shutdown.store(true, Ordering::SeqCst);
+            if let Ok(slot) = in_flight.lock()
+                && let Some((_, flag)) = slot.as_ref()
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
             break;
         }
     }
@@ -479,6 +538,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             guard.engine.did_close(&uri);
             Ok(json!({ "ok": true }))
         }
+        "pointer/didSave" => {
+            let uri = req_str(&params, "uri")?;
+            guard.engine.did_save(&uri);
+            Ok(json!({ "ok": true, "indexed_files": guard.engine.status().indexed_files }))
+        }
+        "pointer/telemetry" => Ok(serde_json::to_value(guard.engine.telemetry())?),
         "pointer/didMoveCursor" => {
             let uri = req_str(&params, "uri")?;
             let pos: Position = serde_json::from_value(params["position"].clone())?;

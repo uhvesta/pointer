@@ -65,6 +65,31 @@ export class PointerClient {
     });
   }
 
+  requestWithCancel(method, params = {}, token = null) {
+    if (!this.child) this.start();
+    const id = this.nextId++;
+    let disposable = null;
+    if (token && typeof token.onCancellationRequested === "function") {
+      disposable = token.onCancellationRequested(() => {
+        this.notify("$/cancelRequest", { id });
+      });
+    }
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: (val) => {
+          disposable?.dispose?.();
+          resolve(val);
+        },
+        reject: (err) => {
+          disposable?.dispose?.();
+          reject(err);
+        },
+      });
+      this.child.stdin.write(`${payload}\n`);
+    });
+  }
+
   notify(method, params = {}) {
     if (!this.child) this.start();
     const payload = JSON.stringify({ jsonrpc: "2.0", method, params });

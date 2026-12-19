@@ -12,11 +12,11 @@ pub mod workspace_index;
 pub use calibration::OnlineCalibrator;
 pub use context::{ContextConfig, ContextSnippet, DocumentState, JumpCandidate, PredictionContext, WorkspaceContext};
 pub use engine::{
-    EngineConfig, EngineStatus, PointerEngine, PredictionBackend, PreparedPrediction,
-    TrajectoryRecord, TuningPatch,
+    BackendTelemetry, EngineConfig, EngineStatus, EngineTelemetry, PointerEngine,
+    PredictionBackend, PreparedPrediction, TrajectoryRecord, TuningPatch,
 };
 pub use history::{EditHistory, EditHistoryConfig, EditHunk};
-pub use prompt::{compile_prompt, parse_completion};
+pub use prompt::{compile_prompt, parse_completion, strip_overlapping_suffix};
 pub use speculative::{
     PartialAcceptGranularity, SpeculativeCache, compute_region_edits,
     rebase_insertion_onto_current, split_partial_accept,
