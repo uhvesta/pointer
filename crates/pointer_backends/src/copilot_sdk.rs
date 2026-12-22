@@ -30,7 +30,7 @@ pub struct CopilotSdkConfig {
     /// Path to the bridge script (default: the one in the repository that `pointerd` was built in).
     #[serde(default = "default_bridge_script")]
     pub bridge_script: String,
-    /// Model ID to request through the Copilot SDK (e.g. `"gpt-4.1"`, `"claude-sonnet-4"`).
+    /// Model ID to request through the Copilot SDK (e.g. `"gpt-6-luna"`).
     #[serde(default = "default_copilot_model")]
     pub model: String,
     #[serde(default = "default_format")]
@@ -53,7 +53,7 @@ pub(crate) fn default_bridge_script() -> String {
 }
 
 fn default_copilot_model() -> String {
-    "gpt-4.1".to_owned()
+    "gpt-6-luna".to_owned()
 }
 
 fn default_format() -> PromptFormat {

@@ -233,7 +233,7 @@ impl Default for PointerConfig {
                     name: "copilot-sdk".to_owned(),
                     runtime: "node".to_owned(),
                     bridge_script: default_bridge_script(),
-                    model: "gpt-4.1".to_owned(),
+                    model: "gpt-6-luna".to_owned(),
                     prompt_format: PromptFormat::EditSpan,
                 }),
                 BackendSpec::Mock {
