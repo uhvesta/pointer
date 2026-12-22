@@ -181,11 +181,27 @@ struct TurnedDown {
 const EDITS_UNTIL_FORGIVEN: u64 = 60;
 const REMEMBERED_TURNED_DOWN: usize = 4;
 
+/// A suggestion whose edits have just been made.
+struct Taken {
+    id: String,
+    uri: DocumentUri,
+    action: PredictionAction,
+    before: Arc<Vec<String>>,
+    /// Whether the user accepted it, rather than typing it out themselves.
+    is_accepted: bool,
+}
+
+/// How many accepted suggestions the user can undo one after the other.
+const REMEMBERED_TAKEN: usize = 8;
+
 struct Removed {
     uri: DocumentUri,
     at: Position,
     text: String,
 }
+
+/// Someone who removes more lines than this is not turning down a suggestion.
+const LONGEST_REMOVAL: usize = 100;
 
 /// Removing less than this is fixing a typo, and the rest of the word is welcome then.
 const MIN_REMOVED_CHARS: usize = 3;
@@ -193,7 +209,17 @@ const MIN_REMOVED_CHARS: usize = 3;
 impl Removed {
     /// Text taken out in one piece between two versions, joined to what was taken out just before.
     fn between(uri: &str, before: &[String], after: &[String], earlier: Option<Self>) -> Option<Self> {
-        let edits = compute_region_edits(0, before, after, true);
+        // Only the lines that changed, and one on each side: comparing a whole file takes too long to
+        // do on every key.
+        let same_above = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let same_below = before[same_above..].iter().rev().zip(after[same_above..].iter().rev());
+        let same_below = same_below.take_while(|(a, b)| a == b).count().saturating_sub(1);
+        let top = same_above.saturating_sub(1);
+        let (old, new) = (&before[top..before.len() - same_below], &after[top..after.len() - same_below]);
+        if old.len() > LONGEST_REMOVAL || new.len() > LONGEST_REMOVAL {
+            return None;
+        }
+        let edits = compute_region_edits(top, old, new, true);
         let [TextEdit { range, new_text }] = edits.as_slice() else { return None };
         if !new_text.is_empty() || range.is_empty() {
             return None;
@@ -232,6 +258,8 @@ pub struct PointerEngine {
     turned_down: VecDeque<TurnedDown>,
     /// Text the user has just removed, for as long as they do nothing else.
     removed: Option<Removed>,
+    /// Newest last.
+    taken: Vec<Taken>,
     /// Predictions without a verdict from the user so far, newest last. Some were never on screen,
     /// but any of them may still come out of the cache.
     pending_trajectories: VecDeque<(String, PendingTrajectory)>,
@@ -262,6 +290,7 @@ impl PointerEngine {
             dismissed_at: None,
             turned_down: VecDeque::new(),
             removed: None,
+            taken: Vec::new(),
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
             total_predictions: 0,
@@ -355,7 +384,53 @@ impl PointerEngine {
         self.request_epoch += 1;
         let before = self.text_of(uri);
         self.workspace.update_document(uri, text, version, &mut self.history);
-        self.removed = Removed::between(uri, &before, &self.text_of(uri), self.removed.take());
+        let now = self.text_of(uri);
+        self.removed = Removed::between(uri, &before, &now, self.removed.take());
+        self.notice_undo(uri, &now);
+        if let Some(Prediction { id, action, .. }) = self.cache.shown()
+            && let PredictionAction::Edit { uri: shown_in, edits, .. } = action
+            && shown_in == uri
+            && let Some((_, text)) = self.cache.shown_as(id)
+            && apply_all(text, edits) == *now
+        {
+            let (id, action, before) = (id.clone(), action.clone(), Arc::clone(text));
+            self.taken.push(Taken { id, uri: uri.to_owned(), action, before, is_accepted: false });
+            if self.taken.len() > REMEMBERED_TAKEN {
+                self.taken.remove(0);
+            }
+        }
+    }
+
+    /// Undoing an accepted suggestion turns it down, along with those accepted after it.
+    fn notice_undo(&mut self, uri: &str, now: &[String]) {
+        let is_undone = |t: &Taken| t.is_accepted && t.uri == uri && *t.before == now;
+        let Some(at) = self.taken.iter().rposition(is_undone) else { return };
+        for Taken { id, uri, action, before, is_accepted } in self.taken.split_off(at) {
+            if is_accepted {
+                self.calibrator.take_back_accept();
+                self.conclude(&id, FeedbackOutcome::Rejected);
+                self.turn_down(&uri, &action, &before);
+                self.cache.reject_action(&action, &before);
+            }
+        }
+        self.cache.set_pending_jump(None);
+    }
+
+    /// Tell the model about it the next time it is asked for something here.
+    fn turn_down(&mut self, uri: &str, action: &PredictionAction, text: &[String]) {
+        let PredictionAction::Edit { edits, .. } = action else { return };
+        let Some(edit) = edits.first() else { return };
+        let code = lines_after(edit, text);
+        self.turned_down.retain(|t| t.code != code);
+        self.turned_down.push_back(TurnedDown {
+            uri: uri.to_owned(),
+            code,
+            line: edit.range.start.line,
+            after_edits: self.request_epoch,
+        });
+        if self.turned_down.len() > REMEMBERED_TURNED_DOWN {
+            self.turned_down.pop_front();
+        }
     }
 
     pub fn did_close(&mut self, uri: &str) {
@@ -445,9 +520,13 @@ impl PointerEngine {
     /// Write down how a prediction ended.
     fn conclude(&mut self, prediction_id: &str, outcome: FeedbackOutcome) {
         let Some(at) = self.pending_trajectories.iter().position(|(id, _)| id == prediction_id) else {
-            // It was ignored at first, then came back out of the cache.
+            // It was ignored at first, then came back out of the cache. Or it was accepted, then undone.
             let earlier = self.trajectories.iter_mut().rev().find(|t| t.prediction_id == prediction_id);
-            if let Some(record) = earlier.filter(|t| t.outcome == FeedbackOutcome::Ignored) {
+            let can_change = |t: &&mut TrajectoryRecord| {
+                t.outcome == FeedbackOutcome::Ignored
+                    || t.outcome == FeedbackOutcome::Accepted && outcome == FeedbackOutcome::Rejected
+            };
+            if let Some(record) = earlier.filter(can_change) {
                 record.outcome = outcome;
             }
             return;
@@ -492,27 +571,19 @@ impl PointerEngine {
 
         match outcome {
             FeedbackOutcome::Accepted => {
+                if let Some(taken) = self.taken.iter_mut().rev().find(|t| t.id == prediction_id) {
+                    taken.is_accepted = true;
+                }
                 let next_jump = self.cache.next_jump_after(prediction_id);
                 self.cache.hide(prediction_id);
                 self.cache.forget(prediction_id);
                 self.cache.set_pending_jump(next_jump);
             }
             FeedbackOutcome::Rejected => {
-                if let Some((Prediction { action: PredictionAction::Edit { uri, edits, .. }, .. }, text)) =
-                    self.cache.shown_as(prediction_id)
-                    && let Some(edit) = edits.first()
+                if let Some((Prediction { action, .. }, text)) = self.cache.shown_as(prediction_id).cloned()
+                    && let PredictionAction::Edit { uri, .. } = &action
                 {
-                    let code = lines_after(edit, text);
-                    self.turned_down.retain(|t| t.code != code);
-                    self.turned_down.push_back(TurnedDown {
-                        uri: uri.clone(),
-                        code,
-                        line: edit.range.start.line,
-                        after_edits: self.request_epoch,
-                    });
-                    if self.turned_down.len() > REMEMBERED_TURNED_DOWN {
-                        self.turned_down.pop_front();
-                    }
+                    self.turn_down(uri, &action, &text);
                 }
                 self.dismissed_at = asked_in.and_then(|uri| self.place(&uri));
                 self.cache.reject(prediction_id);
@@ -1216,6 +1287,48 @@ mod tests {
         let rest = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
         assert!(rest.from_cache);
         assert_eq!(inserted(&rest), Some("ute(items);"));
+    }
+
+    #[test]
+    fn a_key_in_a_long_file_does_not_cost_a_look_at_every_pair_of_lines() {
+        let line = |i: usize| format!("let value_{i} = compute_{}(value_{i}, other);", i % 97);
+        let mut lines: Vec<String> = (0..5_000).map(line).collect();
+        let mut engine = engine("", &lines.join("\n"));
+        let started = std::time::Instant::now();
+        for key in 1..40 {
+            lines[2_500] = "let total = compute_everything_there_is(items);"[..key].to_owned();
+            engine.did_change("a.rs", &lines.join("\n"), key as u64 + 1);
+        }
+        // Under a second even without optimizations. Comparing every pair took about 14 with them.
+        assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn undoing_an_accepted_suggestion_turns_it_down() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let at = Position::new(0, 13);
+        let shown = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        type_text(&mut engine, "let total = compute(items);", 2);
+        engine.record_feedback(&shown.id, FeedbackOutcome::Accepted);
+        type_text(&mut engine, "let total = c", 3);
+
+        let again = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        assert_eq!(again.action, PredictionAction::Keep);
+        let prompt = engine.prepare_prediction("a.rs", at, TriggerKind::Automatic).unwrap().prompt.prompt;
+        assert!(prompt.contains("Turned Down"));
+        assert_eq!(engine.trajectories.last().unwrap().outcome, FeedbackOutcome::Rejected);
+        assert_eq!((engine.calibrator.accepted_count, engine.calibrator.rejected_count), (0, 1));
+        assert!(inserted(&engine.predict("a.rs", at, TriggerKind::Explicit).unwrap()).is_some());
+    }
+
+    #[test]
+    fn deleting_what_the_user_typed_out_themselves_turns_nothing_down() {
+        let mut engine = engine(TOTAL, "let total = c");
+        engine.predict("a.rs", Position::new(0, 13), TriggerKind::Automatic).unwrap();
+        type_text(&mut engine, "let total = compute(items);", 2);
+        let cursor = type_text(&mut engine, "let total = compute(items)", 3);
+        let shown = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
+        assert_eq!(inserted(&shown), Some(";"));
     }
 
     #[test]

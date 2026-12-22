@@ -14,6 +14,9 @@ use crate::context::{parse_declaration_name, split_lines};
 use crate::history::extract_identifiers;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
+const MAX_HITS_PER_SYMBOL: usize = 128;
+/// When more lines than this change at once, the whole file is indexed again.
+const MAX_LINES_AT_ONCE: usize = 40;
 const MAX_INDEXED_FILES: usize = 2_000;
 
 const SKIP_DIRS: &[&str] = &[
@@ -110,12 +113,24 @@ impl WorkspaceIndex {
         }
     }
 
-    /// Add or refresh a single file in the index (e.g. on save) in O(symbols in file).
+    /// Add or refresh a single file in the index. Most keys change one line, and then only that line
+    /// is looked at again.
     pub fn index_file_content(&mut self, relative_uri: String, text: &str) {
-        self.forget_symbols(&relative_uri);
-
         let lines = split_lines(text);
         let outline = extract_outline(&lines);
+        if let Some(file) = self.files.get_mut(&relative_uri).filter(|file| file.lines.len() == lines.len()) {
+            let changed: Vec<usize> = (0..lines.len()).filter(|&i| file.lines[i] != lines[i]).collect();
+            if changed.len() <= MAX_LINES_AT_ONCE {
+                let old = std::mem::replace(&mut file.lines, lines);
+                let new: Vec<String> = changed.iter().map(|&i| file.lines[i].clone()).collect();
+                file.outline = outline;
+                for (at, new) in changed.into_iter().zip(&new) {
+                    self.replace_line(&relative_uri, at, &old[at], new);
+                }
+                return;
+            }
+        }
+        self.forget_symbols(&relative_uri);
         let mut seen_syms = BTreeSet::new();
 
         for (line_idx, line) in lines.iter().enumerate() {
@@ -128,7 +143,7 @@ impl WorkspaceIndex {
             for ident in idents {
                 seen_syms.insert(ident.clone());
                 let entry = self.inverted.entry(ident).or_default();
-                if entry.len() < 128 {
+                if entry.len() < MAX_HITS_PER_SYMBOL {
                     entry.push(SymbolHit {
                         uri: relative_uri.clone(),
                         line: line_idx,
@@ -147,6 +162,49 @@ impl WorkspaceIndex {
                 outline,
             },
         );
+    }
+
+    fn replace_line(&mut self, uri: &str, line: usize, old: &str, new: &str) {
+        let hit = SymbolHit { uri: uri.to_owned(), line };
+        let forget = |index: &mut HashMap<String, Vec<SymbolHit>>, name: &str| {
+            if let Some(hits) = index.get_mut(name) {
+                hits.retain(|h| *h != hit);
+                if hits.is_empty() {
+                    index.remove(name);
+                }
+            }
+        };
+        // In the order of the lines, as if the whole file had been read again.
+        let place = |hits: &[SymbolHit]| {
+            let later = |h: &SymbolHit| h.uri == uri && h.line > line;
+            hits.iter().position(later).unwrap_or(hits.len())
+        };
+        if let Some(name) = declared_name(old) {
+            forget(&mut self.declarations, &name);
+        }
+        let (gone, come) = (extract_identifiers(&[old.to_owned()]), extract_identifiers(&[new.to_owned()]));
+        for name in gone.difference(&come) {
+            forget(&mut self.inverted, name);
+        }
+        let mut names: Vec<String> = Vec::new();
+        for name in come.difference(&gone) {
+            let hits = self.inverted.entry(name.clone()).or_default();
+            if hits.len() < MAX_HITS_PER_SYMBOL {
+                hits.insert(place(hits), hit.clone());
+            }
+            names.push(name.clone());
+        }
+        if let Some(name) = declared_name(new) {
+            let hits = self.declarations.entry(name.clone()).or_default();
+            hits.insert(place(hits), hit.clone());
+            names.push(name);
+        }
+        let known = self.file_symbols.entry(uri.to_owned()).or_default();
+        for name in names {
+            if !known.contains(&name) {
+                known.push(name);
+            }
+        }
     }
 
     /// Remove a file and all of its inverted symbol hits from the index.
@@ -361,6 +419,31 @@ mod tests {
 
         let outline = index.format_outline("src/unopened_caller.rs", 10).unwrap();
         assert!(outline.contains("pub fn render_dialog() -> ButtonProps"));
+    }
+
+    #[test]
+    fn a_line_at_a_time_leads_to_the_same_index_as_the_whole_file() {
+        let texts = [
+            "fn alpha() {}\nlet total = compute(items);\nfn omega() {}\ntotal",
+            "fn alpha() {}\nlet total = compute(other);\nfn omega() {}\ntotal",
+            "fn alpha_two() {}\nlet total = compute(alpha);\nfn omega() {}\ntotal",
+            "struct Gamma {\nlet total = compute(alpha);\nfn alpha() {}\ntotal compute",
+            "\n\n\n",
+            "fn alpha() {}\nlet total = compute(items);\nfn omega() {}\ntotal",
+        ];
+        let mut typed = WorkspaceIndex::default();
+        typed.index_file_content("other.rs".into(), "fn compute() { alpha(); }");
+        for text in texts {
+            typed.index_file_content("a.rs".into(), text);
+            let mut read = WorkspaceIndex::default();
+            read.index_file_content("other.rs".into(), "fn compute() { alpha(); }");
+            read.index_file_content("a.rs".into(), text);
+            assert_eq!(typed.inverted, read.inverted);
+            assert_eq!(typed.declarations, read.declarations);
+            assert_eq!(typed.files["a.rs"].outline, read.files["a.rs"].outline);
+        }
+        typed.remove_file("a.rs");
+        assert!(typed.inverted.values().chain(typed.declarations.values()).flatten().all(|h| h.uri == "other.rs"));
     }
 
     #[test]

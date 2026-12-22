@@ -63,6 +63,14 @@ Two things made the difference. Each key used to cancel the request made for the
 nothing arrived until the typing stopped. And the model used to write out all of the 30 to 50
 lines around the cursor again; now it writes only the line that changes.
 
+Pointer's own work for one key, sending the text included, with a stand-in for the model (median, on
+the Linux machine it was built on):
+
+| Lines in the file | 500 | 5,000 | 20,000 |
+| --- | --- | --- | --- |
+| Take in the change | 1 ms | 7 ms | 35 ms |
+| Get ready to ask, and check the answer | 1 ms | 4 ms | 14 ms |
+
 ## What the model gets to see
 
 A model can't use a type or function that isn't in its prompt. `pointer-tune bench --context` builds

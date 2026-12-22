@@ -376,6 +376,33 @@ record(
   { line = view_after }
 )
 
+-- === Undo takes back the suggestion alone, and counts as a no (recorded as scenario 17) ===
+local undone = { said = {} }
+vim.api.nvim_buf_set_lines(view_buf, 0, -1, false, { "", "render(title);" })
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+press("i// note<Esc>")
+vim.api.nvim_exec_autocmds("TextChanged", { buffer = view_buf }) -- a script gets none by itself
+vim.api.nvim_win_set_cursor(0, { 2, 12 })
+pointer.trigger("explicit")
+wait_for(function() return pointer.has_prediction() end, 4000, "suggestion to undo")
+undone.before = vim.api.nvim_buf_get_lines(view_buf, 0, -1, false)
+press("i<Tab><Esc>")
+undone.accepted = vim.api.nvim_buf_get_lines(view_buf, 0, -1, false)
+vim.wait(400)
+press("u")
+undone.after = vim.api.nvim_buf_get_lines(view_buf, 0, -1, false)
+vim.api.nvim_exec_autocmds("TextChanged", { buffer = view_buf })
+pointer.trigger("automatic")
+vim.wait(400)
+undone.offered_again = pointer.has_prediction()
+
+local notify = vim.notify
+vim.notify = function(text) table.insert(undone.said, text) end
+vim.cmd("PointerToggle")
+pointer.trigger("explicit")
+vim.cmd("PointerToggle")
+vim.notify = notify
+
 -- === Scenario 15: secrets stay here ===
 local sent = {}
 for _, name in ipairs({ "notify", "request" }) do
@@ -406,6 +433,15 @@ record(
     and health:find("copilot%-sdk answered in %d+ ms") ~= nil
     and pointer.daemon_command()[1]:find(repo_root, 1, true) == 1,
   { health = health, command = pointer.daemon_command() }
+)
+
+record(
+  "nvim_undo_takes_back_only_the_suggestion_and_means_no",
+  vim.deep_equal(undone.before, undone.after)
+    and not vim.deep_equal(undone.before, undone.accepted)
+    and not undone.offered_again
+    and (undone.said[2] or ""):find("Suggestions are off", 1, true) ~= nil,
+  undone
 )
 
 rpc.stop()

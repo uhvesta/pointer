@@ -406,13 +406,23 @@ impl SpeculativeCache {
         let made = self.made.iter().find(|m| m.prediction.id == id).map(|m| (&m.prediction, &m.document));
         let shown = self.shown_as(id).map(|(prediction, text)| (prediction, text));
         if let Some((prediction, text)) = made.or(shown) {
-            for key in rejection_keys(&prediction.action, text) {
-                self.rejected.push_front(key);
-            }
-            self.rejected.truncate(REMEMBERED_REJECTIONS);
+            let keys = rejection_keys(&prediction.action, text);
+            self.remember_rejected(keys);
         }
         self.hide(id);
         self.forget(id);
+    }
+
+    /// Stop offering `action`, which was made for `text`.
+    pub fn reject_action(&mut self, action: &PredictionAction, text: &[String]) {
+        self.remember_rejected(rejection_keys(action, text));
+    }
+
+    fn remember_rejected(&mut self, keys: Vec<String>) {
+        for key in keys {
+            self.rejected.push_front(key);
+        }
+        self.rejected.truncate(REMEMBERED_REJECTIONS);
     }
 
     /// Whether the user has turned down everything in `action`, which was made for `text`.
