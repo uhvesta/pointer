@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::breakage::{Breakage, find_breakages};
 use crate::history::{EditHistory, EditHunk, extract_identifiers};
 use crate::noise::LastEdit;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
@@ -425,11 +426,22 @@ impl WorkspaceContext {
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
         let removed_symbols = history.recent_removed_symbols(config.history_hunks);
-        let broken_names = history.recent_removed_declarations(config.history_hunks);
+        let broken = Broken {
+            names: history.recent_removed_declarations(config.history_hunks),
+            breakages: history
+                .recent_hunks(config.history_hunks)
+                .into_iter()
+                .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
+                .flatten()
+                .collect(),
+        };
         // Adding a parameter called `id` changes no name long enough to search for, but it does
         // change every caller.
         let signature_changed = history.recent_hunks(1).last().is_some_and(|hunk| {
-            hunk.uri == doc.uri && hunk.new_lines.iter().any(|l| parse_declaration_name(l.trim()).is_some())
+            // So does a new field, for everywhere a struct is built.
+            hunk.uri == doc.uri
+                && (hunk.new_lines.iter().any(|l| parse_declaration_name(l.trim()).is_some())
+                    || is_in_type_with_fields(&doc.lines, hunk.start_line))
         });
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
@@ -441,7 +453,7 @@ impl WorkspaceContext {
             editable_end,
             &changed_symbols,
             &removed_symbols,
-            &broken_names,
+            &broken,
             signature_changed,
             &local_symbols,
             &imports,
@@ -513,7 +525,7 @@ impl WorkspaceContext {
         editable_end: usize,
         changed_symbols: &BTreeSet<String>,
         removed_symbols: &BTreeSet<String>,
-        broken_names: &BTreeSet<String>,
+        broken: &Broken,
         signature_changed: bool,
         local_symbols: &BTreeSet<String>,
         imports: &BTreeSet<String>,
@@ -550,9 +562,10 @@ impl WorkspaceContext {
                 });
             }
         }
-        if !changed_symbols.is_empty() || signature_changed {
+        if !changed_symbols.is_empty() || signature_changed || !broken.breakages.is_empty() {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
             let mut same_file_query = changed_symbols.clone();
+            same_file_query.extend(broken.breakages.iter().map(|b| b.name().to_owned()));
             for sym in &enclosing_symbols {
                 same_file_query.insert(sym.clone());
             }
@@ -577,7 +590,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score: base + proximity_bonus,
-                        broken_by_edit: broken_names.contains(&sym),
+                        broken_by_edit: broken.is_at(&sym, &active.lines, idx),
                     });
                 }
             }
@@ -601,6 +614,7 @@ impl WorkspaceContext {
 
         // 3. Cross-file snippets & jump candidates across all other open buffers.
         let mut wanted = changed_symbols.clone();
+        wanted.extend(broken.breakages.iter().map(|b| b.name().to_owned()));
         if signature_changed {
             wanted.extend(extract_enclosing_declaration_symbols(&active.lines, cursor.line));
         }
@@ -657,7 +671,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score,
-                        broken_by_edit: broken_names.contains(&sym),
+                        broken_by_edit: broken.is_at(&sym, &other.lines, idx),
                     });
                 } else if import_boost > 0
                     && let Some(sym) = first_matching_symbol(line, local_symbols)
@@ -667,21 +681,27 @@ impl WorkspaceContext {
                 }
             }
 
-            let mut last_end = 0usize;
-            for (line_idx, (reason, score)) in matched_lines {
-                if line_idx < last_end {
-                    continue;
+            // One snippet for matches that are close together, up to a size.
+            let mut windows: Vec<(usize, usize, String, u32)> = Vec::new();
+            for (line, (reason, score)) in matched_lines {
+                match windows.last_mut() {
+                    Some((first, last, _, best)) if line <= *last + 8 && line - *first < 32 => {
+                        *last = line;
+                        *best = score.max(*best);
+                    }
+                    _ => windows.push((line, line, reason, score)),
                 }
-                let snip = make_window_snippet(&other.uri, &other.lines, line_idx, 4, reason, score);
-                last_end = snip.end_line + 1;
-                raw_snippets.push(snip);
+            }
+            for (first, last, reason, score) in windows {
+                let (center, radius) = (first.midpoint(last), (last - first).div_ceil(2) + 4);
+                raw_snippets.push(make_window_snippet(&other.uri, &other.lines, center, radius, reason, score));
             }
         }
 
         // 4. Unopened workspace files on disk via `WorkspaceIndex`!
-        if (!changed_symbols.is_empty() || signature_changed) && self.index.file_count() > 0 {
+        if (!wanted.is_empty() || signature_changed) && self.index.file_count() > 0 {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
-            let mut query_symbols = changed_symbols.clone();
+            let mut query_symbols = wanted.clone();
             for sym in &enclosing_symbols {
                 query_symbols.insert(sym.clone());
             }
@@ -707,7 +727,7 @@ impl WorkspaceContext {
                         preview: Some(line_text.trim().to_owned()),
                     },
                     score,
-                    broken_by_edit: broken_names.contains(&sym),
+                    broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
                 });
                 raw_snippets.push(make_window_snippet(
                     &hit.uri,
@@ -757,7 +777,17 @@ impl WorkspaceContext {
         }
         chosen.sort_by(|a, b| a.uri.cmp(&b.uri).then_with(|| a.start_line.cmp(&b.start_line)));
 
-        // Deduplicate & rank jump candidates.
+        // Deduplicate & rank jump candidates. The place that uses a name needs the follow-up, not
+        // the import of it, unless the name itself is gone.
+        for candidate in &mut candidates {
+            if candidate.broken_by_edit {
+                candidate.score += 30;
+            }
+            let preview = candidate.target.preview.as_deref().unwrap_or_default().trim_start();
+            if !candidate.broken_by_edit && ["import ", "use ", "from ", "#include"].iter().any(|s| preview.starts_with(s)) {
+                candidate.score = candidate.score.saturating_sub(40);
+            }
+        }
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.target.uri.cmp(&b.target.uri)));
         let mut deduped: Vec<JumpCandidate> = Vec::new();
         for cand in candidates {
@@ -857,7 +887,38 @@ fn extract_enclosing_declaration_symbols(lines: &[String], cursor_line: usize) -
     symbols
 }
 
-fn parse_declaration_name(trimmed: &str) -> Option<String> {
+/// Places that the user's own edits left broken.
+struct Broken {
+    /// Names that are gone. Every use of one is broken.
+    names: BTreeSet<String>,
+    breakages: Vec<Breakage>,
+}
+
+impl Broken {
+    fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {
+        self.names.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
+    }
+}
+
+/// The line that starts the declaration around `line`, if it isn't closed before that.
+pub(crate) fn enclosing_declaration(lines: &[String], line: usize) -> Option<&String> {
+    let above = &lines[..line.min(lines.len())];
+    above
+        .iter()
+        .rev()
+        .take(40)
+        .take_while(|l| !l.starts_with('}'))
+        .find(|l| parse_declaration_name(l.trim()).is_some())
+}
+
+/// Whether `line` is between the braces of a struct, enum, interface or object type.
+fn is_in_type_with_fields(lines: &[String], line: usize) -> bool {
+    enclosing_declaration(lines, line).is_some_and(|head| {
+        head.split_whitespace().any(|word| ["struct", "enum", "interface", "type"].contains(&word))
+    })
+}
+
+pub(crate) fn parse_declaration_name(trimmed: &str) -> Option<String> {
     let mut rest = trimmed;
     for prefix in [
         "export default ",

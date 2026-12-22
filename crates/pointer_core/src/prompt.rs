@@ -654,7 +654,10 @@ fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
     let line = ctx.editable_lines.get(ctx.cursor_in_editable.line)?;
     let before = ctx.cursor_in_editable.column.checked_sub(1).and_then(|i| line.chars().nth(i));
     let mid_word = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    if ctx.trigger == TriggerKind::Automatic && mid_word {
+    let is_typing_here = ctx.recent_edits.last().is_some_and(|hunk| {
+        hunk.uri == ctx.uri && (hunk.start_line..hunk.post_end_line()).contains(&ctx.cursor.line)
+    });
+    if ctx.trigger == TriggerKind::Automatic && mid_word && is_typing_here {
         return None;
     }
     broken_place(ctx)

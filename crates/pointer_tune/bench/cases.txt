@@ -1,0 +1,887 @@
+# Edits that people really make, for `pointer-tune bench`.
+#
+# === name | path                 a new case, and the file the user is in
+# --- file path                   another open file
+# --- before                      the user's file before their latest edit (left out: they just opened it)
+# --- now                         the user's file, with the cursor at ‸
+# --- want                        the file after a good suggestion (several mean that any will do)
+# --- jump path:line              or the place a good suggestion goes to, counted from 1
+# --- quiet                       or that nothing should be suggested
+#
+# Only cases with one natural answer, or a few, belong here: the score counts exact matches.
+
+=== finish-call-with-known-arguments | src/cart.ts
+--- before
+import { formatPrice } from "./format";
+
+export function renderTotal(total: number, currency: string): string {
+}
+--- now
+import { formatPrice } from "./format";
+
+export function renderTotal(total: number, currency: string): string {
+  return form‸
+}
+--- file src/format.ts
+export function formatPrice(amount: number, currency: string): string {
+  return new Intl.NumberFormat("en", { style: "currency", currency }).format(amount);
+}
+--- want
+import { formatPrice } from "./format";
+
+export function renderTotal(total: number, currency: string): string {
+  return formatPrice(total, currency);
+}
+
+=== guard-clause-like-the-one-above | src/users.py
+--- before
+def rename(user, name):
+    if user is None:
+        raise ValueError("user is required")
+
+    user.name = name
+--- now
+def rename(user, name):
+    if user is None:
+        raise ValueError("user is required")
+    if name is None:
+        ‸
+    user.name = name
+--- want
+def rename(user, name):
+    if user is None:
+        raise ValueError("user is required")
+    if name is None:
+        raise ValueError("name is required")
+    user.name = name
+
+=== go-error-check | store.go
+--- before
+package store
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+
+	return parse(data)
+}
+--- now
+package store
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err‸
+	return parse(data)
+}
+--- want
+package store
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parse(data)
+}
+
+=== rest-of-a-rename | src/session.ts
+--- before
+export function isExpired(session: Session, now: number): boolean {
+  const age = now - session.createdAt;
+  return age > MAX_AGE;
+}
+--- now
+export function isExpired(session: Session, now: number): boolean {
+  const elapsed‸ = now - session.createdAt;
+  return age > MAX_AGE;
+}
+--- want
+export function isExpired(session: Session, now: number): boolean {
+  const elapsed = now - session.createdAt;
+  return elapsed > MAX_AGE;
+}
+
+=== parameter-rename-reaches-the-body | src/geometry.rs
+--- before
+pub fn area(w: f64, h: f64) -> f64 {
+    if w < 0.0 || h < 0.0 {
+        return 0.0;
+    }
+    w * h
+}
+--- now
+pub fn area(width‸: f64, h: f64) -> f64 {
+    if w < 0.0 || h < 0.0 {
+        return 0.0;
+    }
+    w * h
+}
+--- want
+pub fn area(width: f64, h: f64) -> f64 {
+    if width < 0.0 || h < 0.0 {
+        return 0.0;
+    }
+    width * h
+}
+--- want
+pub fn area(width: f64, height: f64) -> f64 {
+    if width < 0.0 || height < 0.0 {
+        return 0.0;
+    }
+    width * height
+}
+
+=== new-field-in-the-constructor | src/account.py
+--- before
+class Account:
+    def __init__(self, owner, balance):
+        self.owner = owner
+        self.balance = balance
+--- now
+class Account:
+    def __init__(self, owner, balance, currency‸):
+        self.owner = owner
+        self.balance = balance
+--- want
+class Account:
+    def __init__(self, owner, balance, currency):
+        self.owner = owner
+        self.balance = balance
+        self.currency = currency
+
+=== new-enum-variant-in-the-match | src/shape.rs
+--- before
+enum Level {
+    Low,
+    High,
+}
+
+fn label(level: &Level) -> &'static str {
+    match level {
+        Level::Low => "low",
+        Level::High => "high",
+    }
+}
+--- now
+enum Level {
+    Low,
+    Medium,‸
+    High,
+}
+
+fn label(level: &Level) -> &'static str {
+    match level {
+        Level::Low => "low",
+        Level::High => "high",
+    }
+}
+--- want
+enum Level {
+    Low,
+    Medium,
+    High,
+}
+
+fn label(level: &Level) -> &'static str {
+    match level {
+        Level::Low => "low",
+        Level::Medium => "medium",
+        Level::High => "high",
+    }
+}
+
+=== await-on-the-call-made-async | src/profile.ts
+--- before
+export function loadProfile(id: string) {
+  const user = fetchUser(id);
+  const posts = fetchPosts(user.id);
+  return { user, posts };
+}
+--- now
+export async function loadProfile(id: string) {
+  const user = await ‸fetchUser(id);
+  const posts = fetchPosts(user.id);
+  return { user, posts };
+}
+--- file src/api.ts
+export async function fetchUser(id: string): Promise<User> {
+  return get(`/users/${id}`);
+}
+export async function fetchPosts(userId: string): Promise<Post[]> {
+  return get(`/users/${userId}/posts`);
+}
+--- want
+export async function loadProfile(id: string) {
+  const user = await fetchUser(id);
+  const posts = await fetchPosts(user.id);
+  return { user, posts };
+}
+
+=== second-of-two-alike-edits | src/log.rs
+--- before
+pub fn start(name: &str) {
+    println!("starting {}", name);
+}
+
+pub fn stop(name: &str) {
+    println!("stopping {}", name);
+}
+--- now
+pub fn start(name: &str) {
+    println!("starting {name}");‸
+}
+
+pub fn stop(name: &str) {
+    println!("stopping {}", name);
+}
+--- want
+pub fn start(name: &str) {
+    println!("starting {name}");
+}
+
+pub fn stop(name: &str) {
+    println!("stopping {name}");
+}
+
+=== third-of-three-alike-edits | config/defaults.py
+--- before
+TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
+RETRIES = os.environ.get("RETRIES", "3")
+WORKERS = os.environ.get("WORKERS", "4")
+--- now
+TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
+RETRIES = int(os.environ.get("RETRIES", "3"))‸
+WORKERS = os.environ.get("WORKERS", "4")
+--- want
+TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
+RETRIES = int(os.environ.get("RETRIES", "3"))
+WORKERS = int(os.environ.get("WORKERS", "4"))
+
+=== sibling-method | src/stack.ts
+--- before
+export class Range {
+  constructor(private start: number, private end: number) {}
+
+  getStart(): number {
+    return this.start;
+  }
+}
+--- now
+export class Range {
+  constructor(private start: number, private end: number) {}
+
+  getStart(): number {
+    return this.start;
+  }
+
+  getEnd‸
+}
+--- want
+export class Range {
+  constructor(private start: number, private end: number) {}
+
+  getStart(): number {
+    return this.start;
+  }
+
+  getEnd(): number {
+    return this.end;
+  }
+}
+
+=== import-of-the-thing-just-used | src/App.tsx
+--- before
+import { useState } from "react";
+
+export function App() {
+  const [count, setCount] = useState(0);
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+--- now
+import { useState } from "react";
+
+export function App() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    document.title = String(count);
+  }, [count]);‸
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+--- want
+import { useEffect, useState } from "react";
+
+export function App() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    document.title = String(count);
+  }, [count]);
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+--- want
+import { useState, useEffect } from "react";
+
+export function App() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    document.title = String(count);
+  }, [count]);
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+
+=== finish-a-condition | src/auth.py
+--- before
+def can_edit(user, document):
+    if user.is_admin:
+        return True
+    return False
+--- now
+def can_edit(user, document):
+    if user.is_admin:
+        return True
+    return document.owner_id == ‸
+--- want
+def can_edit(user, document):
+    if user.is_admin:
+        return True
+    return document.owner_id == user.id
+
+=== loop-over-the-argument | src/report.py
+--- before
+def total_hours(entries: list[Entry]) -> float:
+    total = 0.0
+
+    return total
+--- now
+def total_hours(entries: list[Entry]) -> float:
+    total = 0.0
+    for ‸
+    return total
+--- file src/models.py
+@dataclass
+class Entry:
+    project: str
+    hours: float
+--- want
+def total_hours(entries: list[Entry]) -> float:
+    total = 0.0
+    for entry in entries:
+        total += entry.hours
+    return total
+
+=== close-the-resource | src/db.py
+--- before
+def count(path):
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+--- now
+def count(path):
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    fin‸
+--- want
+def count(path):
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    finally:
+        connection.close()
+
+=== match-arm-from-the-type | src/parse.rs
+--- before
+fn port(raw: Result<u16, ParseIntError>) -> u16 {
+    match raw {
+        Ok(port) => port,
+    }
+}
+--- now
+fn port(raw: Result<u16, ParseIntError>) -> u16 {
+    match raw {
+        Ok(port) => port,
+        Err(_) => DEFAULT‸
+    }
+}
+--- file src/lib.rs
+pub const DEFAULT_PORT: u16 = 8080;
+--- want
+fn port(raw: Result<u16, ParseIntError>) -> u16 {
+    match raw {
+        Ok(port) => port,
+        Err(_) => DEFAULT_PORT,
+    }
+}
+
+=== test-for-the-next-value | tests/slug.test.ts
+--- before
+test("lowercases", () => {
+  expect(slug("Hello")).toBe("hello");
+});
+--- now
+test("lowercases", () => {
+  expect(slug("Hello")).toBe("hello");
+});
+
+test("replaces spaces with dashes", () => {
+  expect(slug("Hello World"))‸
+});
+--- want
+test("lowercases", () => {
+  expect(slug("Hello")).toBe("hello");
+});
+
+test("replaces spaces with dashes", () => {
+  expect(slug("Hello World")).toBe("hello-world");
+});
+
+=== sql-placeholder-for-the-new-column | src/orders.ts
+--- before
+await db.query(
+  "INSERT INTO orders (id, total) VALUES ($1, $2)",
+  [order.id, order.total]
+);
+--- now
+await db.query(
+  "INSERT INTO orders (id, total, status‸) VALUES ($1, $2)",
+  [order.id, order.total]
+);
+--- want
+await db.query(
+  "INSERT INTO orders (id, total, status) VALUES ($1, $2, $3)",
+  [order.id, order.total, order.status]
+);
+
+=== fix-the-type-error | src/server.ts
+--- before
+const port: number = process.env.PORT ?? 3000;
+app.listen(port);
+--- now
+const port: number = Number(‸process.env.PORT ?? 3000;
+app.listen(port);
+--- want
+const port: number = Number(process.env.PORT ?? 3000);
+app.listen(port);
+
+=== swap-to-the-early-return | src/visit.go
+--- before
+func Visit(n *Node) {
+	if n != nil {
+		fmt.Println(n.Name)
+		Visit(n.Next)
+	}
+}
+--- now
+func Visit(n *Node) {
+	if n == nil {
+		return
+	}‸
+	if n != nil {
+		fmt.Println(n.Name)
+		Visit(n.Next)
+	}
+}
+--- want
+func Visit(n *Node) {
+	if n == nil {
+		return
+	}
+	fmt.Println(n.Name)
+	Visit(n.Next)
+}
+
+=== css-pair | styles/card.css
+--- before
+.card {
+  padding: 12px;
+}
+--- now
+.card {
+  padding: 12px;
+}
+
+.card:hover {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.card:focus-visible {
+  outline: 2px solid ‸
+}
+--- file styles/theme.css
+:root {
+  --focus-color: #2563eb;
+}
+--- want
+.card {
+  padding: 12px;
+}
+
+.card:hover {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.card:focus-visible {
+  outline: 2px solid var(--focus-color);
+}
+
+=== update-the-doc-comment | src/retry.rs
+--- before
+/// Try `f` up to 3 times.
+pub fn retry<T>(f: impl Fn() -> Option<T>) -> Option<T> {
+    (0..3).find_map(|_| f())
+}
+--- now
+/// Try `f` up to 3 times.
+pub fn retry<T>(f: impl Fn() -> Option<T>) -> Option<T> {
+    (0..5‸).find_map(|_| f())
+}
+--- want
+/// Try `f` up to 5 times.
+pub fn retry<T>(f: impl Fn() -> Option<T>) -> Option<T> {
+    (0..5).find_map(|_| f())
+}
+
+=== json-comma-and-key | package.json
+--- before
+{
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  }
+}
+--- now
+{
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": ‸
+  }
+}
+--- want
+{
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  }
+}
+--- want
+{
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest --watch"
+  }
+}
+--- want
+{
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest watch"
+  }
+}
+
+=== jump-to-the-caller-missing-an-argument | src/price.ts
+--- before
+export function discount(price: number): number {
+  return price * 0.9;
+}
+--- now
+export function discount(price: number, rate: number): number {
+  return price * (1 - rate);‸
+}
+--- file src/checkout.ts
+import { discount } from "./price";
+
+export function checkout(items: Item[]): number {
+  const total = items.reduce((sum, item) => sum + item.price, 0);
+  return discount(total);
+}
+--- jump src/checkout.ts:5
+
+=== jump-to-the-renamed-import | src/clock.py
+--- before
+def now_ms():
+    return time.time_ns() // 1_000_000
+--- now
+def current_millis():
+    return time.time_ns() // 1_000_000‸
+--- file src/timer.py
+from clock import now_ms
+
+
+class Timer:
+    def __init__(self):
+        self.started = now_ms()
+--- jump src/timer.py:1
+
+=== jump-to-a-use-far-down-the-file | src/pipeline.rs
+--- before
+struct Options {
+    verbose: bool,
+}
+
+/// Step 1 of the pipeline.
+fn step_1(input: &str) -> String {
+    input.replace("1", "-")
+}
+
+/// Step 2 of the pipeline.
+fn step_2(input: &str) -> String {
+    input.replace("2", "-")
+}
+
+/// Step 3 of the pipeline.
+fn step_3(input: &str) -> String {
+    input.replace("3", "-")
+}
+
+/// Step 4 of the pipeline.
+fn step_4(input: &str) -> String {
+    input.replace("4", "-")
+}
+
+/// Step 5 of the pipeline.
+fn step_5(input: &str) -> String {
+    input.replace("5", "-")
+}
+
+/// Step 6 of the pipeline.
+fn step_6(input: &str) -> String {
+    input.replace("6", "-")
+}
+
+/// Step 7 of the pipeline.
+fn step_7(input: &str) -> String {
+    input.replace("7", "-")
+}
+
+/// Step 8 of the pipeline.
+fn step_8(input: &str) -> String {
+    input.replace("8", "-")
+}
+
+/// Step 9 of the pipeline.
+fn step_9(input: &str) -> String {
+    input.replace("9", "-")
+}
+
+/// Step 10 of the pipeline.
+fn step_10(input: &str) -> String {
+    input.replace("10", "-")
+}
+
+/// Step 11 of the pipeline.
+fn step_11(input: &str) -> String {
+    input.replace("11", "-")
+}
+
+/// Step 12 of the pipeline.
+fn step_12(input: &str) -> String {
+    input.replace("12", "-")
+}
+
+/// Step 13 of the pipeline.
+fn step_13(input: &str) -> String {
+    input.replace("13", "-")
+}
+
+/// Step 14 of the pipeline.
+fn step_14(input: &str) -> String {
+    input.replace("14", "-")
+}
+
+/// Step 15 of the pipeline.
+fn step_15(input: &str) -> String {
+    input.replace("15", "-")
+}
+
+/// Step 16 of the pipeline.
+fn step_16(input: &str) -> String {
+    input.replace("16", "-")
+}
+
+fn main() {
+    let options = Options { verbose: false };
+    run(&options);
+}
+--- now
+struct Options {
+    verbose: bool,
+    dry_run: bool,‸
+}
+
+/// Step 1 of the pipeline.
+fn step_1(input: &str) -> String {
+    input.replace("1", "-")
+}
+
+/// Step 2 of the pipeline.
+fn step_2(input: &str) -> String {
+    input.replace("2", "-")
+}
+
+/// Step 3 of the pipeline.
+fn step_3(input: &str) -> String {
+    input.replace("3", "-")
+}
+
+/// Step 4 of the pipeline.
+fn step_4(input: &str) -> String {
+    input.replace("4", "-")
+}
+
+/// Step 5 of the pipeline.
+fn step_5(input: &str) -> String {
+    input.replace("5", "-")
+}
+
+/// Step 6 of the pipeline.
+fn step_6(input: &str) -> String {
+    input.replace("6", "-")
+}
+
+/// Step 7 of the pipeline.
+fn step_7(input: &str) -> String {
+    input.replace("7", "-")
+}
+
+/// Step 8 of the pipeline.
+fn step_8(input: &str) -> String {
+    input.replace("8", "-")
+}
+
+/// Step 9 of the pipeline.
+fn step_9(input: &str) -> String {
+    input.replace("9", "-")
+}
+
+/// Step 10 of the pipeline.
+fn step_10(input: &str) -> String {
+    input.replace("10", "-")
+}
+
+/// Step 11 of the pipeline.
+fn step_11(input: &str) -> String {
+    input.replace("11", "-")
+}
+
+/// Step 12 of the pipeline.
+fn step_12(input: &str) -> String {
+    input.replace("12", "-")
+}
+
+/// Step 13 of the pipeline.
+fn step_13(input: &str) -> String {
+    input.replace("13", "-")
+}
+
+/// Step 14 of the pipeline.
+fn step_14(input: &str) -> String {
+    input.replace("14", "-")
+}
+
+/// Step 15 of the pipeline.
+fn step_15(input: &str) -> String {
+    input.replace("15", "-")
+}
+
+/// Step 16 of the pipeline.
+fn step_16(input: &str) -> String {
+    input.replace("16", "-")
+}
+
+fn main() {
+    let options = Options { verbose: false };
+    run(&options);
+}
+--- jump src/pipeline.rs:87
+
+=== jump-to-where-the-new-field-is-missing | src/types.ts
+--- before
+export interface Invoice {
+  id: string;
+  total: number;
+}
+--- now
+export interface Invoice {
+  id: string;
+  total: number;
+  currency: string;‸
+}
+--- file src/billing.ts
+import type { Invoice } from "./types";
+
+export const emptyInvoice: Invoice = {
+  id: "",
+  total: 0,
+};
+--- jump src/billing.ts:3
+
+=== quiet-on-finished-code | src/math.rs
+--- now
+pub fn clamp(value: f64, low: f64, high: f64) -> f64 {
+    value.max(low).min(high)‸
+}
+--- quiet
+
+=== quiet-after-a-value-was-tuned | src/limits.py
+--- before
+MAX_UPLOAD_MB = 10
+MAX_FILES = 20
+--- now
+MAX_UPLOAD_MB = 25‸
+MAX_FILES = 20
+--- quiet
+
+=== quiet-while-prose-is-written | README.md
+--- before
+# Notes
+
+--- now
+# Notes
+
+I met with the team this morning and ‸
+--- quiet
+
+=== quiet-after-code-was-removed | src/cache.ts
+--- before
+export function get(key: string) {
+  console.log("cache get", key);
+  return store.get(key);
+}
+--- now
+export function get(key: string) {
+‸  return store.get(key);
+}
+--- quiet
+
+=== quiet-after-a-comment-was-fixed | src/queue.go
+--- before
+// Push adds an item too the queue.
+func (q *Queue) Push(item Item) {
+	q.items = append(q.items, item)
+}
+--- now
+// Push adds an item to‸ the queue.
+func (q *Queue) Push(item Item) {
+	q.items = append(q.items, item)
+}
+--- quiet
+
+=== quiet-on-a-blank-line-between-functions | src/text.py
+--- before
+def title(text):
+    return text.strip().title()
+
+
+def words(text):
+    return text.split()
+--- now
+def title(text):
+    return text.strip().title()
+
+‸
+
+def words(text):
+    return text.split()
+--- quiet

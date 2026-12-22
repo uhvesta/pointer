@@ -53,7 +53,7 @@ fn new_eval_engine(backend: &Arc<dyn PredictionBackend>) -> PointerEngine {
     )
 }
 
-fn apply_text_edits(content: &str, edits: &[pointer_core::TextEdit]) -> String {
+pub(crate) fn apply_text_edits(content: &str, edits: &[pointer_core::TextEdit]) -> String {
     let mut lines: Vec<String> = content.split('\n').map(str::to_owned).collect();
     let mut sorted = edits.to_vec();
     sorted.sort_by(|a, b| {

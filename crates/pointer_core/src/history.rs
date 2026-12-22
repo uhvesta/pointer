@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::DocumentUri;
 
 /// A single cohesive edit hunk in a document.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditHunk {
     pub uri: DocumentUri,
     /// 0-indexed first line of the hunk in the pre-edit document.
