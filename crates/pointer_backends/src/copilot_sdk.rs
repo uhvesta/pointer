@@ -52,6 +52,9 @@ fn default_format() -> PromptFormat {
     PromptFormat::StructuredJson
 }
 
+/// A bridge that says nothing for this long is taken to be stuck, and is started again.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 type Answer = Result<String, String>;
 
 /// Requests that wait for an answer, oldest first.
@@ -105,7 +108,9 @@ impl Drop for BridgeProcess {
 
 fn deliver(line: &str, waiting: &Waiting) {
     let answer = match serde_json::from_str::<Value>(line) {
-        Ok(message) if message["cancelled"] == true => return,
+        Ok(message) if message["cancelled"] == true => {
+            json!({ "id": message["id"], "error": "cancelled" })
+        }
         Ok(message) => message,
         Err(error) => json!({ "error": format!("invalid JSON from Copilot SDK bridge: {error}") }),
     };
@@ -191,6 +196,12 @@ impl PredictionBackend for CopilotSdkBackend {
                 Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) => {
                     let _ = self.with_bridge(|bridge| bridge.write(&json!({ "cancel": id })));
                     return Err(anyhow!("prediction cancelled"));
+                }
+                Err(RecvTimeoutError::Timeout) if started.elapsed() > PATIENCE => {
+                    if let Ok(mut slot) = self.process.lock() {
+                        *slot = None;
+                    }
+                    return Err(anyhow!("the Copilot SDK bridge did not answer within {} s", PATIENCE.as_secs()));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
