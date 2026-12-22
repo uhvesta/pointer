@@ -29,6 +29,18 @@
   "contributes": {
     "commands": [
       {
+        "command": "pointer.setUp",
+        "title": "Pointer: Choose a Model"
+      },
+      {
+        "command": "pointer.testModel",
+        "title": "Pointer: Test the Model"
+      },
+      {
+        "command": "pointer.menu",
+        "title": "Pointer: Options"
+      },
+      {
         "command": "pointer.trigger",
         "title": "Pointer: Trigger Next Edit Prediction"
       },
@@ -105,8 +117,8 @@
       "properties": {
         "pointer.daemonPath": {
           "type": "string",
-          "default": "pointerd",
-          "description": "Path to the pointerd binary.",
+          "default": "",
+          "description": "Path to the pointerd binary. Empty looks next to the extension first, then on your PATH.",
           "scope": "machine"
         },
         "pointer.backend": {
