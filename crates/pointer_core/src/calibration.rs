@@ -194,10 +194,8 @@ impl OnlineCalibrator {
             FeedbackOutcome::Ignored => None,
         };
 
-        let Some(y) = target else {
-            self.pending_features.remove(prediction_id);
-            return;
-        };
+        // An ignored suggestion may come back, and be accepted then.
+        let Some(y) = target else { return };
         let Some((features, lang, backend)) = self.pending_features.remove(prediction_id) else {
             return;
         };

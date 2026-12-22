@@ -91,13 +91,21 @@ pub fn render(lines: &[String], bounds: &[usize], cursor: (usize, usize)) -> Str
     out
 }
 
+/// New text for the lines between two tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub first: usize,
+    pub last: usize,
+    pub lines: Vec<String>,
+}
+
 /// What a model's reply asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpanReply {
     /// The model says the code is fine as it is.
     NoEdit,
-    /// Replace the lines between two tags.
-    Replace { first: usize, last: usize, lines: Vec<String> },
+    /// Replace these spans, listed from top to bottom.
+    Replace(Vec<Span>),
     /// Not a complete edit: cut off, or in some other format.
     Unusable,
 }
@@ -105,46 +113,50 @@ pub enum SpanReply {
 pub fn parse_reply(raw: &str) -> SpanReply {
     let raw = raw.replace("\r\n", "\n");
     let tags = find_tags(&raw);
-    let (Some(open), Some(close)) = (tags.first(), tags.last()) else {
-        return SpanReply::Unusable;
-    };
-    if tags.len() < 2 || open.number > close.number {
+    if tags.len() < 2 || !tags.is_sorted_by_key(|tag| tag.number) {
         return SpanReply::Unusable;
     }
-    if open.number == close.number {
+    if tags[0].number == tags[tags.len() - 1].number {
         return SpanReply::NoEdit;
     }
 
-    // Tags repeated inside the span only restate block boundaries.
-    let mut body = String::new();
-    for pair in tags.windows(2) {
-        let text = &raw[pair[0].end..pair[1].start];
-        body.push_str(text.strip_prefix('\n').unwrap_or(text));
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, pair) in tags.windows(2).enumerate() {
+        let (first, last) = (pair[0].number, pair[1].number);
+        let text = raw[pair[0].end..pair[1].start].replace(USER_CURSOR, "");
+        let text = text.strip_prefix('\n').unwrap_or(&text);
+        let lines: Vec<String> = match text.strip_suffix('\n').unwrap_or(text) {
+            "" if text.is_empty() => Vec::new(),
+            text => text.split('\n').map(str::to_owned).collect(),
+        };
+        // Between two edits there may be nothing, or a remark. Neither is meant as new code.
+        let is_blank = lines.iter().all(|line| line.trim().is_empty());
+        let is_between = i % 2 == 1 && tags.len().is_multiple_of(2) && last - first > 1;
+        if first == last || (tags.len() > 2 && (is_blank || is_between)) {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(above) if above.last == first => {
+                above.last = last;
+                above.lines.extend(lines);
+            }
+            _ => spans.push(Span { first, last, lines }),
+        }
     }
-    let body = body.replace(USER_CURSOR, "");
-    let lines = match body.strip_suffix('\n').unwrap_or(&body) {
-        "" if body.is_empty() => Vec::new(),
-        text => text.split('\n').map(str::to_owned).collect(),
-    };
-    SpanReply::Replace { first: open.number, last: close.number, lines }
+    if spans.is_empty() { SpanReply::Unusable } else { SpanReply::Replace(spans) }
 }
 
-/// Apply a `Replace` to the region it was made for. `None` if it names a tag that was not shown.
-pub fn apply_replace(
-    region: &[String],
-    bounds: &[usize],
-    first: usize,
-    last: usize,
-    mut replacement: Vec<String>,
-) -> Option<Vec<String>> {
-    let start = *bounds.get(first.checked_sub(1)?)?;
-    let end = *bounds.get(last.checked_sub(1)?)?;
-    if replacement.len() > end.saturating_sub(start) {
-        drop_overlap(&region[..start], &mut replacement, &region[end..]);
+/// Apply `spans` to the region they were made for. `None` if one names a tag that was not shown.
+pub fn apply_replace(region: &[String], bounds: &[usize], spans: Vec<Span>) -> Option<Vec<String>> {
+    let mut out = region.to_vec();
+    for Span { first, last, mut lines } in spans.into_iter().rev() {
+        let start = *bounds.get(first.checked_sub(1)?)?;
+        let end = *bounds.get(last.checked_sub(1)?)?;
+        if lines.len() > end.saturating_sub(start) {
+            drop_overlap(&out[..start], &mut lines, &out[end..]);
+        }
+        out.splice(start..end, lines);
     }
-    let mut out = region[..start].to_vec();
-    out.extend(replacement);
-    out.extend_from_slice(&region[end..]);
     Some(out)
 }
 
@@ -200,7 +212,10 @@ mod tests {
         let lines = |text: &str| text.split('\n').map(str::to_owned).collect::<Vec<_>>();
         let region = lines("fn f() {\n    g(\n}\n\nfn h() {}");
         let bounds = fine_bounds(&region, 1);
-        let apply = |reply: &str| apply_replace(&region, &bounds, 2, 3, lines(reply)).unwrap().join("\n");
+        let apply = |reply: &str| {
+            let span = Span { first: 2, last: 3, lines: lines(reply) };
+            apply_replace(&region, &bounds, vec![span]).unwrap().join("\n")
+        };
         let fixed = "fn f() {\n    g(1);\n}\n\nfn h() {}";
         assert_eq!(apply("    g(1);"), fixed);
         assert_eq!(apply("    g(1);\n}"), fixed);
@@ -244,10 +259,9 @@ mod tests {
         let region = numbered(40);
         let bounds = block_bounds(&region);
         let reply = "Sure:\n<|marker_2|>\nnew <|user_cursor|>one\n\n<|marker_3|>\ntwo\n<|marker_4|>";
-        let SpanReply::Replace { first, last, lines } = parse_reply(reply) else { panic!() };
-        assert_eq!((first, last), (2, 4));
-        assert_eq!(lines, ["new one", "", "two"]);
-        let after = apply_replace(&region, &bounds, first, last, lines).unwrap();
+        let SpanReply::Replace(spans) = parse_reply(reply) else { panic!() };
+        assert_eq!(spans, [Span { first: 2, last: 4, lines: lines("new one\n\ntwo") }]);
+        let after = apply_replace(&region, &bounds, spans).unwrap();
         assert_eq!(after[..16], region[..16]);
         assert_eq!(after[16..], ["new one", "", "two"]);
     }
@@ -255,8 +269,23 @@ mod tests {
     #[test]
     fn a_repeated_tag_means_no_edit_and_an_empty_span_means_delete() {
         assert_eq!(parse_reply("<|marker_2|><|marker_2|>"), SpanReply::NoEdit);
-        let deletion = SpanReply::Replace { first: 1, last: 2, lines: vec![] };
+        let deletion = SpanReply::Replace(vec![Span { first: 1, last: 2, lines: vec![] }]);
         assert_eq!(parse_reply("<|marker_1|>\n<|marker_2|>"), deletion);
+    }
+
+    #[test]
+    fn two_edits_in_one_reply_leave_the_code_between_them_alone() {
+        let region = numbered(9);
+        let bounds = fine_bounds(&region, 0);
+        for gap in ["\n", "\n\n", " ", "\nand the caller:\n"] {
+            let reply = format!("<|marker_1|>\na\n<|marker_2|>{gap}<|marker_4|>\nb\n<|marker_5|>");
+            let SpanReply::Replace(spans) = parse_reply(&reply) else { panic!("{gap:?}") };
+            let mut expected = region.clone();
+            expected[0] = "a".into();
+            expected[3] = "b".into();
+            assert_eq!(apply_replace(&region, &bounds, spans).unwrap(), expected, "{gap:?}");
+        }
+        assert_eq!(parse_reply("<|marker_3|>\nb\n<|marker_4|>\n<|marker_1|>\na\n<|marker_2|>"), SpanReply::Unusable);
     }
 
     #[test]
@@ -270,7 +299,8 @@ mod tests {
     fn a_tag_that_was_not_shown_is_refused() {
         let region = numbered(3);
         let bounds = block_bounds(&region);
-        assert_eq!(apply_replace(&region, &bounds, 1, 9, vec![]), None);
-        assert_eq!(apply_replace(&region, &bounds, 0, 1, vec![]), None);
+        for (first, last) in [(1, 9), (0, 1)] {
+            assert_eq!(apply_replace(&region, &bounds, vec![Span { first, last, lines: vec![] }]), None);
+        }
     }
 }

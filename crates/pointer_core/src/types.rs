@@ -53,6 +53,10 @@ impl TextEdit {
     pub fn is_pure_insertion(&self) -> bool {
         self.range.is_empty() && !self.new_text.is_empty()
     }
+
+    pub fn is_noop(&self) -> bool {
+        self.range.is_empty() && self.new_text.is_empty()
+    }
 }
 
 /// Diagnostic severity aligned with LSP.

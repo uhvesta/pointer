@@ -26,7 +26,7 @@ use crate::workspace_index::WorkspaceIndex;
 pub struct DocumentState {
     pub uri: DocumentUri,
     pub language_id: String,
-    pub lines: Vec<String>,
+    pub lines: Arc<Vec<String>>,
     pub version: u64,
     pub cursor: Position,
     pub diagnostics: Vec<Diagnostic>,
@@ -39,7 +39,7 @@ impl DocumentState {
         Self {
             uri,
             language_id,
-            lines: split_lines(text),
+            lines: Arc::new(split_lines(text)),
             version,
             cursor: Position::default(),
             diagnostics: Vec::new(),
@@ -285,14 +285,14 @@ impl WorkspaceContext {
         let new_lines = split_lines(text);
         if let Some(doc) = self.documents.get_mut(uri) {
             history.record_edit(uri, &doc.lines, &new_lines);
-            doc.lines = new_lines;
+            doc.lines = Arc::new(new_lines);
             doc.version = version;
             doc.last_touched = self.touch_clock;
         } else {
             let state = DocumentState {
                 uri: uri.to_owned(),
                 language_id: infer_language_from_uri(uri).to_owned(),
-                lines: new_lines,
+                lines: Arc::new(new_lines),
                 version,
                 cursor: Position::default(),
                 diagnostics: Vec::new(),
@@ -317,7 +317,7 @@ impl WorkspaceContext {
         let lines = self
             .documents
             .get(uri)
-            .map(|d| &d.lines)
+            .map(|d| &*d.lines)
             .or_else(|| self.index.file(uri).map(|f| &f.lines));
         let Some(lines) = lines else { return };
         if lines.is_empty() {
@@ -364,6 +364,12 @@ impl WorkspaceContext {
         self.documents.get(uri)
     }
 
+    /// Put other text into an open document, and return what was there. For a look at what a
+    /// suggestion would lead to; put the old text back afterwards.
+    pub(crate) fn swap_lines(&mut self, uri: &str, lines: Arc<Vec<String>>) -> Option<Arc<Vec<String>>> {
+        Some(std::mem::replace(&mut self.documents.get_mut(uri)?.lines, lines))
+    }
+
     pub fn document_count(&self) -> usize {
         self.documents.len()
     }
@@ -386,7 +392,7 @@ impl WorkspaceContext {
             owned_doc = DocumentState {
                 uri: uri.to_owned(),
                 language_id: infer_language_from_uri(uri).to_owned(),
-                lines: indexed.lines.clone(),
+                lines: Arc::new(indexed.lines.clone()),
                 version: 0,
                 cursor,
                 diagnostics: Vec::new(),
@@ -489,7 +495,7 @@ impl WorkspaceContext {
             uri: doc.uri.clone(),
             language_id: doc.language_id.clone(),
             document_version: doc.version,
-            document: Arc::new(doc.lines.clone()),
+            document: Arc::clone(&doc.lines),
             cursor: clamped_cursor,
             trigger,
             last_edit: history.recent_hunks(1).last().filter(|h| h.uri == doc.uri).map(|h| LastEdit {

@@ -521,43 +521,47 @@ struct RawJump {
     reason: Option<String>,
 }
 
-/// Strip trailing characters from a single-line `insertion` that duplicate text already
-/// sitting immediately after `cursor_col` on `line` (prevents `foo(x))` / `bar];]`).
+/// Take text off the end of `insertion` that repeats what already follows `cursor_col` on `line`, as
+/// in `foo(x))` or `bar];]`. The `)` of `bar()` inserted into `foo(|)` is no repeat, so brackets go
+/// only when the line would end up with too many of them.
 pub fn strip_overlapping_suffix(line: &str, cursor_col: usize, insertion: &str) -> String {
-    if insertion.is_empty() || insertion.contains('\n') {
-        return insertion.to_owned();
+    let after: String = line.chars().skip(cursor_col).collect();
+    let rest = after.trim_end();
+    let repeats_the_rest = insertion.ends_with(rest) && !rest.chars().all(|c| "()[]{}".contains(c));
+    match closers_repeated(line, cursor_col, insertion) {
+        0 if repeats_the_rest => insertion[..insertion.len() - rest.len()].to_owned(),
+        extra => insertion[..insertion.len() - extra].to_owned(),
     }
-    let after: Vec<char> = line.chars().skip(cursor_col).collect();
-    if after.is_empty() {
-        return insertion.to_owned();
-    }
-    let ins: Vec<char> = insertion.chars().collect();
-    let max_k = ins.len().min(after.len());
-    for k in (1..=max_k).rev() {
-        if ins[ins.len() - k..] == after[..k] {
-            return ins[..ins.len() - k].iter().collect();
-        }
-    }
-    insertion.to_owned()
 }
 
-fn dedup_edit_suffixes(ctx: &PredictionContext, edits: Vec<TextEdit>) -> Vec<TextEdit> {
-    let mut out = Vec::with_capacity(edits.len());
-    for mut edit in edits {
-        if edit.is_pure_insertion()
-            && !edit.new_text.contains('\n')
-            && let Some(rel) = edit.range.start.line.checked_sub(ctx.editable_start_line)
-            && let Some(line) = ctx.editable_lines.get(rel)
-        {
-            let trimmed = strip_overlapping_suffix(line, edit.range.start.column, &edit.new_text);
-            if trimmed.is_empty() {
-                continue;
-            }
-            edit.new_text = trimmed;
-        }
-        out.push(edit);
+/// How many bytes at the end of `insertion` close something that the text after it closes as well.
+fn closers_repeated(line: &str, cursor_col: usize, insertion: &str) -> usize {
+    let split = line.char_indices().nth(cursor_col).map_or(line.len(), |(i, _)| i);
+    let (before, after) = line.split_at(split);
+    let extended = format!("{before}{insertion}{after}");
+    let open = |text: &str| text.chars().map(|c| match c {
+        '(' | '[' | '{' => 1,
+        ')' | ']' | '}' => -1,
+        _ => 0,
+    }).sum::<i32>();
+    let is_quote_open = |text: &str| text.matches('"').count() % 2 == 1;
+    let has_too_many = open(&extended) < open(line).min(0) || (is_quote_open(&extended) && !is_quote_open(line));
+    if !has_too_many {
+        return 0;
     }
-    out
+    let mut ends = after.char_indices().map(|(i, c)| i + c.len_utf8()).rev();
+    ends.find(|&end| insertion.ends_with(&after[..end])).unwrap_or(0)
+}
+
+fn drop_repeated_closers(ctx: &PredictionContext, mut edits: Vec<TextEdit>) -> Vec<TextEdit> {
+    for edit in edits.iter_mut().filter(|e| e.is_pure_insertion() && !e.new_text.contains('\n')) {
+        if let Some(line) = ctx.document.get(edit.range.start.line) {
+            let extra = closers_repeated(line, edit.range.start.column, &edit.new_text);
+            edit.new_text.truncate(edit.new_text.len() - extra);
+        }
+    }
+    edits.retain(|e| !e.is_noop());
+    edits
 }
 
 fn is_suspicious_truncation(ctx: &PredictionContext, new_lines: &[String]) -> bool {
@@ -624,10 +628,10 @@ fn parse_spans(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> Pred
     match spans::parse_reply(raw) {
         SpanReply::Unusable => jump_or_keep(chosen),
         SpanReply::NoEdit => jump_or_keep(chosen.or_else(|| idle_jump(ctx))),
-        SpanReply::Replace { first, last, lines } => {
+        SpanReply::Replace(spans) => {
             let region = span_region(ctx);
             let bounds = span_bounds(ctx, format);
-            let Some(mut rewritten) = spans::apply_replace(region, &bounds, first, last, lines) else {
+            let Some(mut rewritten) = spans::apply_replace(region, &bounds, spans) else {
                 return PredictionAction::Keep;
             };
             rewritten.extend_from_slice(&ctx.editable_lines[region.len()..]);
@@ -676,8 +680,9 @@ fn action_from_rewrite(
     let noise = find_noise(ctx.editable_start_line, &ctx.editable_lines, rewritten, ctx.last_edit.as_ref());
     let mut edits = Vec::new();
     if noise.is_none() || (ctx.trigger == TriggerKind::Explicit && rewritten != ctx.editable_lines) {
-        let raw_edits = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, rewritten);
-        edits = dedup_edit_suffixes(ctx, raw_edits);
+        let is_file_end = ctx.editable_end_line >= ctx.document.len();
+        let all = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, rewritten, is_file_end);
+        edits = drop_repeated_closers(ctx, all);
         for edit in &mut edits {
             anchor_to_cursor(ctx, edit);
         }
@@ -865,6 +870,40 @@ mod tests {
         assert_eq!(edits, [TextEdit::new(Range::empty_at(Position::new(1, 4)), "g();\n    ")]);
     }
 
+    /// The file after `reply`, given for the text and cursor in `after`.
+    fn applied(after: &str, format: PromptFormat, reply: &str) -> String {
+        let ctx = typed(after);
+        match parse_completion(&ctx, format, reply) {
+            PredictionAction::Edit { edits, .. } => crate::rebase::apply_all(&ctx.document, &edits).join("\n"),
+            other => panic!("expected an edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rewritten_line_is_taken_as_written() {
+        for (line, wanted) in [("    let x = foo(|)", "    let x = foo(bar());"), ("let x = v[|];", "let x = v[idx[0]];")] {
+            let reply = format!("<|marker_1|>\n{wanted}\n<|marker_2|>");
+            assert_eq!(applied(line, PromptFormat::EditSpan, &reply), wanted);
+        }
+        assert_eq!(applied("foo(|);", PromptFormat::EditSpan, "<|marker_1|>\nfoo(a););\n<|marker_2|>"), "foo(a);");
+    }
+
+    #[test]
+    fn edits_at_the_end_of_the_file_or_of_the_region_land_in_the_right_place() {
+        let end = "<|marker_2|>\nb\nc\n<|marker_3|>";
+        assert_eq!(applied("a|\nb", PromptFormat::EditSpan, end), "a\nb\nc");
+        assert_eq!(applied("a|\nbbb", PromptFormat::EditSpan, "<|marker_2|>\n<|marker_3|>"), "a");
+
+        let text: String = (0..120).map(|i| format!("line{};{i}\n", if i == 40 { "|" } else { "" })).collect();
+        let ctx = typed(&text);
+        assert!(ctx.editable_end_line < 120);
+        let next = ctx.document[ctx.editable_end_line].clone();
+        let mut region = ctx.editable_lines.clone();
+        region.push("added();".into());
+        let after = applied(&text, PromptFormat::EditRegion, &region.join("\n"));
+        assert!(after.contains(&format!("\nadded();\n{next}\n")), "{after}");
+    }
+
     #[test]
     fn a_reply_cut_off_by_the_output_limit_never_deletes_code() {
         let ctx = typed("a();\nb();|\nc();\nd();");
@@ -955,6 +994,13 @@ Note: this ignores trailing {noise} text!"#;
         assert_eq!(strip_overlapping_suffix("render(title);", 12, ", count);"), ", count");
         assert_eq!(strip_overlapping_suffix("items[0]", 7, ", 1]"), ", 1");
         assert_eq!(strip_overlapping_suffix("let x = 1", 9, ";"), ";");
+        assert_eq!(strip_overlapping_suffix("let x = ;", 8, "a();"), "a()");
+        assert_eq!(strip_overlapping_suffix("print(\"\")", 7, "hi\""), "hi");
+        assert_eq!(strip_overlapping_suffix("fn f() {}", 8, "\n    a();\n}"), "\n    a();\n");
+        // These brackets belong to what is inserted.
+        assert_eq!(strip_overlapping_suffix("let x = foo();", 12, "bar()"), "bar()");
+        assert_eq!(strip_overlapping_suffix("let x = v[];", 10, "i[0]"), "i[0]");
+        assert_eq!(strip_overlapping_suffix("f((a);", 4, " + b)"), " + b)");
 
         let mut ws = WorkspaceContext::default();
         let history = EditHistory::default();

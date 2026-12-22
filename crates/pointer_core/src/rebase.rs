@@ -38,7 +38,14 @@ pub fn carry_over(base: &[String], edits: &[TextEdit], current: &[String], curso
     else {
         return Remaining::Stale;
     };
-    let last_line = edits[typed_into].range.end.line + current.len();
+    let typed_lines = edits[typed_into].range;
+    let shares_a_line = |edit: &TextEdit| {
+        edit.range.start.line <= typed_lines.end.line && typed_lines.start.line <= edit.range.end.line
+    };
+    if edits.iter().enumerate().any(|(i, edit)| i != typed_into && shares_a_line(edit)) {
+        return Remaining::Stale;
+    }
+    let last_line = typed_lines.end.line + current.len();
     let Some(last_line) = last_line.checked_sub(base.len()) else {
         return Remaining::Stale;
     };
@@ -127,6 +134,49 @@ fn is_untouched(original: &str, after: &str) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Where `position` ends up once `edit` is applied.
+pub fn moved_by(edit: &TextEdit, position: Position) -> Position {
+    let Range { start, end } = edit.range;
+    if (position.line, position.column) < (end.line, end.column) || position == start {
+        return position;
+    }
+    let new_end = advance(start, &edit.new_text);
+    if position.line == end.line {
+        Position::new(new_end.line, new_end.column + position.column - end.column)
+    } else {
+        Position::new(position.line + new_end.line - end.line, position.column)
+    }
+}
+
+/// Where `position` ends up once all of `edits`, which don't overlap, are applied.
+pub fn moved_by_all(edits: &[TextEdit], position: Position) -> Position {
+    let mut edits: Vec<&TextEdit> = edits.iter().collect();
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.column)));
+    edits.into_iter().fold(position, |position, edit| moved_by(edit, position))
+}
+
+/// Where a place in `base` is in `current`, going by the lines that were added or removed above it.
+pub fn carry_position(base: &[String], current: &[String], position: Position) -> Position {
+    let same_above = base.iter().zip(current).take_while(|(a, b)| a == b).count();
+    if position.line < same_above {
+        return position;
+    }
+    Position::new((position.line + current.len()).saturating_sub(base.len()), position.column)
+}
+
+/// `lines` with `edits` applied.
+pub fn apply_all(lines: &[String], edits: &[TextEdit]) -> Vec<String> {
+    let mut edits: Vec<&TextEdit> = edits.iter().collect();
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.column)));
+    let mut out = lines.to_vec();
+    for TextEdit { range: Range { start, end }, new_text } in edits {
+        let (Some(first), Some(last)) = (out.get(start.line), out.get(end.line)) else { continue };
+        let text = format!("{}{new_text}{}", prefix(first, start.column), suffix(last, end.column));
+        out.splice(start.line..=end.line, text.split('\n').map(str::to_owned));
+    }
+    out
 }
 
 /// The position after inserting `text` at `from`.
