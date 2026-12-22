@@ -269,13 +269,16 @@ function M.accept_partial(granularity)
   end
   local pred = active_prediction
   local bufnr = active_bufnr or vim.api.nvim_get_current_buf()
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
   rpc.request("pointer/partialAccept", {
     id = pred.id,
     granularity = granularity or "word",
   }, function(err, res)
     if err or type(res) ~= "table" or type(res.accepted_edit) ~= "table" then return end
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
-    apply_edits_utf8(bufnr, { res.accepted_edit })
+    -- The user typed something else in the meantime.
+    if vim.api.nvim_buf_get_changedtick(bufnr) ~= tick then return end
+    if not apply_edits_utf8(bufnr, { res.accepted_edit }) then return end
     if type(res.remaining_prediction) == "table" then
       active_prediction = res.remaining_prediction
       active_bufnr = bufnr
@@ -284,6 +287,9 @@ function M.accept_partial(granularity)
       active_prediction = nil
       active_bufnr = nil
       ui.clear(bufnr)
+      if vim.api.nvim_get_current_buf() == bufnr then
+        M.trigger("after_accept")
+      end
     end
   end)
   return true
@@ -561,12 +567,13 @@ function M.setup(opts)
     vim.keymap.set({ "i", "n" }, config.keymaps.accept_or_jump, function()
       local is_jump = active_prediction and active_prediction.action and active_prediction.action.kind == "jump"
       if config.respect_pum and vim.fn.pumvisible() == 1 and not is_jump then
-        return vim.api.nvim_replace_termcodes(config.keymaps.accept_or_jump, true, false, true)
+        return config.keymaps.accept_or_jump
       end
-      if M.accept_or_jump() then
-        return ""
+      if M.has_prediction() then
+        -- Neovim allows no changes to the text while it works out what an `expr` mapping stands for.
+        return '<Cmd>lua require("pointer").accept_or_jump()<CR>'
       end
-      return vim.api.nvim_replace_termcodes(config.keymaps.accept_or_jump, true, false, true)
+      return config.keymaps.accept_or_jump
     end, { expr = true, silent = true, desc = "Pointer: Accept edit or jump" })
   end
 
