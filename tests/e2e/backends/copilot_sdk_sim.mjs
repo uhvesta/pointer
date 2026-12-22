@@ -207,6 +207,11 @@ function inferPrediction(prompt) {
     };
   }
 
+  // What `pointerd --test` asks.
+  if (cleanEditable.includes("def add(a, b):")) {
+    return { action: "edit", rewritten_region: "def add(a, b):\n    return a + b", next_jump: null };
+  }
+
   // 10. Duplicate closing delimiter dedup test (intentionally emits extra `)` for Pointer to dedup)
   if (activeFile.endsWith("view.ts") && cleanEditable.includes("render(title);")) {
     return {

@@ -123,11 +123,18 @@ fn read_messages(
     Ok(())
 }
 
-pub(crate) fn api_key(inline: Option<&str>, env: Option<&str>) -> Option<String> {
-    inline
+/// The key to send to `url`. An error if one is configured and missing, unless the server is on this
+/// computer, where a key is rarely needed.
+pub(crate) fn api_key(url: &str, inline: Option<&str>, env: Option<&str>) -> Result<Option<String>> {
+    let key = inline
         .map(str::to_owned)
         .or_else(|| env.and_then(|name| std::env::var(name).ok()))
-        .filter(|key| !key.is_empty())
+        .filter(|key| !key.is_empty());
+    let is_local = ["//127.", "//localhost", "//[::1]", "//0.0.0.0"].iter().any(|host| url.contains(host));
+    match env {
+        Some(name) if key.is_none() && !is_local => bail!("no API key: `{name}` is not set"),
+        _ => Ok(key),
+    }
 }
 
 pub(crate) fn join_url(base: &str, path: &str) -> String {

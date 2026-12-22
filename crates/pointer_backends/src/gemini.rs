@@ -115,7 +115,7 @@ impl GeminiBackend {
         require_chat_format(&self.config.name, prompt)?;
         let started = Instant::now();
         // In a header, because an address ends up in logs and error messages.
-        let key = api_key(self.config.api_key.as_deref(), self.config.api_key_env.as_deref());
+        let key = api_key(&self.config.base_url, self.config.api_key.as_deref(), self.config.api_key_env.as_deref())?;
         let headers: Vec<(&str, &str)> = key.iter().map(|key| ("x-goog-api-key", key.as_str())).collect();
         let path = format!("models/{}:streamGenerateContent?alt=sse", self.config.model);
         let url = join_url(&self.config.base_url, &path);

@@ -1025,3 +1025,25 @@ fn ux_e2e_a_projects_own_settings_wait_for_the_users_yes() {
     assert_eq!(answers(&["pointer/initialize"])[0]["result"]["active_backend"], "theirs");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn ux_e2e_trying_a_model_says_what_is_wrong_in_plain_words() {
+    let neon = NeonServerGuard::start();
+    let mut config = build_realistic_config(neon.base_url());
+    let path = std::env::temp_dir().join(format!("pointer-e2e-test-{}.json", std::process::id()));
+    let mut test = |backend: &str| {
+        config.active_backend = backend.to_owned();
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_pointerd"))
+            .args(["--test", "--config", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        (output.status.success(), String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
+    };
+    let (ok, said, wrong) = test("gemini-neon");
+    assert!(ok || wrong.contains("suggested nothing"), "{said}{wrong}");
+    drop(neon);
+    let (ok, _, wrong) = test("gemini-neon");
+    assert!(!ok && wrong.contains("isn't running"), "{wrong}");
+    std::fs::remove_file(&path).unwrap();
+}

@@ -3,10 +3,13 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pointer_backends::{BackendSpec, PointerConfig, retirement_notice};
-use pointer_core::PromptFormat;
+use pointer_core::{
+    EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
+};
 use serde::{Deserialize, Serialize};
 
 /// Health status of a single configured backend.
@@ -131,7 +134,82 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
             detail,
         });
     }
+    // A chain works as soon as one of its members does.
+    for spec in &config.backends {
+        let BackendSpec::Fallback { name, backends: members, .. } = spec else { continue };
+        let is_ready = |member: &String| out.iter().any(|h| h.name == *member && h.ready);
+        let any_ready = members.iter().any(is_ready);
+        if let Some(chain) = out.iter_mut().find(|h| h.name == *name && h.ready) {
+            chain.ready = any_ready;
+            if !any_ready {
+                chain.detail.push_str(", none of which is ready");
+            }
+        }
+    }
     out
+}
+
+/// What came of asking a model for one small completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestResult {
+    pub ok: bool,
+    pub backend: String,
+    pub latency_ms: u64,
+    /// What went wrong, for a person to read.
+    pub problem: Option<String>,
+    /// The error as it came.
+    pub detail: Option<String>,
+}
+
+/// Ask `backend` for a real, tiny completion, the way typing does.
+pub fn test_backend(backend: &Arc<dyn PredictionBackend>) -> TestResult {
+    let mut engine = PointerEngine::new(Arc::clone(backend), EngineConfig::default());
+    engine.did_open("add.py".into(), "python".into(), "def add(a, b):\n    return ", 1);
+    let started = Instant::now();
+    let outcome = engine.predict("add.py", Position::new(1, 11), TriggerKind::Explicit);
+    let result = TestResult {
+        ok: true,
+        backend: backend.name().to_owned(),
+        latency_ms: started.elapsed().as_millis() as u64,
+        problem: None,
+        detail: None,
+    };
+    match outcome {
+        Ok(prediction) if prediction.action != PredictionAction::Keep => result,
+        Ok(_) => TestResult {
+            ok: false,
+            problem: Some("The model answered, but suggested nothing for a simple test. Another model or prompt_format may do better.".into()),
+            ..result
+        },
+        Err(error) => {
+            let detail = format!("{error:#}");
+            TestResult { ok: false, problem: Some(explain(&detail).to_owned()), detail: Some(detail), ..result }
+        }
+    }
+}
+
+/// Say what to do about a model error, in words that don't take knowing how pointer works.
+pub fn explain(error: &str) -> &'static str {
+    let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
+    if has(&["is not set", "no API key", "No GitHub OAuth token"]) {
+        "Pointer has no key for this model yet."
+    } else if has(&["answered 401", "answered 403"]) {
+        "The model's provider refused the API key."
+    } else if has(&["answered 429"]) {
+        "The model's provider says there were too many requests, or that the account is out of credit."
+    } else if has(&["answered 404"]) {
+        "The server doesn't know this model. It may have been retired, or not be downloaded yet."
+    } else if has(&["refused", "Connection", "connection"]) {
+        "The model's server isn't running, or can't be reached."
+    } else if has(&["timeout", "timed out", "did not answer within"]) {
+        "The model took too long to answer."
+    } else if has(&["dns", "resolve", "lookup"]) {
+        "The model's server can't be found. Is this computer online?"
+    } else if has(&["failed to spawn"]) {
+        "A program that this model needs isn't installed."
+    } else {
+        "The model couldn't be used."
+    }
 }
 
 /// A reachable port is not enough to choose a local server by: check what it serves.

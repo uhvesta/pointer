@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dispatch::{Dispatcher, Event, Request};
-use crate::doctor::run_doctor;
+use crate::doctor::{explain, run_doctor, test_backend};
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -46,6 +46,9 @@ pub struct RpcResponse {
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    /// `{ "problem": "..." }`: the same for a person to read, when a model is what failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcResponse {
@@ -66,8 +69,16 @@ impl RpcResponse {
             error: Some(RpcError {
                 code,
                 message: message.into(),
+                data: None,
             }),
         }
+    }
+
+    /// A model could not be used.
+    pub fn model_error(id: Value, error: &anyhow::Error) -> Self {
+        let message = format!("{error:#}");
+        let data = Some(json!({ "problem": explain(&message) }));
+        Self { jsonrpc: "2.0", id, result: None, error: Some(RpcError { code: -32000, message, data }) }
     }
 }
 
@@ -78,6 +89,8 @@ pub struct DaemonState {
     pub registry: BackendRegistry,
     pub calibrator_path: Option<PathBuf>,
     pub feedback_since_save: usize,
+    /// The user named a config themselves, so a project's own has no say.
+    pub has_chosen_config: bool,
     /// The open project's own settings, while the user has not agreed to them.
     pub untrusted: Option<ProjectConfig>,
     pub shutdown: bool,
@@ -93,6 +106,7 @@ impl DaemonState {
             registry,
             calibrator_path: None,
             feedback_since_save: 0,
+            has_chosen_config: false,
             untrusted: None,
             shutdown: false,
         })
@@ -254,7 +268,7 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
 }
 
 /// Read until the input ends, or until the editor asks for a shutdown (`true`).
-fn read_requests<R: BufRead, W: Write>(
+fn read_requests<R: BufRead, W: Write + Send + 'static>(
     reader: &mut R,
     writer: &Arc<Mutex<W>>,
     state: &Arc<Mutex<DaemonState>>,
@@ -286,6 +300,19 @@ fn read_requests<R: BufRead, W: Write>(
                     }
                     Err(e) => write_shared(writer, &RpcResponse::err(id, -32000, e.to_string()), framing),
                 }
+            }
+            // This asks the model, so it can't hold up what comes in meanwhile.
+            "pointer/test" => {
+                let Some(id) = req.id else { continue };
+                let backend = state.lock().expect("daemon mutex").registry.active();
+                let writer = Arc::clone(writer);
+                std::thread::spawn(move || {
+                    let response = match serde_json::to_value(test_backend(&backend)) {
+                        Ok(result) => RpcResponse::ok(id, result),
+                        Err(error) => RpcResponse::err(id, -32000, error.to_string()),
+                    };
+                    write_shared(&writer, &response, framing);
+                });
             }
             method => {
                 let is_shutdown = method == "pointer/shutdown";
@@ -348,7 +375,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
         "pointer/initialize" => {
             if let Some(config_path) = params["config_path"].as_str() {
                 guard.use_config(PointerConfig::load_from_path(Path::new(config_path))?)?;
-            } else if let Some(root) = params["workspace_root"].as_str() {
+            } else if let Some(root) = params["workspace_root"].as_str().filter(|_| !guard.has_chosen_config) {
                 guard.untrusted = None;
                 match ProjectConfig::read(Path::new(root))? {
                     Some(project) if project.is_trusted() => guard.use_config(project.config)?,
