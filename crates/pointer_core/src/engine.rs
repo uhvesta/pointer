@@ -222,6 +222,12 @@ impl PointerEngine {
         self.workspace.set_git_diff_context(diff);
     }
 
+    /// Note that `id` was never shown, so no feedback on it will come. It stays in the cache.
+    pub fn withdraw(&mut self, id: &str) {
+        self.cache.hide(id);
+        self.pending_trajectories.retain(|(pending, _)| pending != id);
+    }
+
     pub fn record_cancelled(&mut self) {
         self.cancelled_requests += 1;
     }
@@ -612,6 +618,7 @@ impl PointerEngine {
         if self.config.enable_calibration_gate
             && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
         {
+            self.calibrator.record_held_back();
             return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
 

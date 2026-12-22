@@ -600,6 +600,10 @@ impl WorkspaceContext {
         }
 
         // 3. Cross-file snippets & jump candidates across all other open buffers.
+        let mut wanted = changed_symbols.clone();
+        if signature_changed {
+            wanted.extend(extract_enclosing_declaration_symbols(&active.lines, cursor.line));
+        }
         let mut open_uris: BTreeSet<String> = BTreeSet::new();
         open_uris.insert(active.uri.clone());
 
@@ -641,7 +645,7 @@ impl WorkspaceContext {
 
             let mut matched_lines: BTreeMap<usize, (String, u32)> = BTreeMap::new();
             for (idx, line) in other.lines.iter().enumerate() {
-                if let Some(sym) = first_matching_symbol(line, changed_symbols) {
+                if let Some(sym) = first_matching_symbol(line, &wanted) {
                     let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
                     let score = 95 + import_boost + recency_boost + removed_boost;
                     matched_lines.entry(idx).or_insert((format!("uses changed symbol `{sym}`"), score));
