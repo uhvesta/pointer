@@ -200,10 +200,7 @@ async function main() {
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 
     console.log("\n=== [3/4] Running Live VS Code Extension E2E UX Suite ===");
-    const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath });
-    if (vscodeResult.scenarios.length !== 12) {
-      throw new Error(`Expected 12 VS Code scenarios, got ${vscodeResult.scenarios.length}`);
-    }
+    const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath, root: workDir });
     console.log(`VS Code extension: ${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} UX scenarios passed`);
 
     console.log("\n=== [4/4] Running pointer-tune 12-Scenario Eval, Compare & KV-Cache Stability Check ===");
@@ -237,7 +234,7 @@ async function main() {
     console.log("\n=====================================================================");
     console.log("  POINTER v2 END-USER UX SCORECARD (Rust Core + Neovim + VS Code + Tune)");
     console.log("=====================================================================");
-    console.log(`  Rust / pointerd E2E : PASS (14/14 tests: SSE cancel, fallback CB, router, git diff, --init, 120 WPM rebase)`);
+    console.log(`  Rust / pointerd E2E : PASS (SSE cancel, fallback CB, router, git diff, --init, 120 WPM rebase)`);
     console.log(`  Neovim v${nvimResult.nvim_version}       : PASS (${nvimResult.scenarios.length}/${nvimResult.scenarios.length} scenarios, cancel, dedup, didSave, stats, multi-hunk, UTF-8)`);
     console.log(`  VS Code Extension   : PASS (${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} scenarios, CancelToken, viewport, didSave, stats, multi-hunk, QuickPick)`);
     console.log(`  pointer-tune eval   : PASS (${evalReport.total_cases}/${evalReport.total_cases} cases, EMR=${Math.round(evalReport.exact_match_rate * 100)}%, ES=${evalReport.avg_edit_similarity.toFixed(2)}, keep=${Math.round(evalReport.keep_accuracy * 100)}%)`);

@@ -11,7 +11,7 @@
  * - Supports mid-flight cancellation via `{ "cancel": <id> }`.
  *
  * Protocol (one JSON object per line):
- *   stdin  -> { "id"?: 1, "model": "gpt-4.1", "system": "...", "prompt": "...", "max_tokens": 512 }
+ *   stdin  -> { "id"?: 1, "model": "gpt-6-luna", "system": "...", "prompt": "...", "max_tokens": 512 }
  *          -> { "cancel": 1 }
  *   stdout -> { "id"?: 1, "text": "..." } | { "id"?: 1, "error": "..." } | { "id": 1, "cancelled": true }
  */
@@ -68,14 +68,16 @@ async function takeFreshSession(model, system) {
   return session;
 }
 
-function destroySessionAsync(session) {
-  if (session && typeof session.destroy === "function") {
-    session.destroy().catch(() => {});
-  }
+/** Close a session and remove what the SDK saved of it, which holds the user's code. */
+async function destroySession(session) {
+  if (!session) return;
+  const client = await getClient();
+  await session.disconnect().catch(() => {});
+  await client.deleteSession(session.sessionId).catch(() => {});
 }
 
 async function handleRequest(req) {
-  const model = req.model || "gpt-4.1";
+  const model = req.model || "gpt-6-luna";
   const reqId = req.id;
   const session = await takeFreshSession(model, req.system);
   if (reqId !== undefined) {
@@ -93,7 +95,7 @@ async function handleRequest(req) {
     if (reqId !== undefined) {
       activeRequests.delete(reqId);
     }
-    destroySessionAsync(session);
+    void destroySession(session);
   }
 }
 
@@ -134,15 +136,8 @@ rl.on("line", async (line) => {
 });
 
 rl.on("close", async () => {
-  for (const session of activeRequests.values()) {
-    destroySessionAsync(session);
-  }
-  activeRequests.clear();
-  for (const promise of warmPool.values()) {
-    const session = await promise.catch(() => null);
-    destroySessionAsync(session);
-  }
-  warmPool.clear();
+  const warmed = await Promise.all(warmPool.values());
+  await Promise.all([...activeRequests.values(), ...warmed].map(destroySession));
   if (clientPromise) {
     const client = await clientPromise.catch(() => null);
     if (client && typeof client.stop === "function") {

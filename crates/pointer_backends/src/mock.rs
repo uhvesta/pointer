@@ -46,10 +46,6 @@ impl PredictionBackend for MockBackend {
             .ok()
             .and_then(|mut q| q.pop_front())
             .unwrap_or_else(|| self.default_response.clone());
-        Ok(BackendCompletion {
-            text,
-            backend_name: self.name.clone(),
-            latency_ms: 1,
-        })
+        Ok(BackendCompletion::new(text, &self.name, 1))
     }
 }

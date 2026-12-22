@@ -1,10 +1,12 @@
 //! Backend readiness inspector for `pointerd --doctor` and `pointer/doctor`.
 
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use pointer_backends::{BackendSpec, PointerConfig};
+use pointer_backends::{BackendSpec, PointerConfig, retirement_notice};
+use pointer_core::PromptFormat;
 use serde::{Deserialize, Serialize};
 
 /// Health status of a single configured backend.
@@ -111,6 +113,16 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
             }
             BackendSpec::Mock { .. } => ("mock", true, "ready (in-process test backend)".to_owned()),
         };
+        let model = match spec {
+            BackendSpec::OpenAiCompat(c) => Some(&c.model),
+            BackendSpec::Anthropic(c) => Some(&c.model),
+            BackendSpec::Gemini(c) => Some(&c.model),
+            _ => None,
+        };
+        let detail = match model.and_then(|m| retirement_notice(m)) {
+            Some(notice) => format!("{detail}. This model {notice}"),
+            None => detail,
+        };
         out.push(BackendHealth {
             name,
             kind: kind.to_owned(),
@@ -122,6 +134,19 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
     out
 }
 
+/// A reachable port is not enough to choose a local server by: check what it serves.
+fn serves_the_right_model(config: &PointerConfig, name: &str) -> bool {
+    config.backends.iter().find(|b| b.name() == name).is_none_or(|spec| match spec {
+        BackendSpec::OpenAiCompat(c) if is_local_url(&c.base_url) => {
+            served_models(&c.base_url).is_some_and(|models| {
+                // Zeta's prompt means nothing to another model.
+                c.prompt_format != PromptFormat::Zeta2_1 || models.contains(&c.model)
+            })
+        }
+        _ => true,
+    })
+}
+
 /// Probe the local environment and generate a zero-friction `PointerConfig` for `pointerd --init`.
 pub fn generate_init_config() -> (PointerConfig, String) {
     let mut cfg = PointerConfig::default();
@@ -129,11 +154,20 @@ pub fn generate_init_config() -> (PointerConfig, String) {
 
     let ready_names: Vec<String> = probe
         .iter()
-        .filter(|h| h.ready && h.kind != "mock")
+        .filter(|h| h.ready && h.kind != "mock" && serves_the_right_model(&cfg, &h.name))
         .map(|h| h.name.clone())
         .collect();
 
-    let preferred_order = ["copilot-sdk", "gemini-flash", "openai", "claude-sonnet", "ollama-qwen", "llamacpp"];
+    let preferred_order = [
+        // A local model first: it is quickest, free, and the code stays on this machine.
+        "zeta",
+        "llamacpp",
+        "claude-haiku",
+        "openai",
+        "gemini-flash",
+        "copilot-sdk",
+        "ollama-qwen",
+    ];
     let mut fallback_chain = Vec::new();
     for name in preferred_order {
         if ready_names.iter().any(|r| r == name) {
@@ -199,6 +233,23 @@ fn check_http_or_key(base_url: &str, api_key: Option<&str>, api_key_env: Option<
     }
 }
 
+/// What `GET {base_url}/models` answers, when an OpenAI-compatible server is behind it. Ports like
+/// 8080 are as likely to be someone's web app.
+fn served_models(base_url: &str) -> Option<String> {
+    let (authority, path) = base_url.strip_prefix("http://")?.split_once('/')?;
+    let addr = authority.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(1_000))).ok()?;
+    let path = path.trim_end_matches('/');
+    let request = format!("GET /{path}/models HTTP/1.0\r\nHost: {authority}\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = Vec::new();
+    stream.take(64 * 1024).read_to_end(&mut answer).ok()?;
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let ok = answer.split(' ').nth(1) == Some("200") && answer.contains("\"data\"");
+    ok.then_some(answer)
+}
+
 fn is_local_url(url: &str) -> bool {
     let host_part = url
         .split_once("://")
@@ -247,4 +298,36 @@ fn command_exists(program: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn zeta_at_a_server_answering(reply: &'static str) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 512]);
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        let mut config = PointerConfig::default();
+        for backend in &mut config.backends {
+            if let BackendSpec::OpenAiCompat(c) = backend {
+                c.base_url.clone_from(&url);
+            }
+        }
+        serves_the_right_model(&config, "zeta")
+    }
+
+    #[test]
+    fn init_checks_what_a_local_port_serves() {
+        assert!(zeta_at_a_server_answering(
+            "HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"zed-industries/zeta-2.1\"}]}"
+        ));
+        assert!(!zeta_at_a_server_answering("HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"other\"}]}"));
+        assert!(!zeta_at_a_server_answering("HTTP/1.0 200 OK\r\n\r\n<html>"));
+    }
 }

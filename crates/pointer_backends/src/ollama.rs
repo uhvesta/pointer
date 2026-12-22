@@ -1,16 +1,17 @@
-//! Native Ollama backend for local code models (`qwen2.5-coder`, `deepseek-coder-v2`,
-//! `codestral`, `zeta`, etc.).
+//! Native Ollama backend for local code models (Zeta, `qwen2.5-coder`, `deepseek-coder-v2`, etc.).
 //!
-//! Automatically routes:
-//! - `PromptFormat::Fim` -> `/api/generate` with native `suffix` field
-//! - `PromptFormat::EditRegion` / `PromptFormat::StructuredJson` -> `/api/chat`
+//! `fim` and `zeta2_1` go to `/api/generate`, with Ollama's own `suffix` field for `fim` and
+//! without a chat template for `zeta2_1`. The other formats go to `/api/chat`.
 
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use pointer_core::{BackendCompletion, CompiledPrompt, PredictionBackend, PromptFormat};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
+
+use crate::http::{Http, Reply, join_url};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OllamaConfig {
@@ -25,6 +26,9 @@ pub struct OllamaConfig {
     pub keep_alive: String,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Context window in tokens. Ollama silently drops the start of a prompt that doesn't fit.
+    #[serde(default = "default_num_ctx")]
+    pub num_ctx: u32,
 }
 
 fn default_ollama_url() -> String {
@@ -43,19 +47,61 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_num_ctx() -> u32 {
+    8_192
+}
+
 pub struct OllamaBackend {
     config: OllamaConfig,
-    agent: ureq::Agent,
+    http: Http,
 }
 
 impl OllamaBackend {
     pub fn new(config: OllamaConfig) -> Self {
-        let timeout = Duration::from_millis(config.timeout_ms.max(500));
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
-        Self { config, agent }
+        let http = Http::new(config.timeout_ms);
+        Self { config, http }
+    }
+
+    fn send(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
+        let started = Instant::now();
+        let mut body = json!({
+            "model": self.config.model,
+            "stream": true,
+            "keep_alive": self.config.keep_alive,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": prompt.max_tokens,
+                "num_ctx": self.config.num_ctx,
+                "stop": prompt.stop,
+            }
+        });
+        let path = match prompt.format {
+            PromptFormat::Fim | PromptFormat::Zeta2_1 => {
+                body["prompt"] = json!(prompt.prompt);
+                match &prompt.suffix {
+                    Some(suffix) => body["suffix"] = json!(suffix),
+                    None => body["raw"] = json!(true),
+                }
+                "api/generate"
+            }
+            _ => {
+                let mut messages = Vec::new();
+                if !prompt.system.is_empty() {
+                    messages.push(json!({ "role": "system", "content": prompt.system }));
+                }
+                messages.push(json!({ "role": "user", "content": prompt.prompt }));
+                body["messages"] = json!(messages);
+                "api/chat"
+            }
+        };
+        let url = join_url(&self.config.base_url, path);
+        let reply = self.http.text(&url, &[], &body, cancel, |message, reply: &mut Reply| {
+            reply.push(&message["response"]);
+            reply.push(&message["message"]["content"]);
+            reply.truncated |= message["done_reason"] == "length";
+            !reply.hit_stop(&prompt.stop)
+        })?;
+        Ok(reply.into_completion(&self.config.name, started))
     }
 }
 
@@ -69,72 +115,39 @@ impl PredictionBackend for OllamaBackend {
     }
 
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
-        let started = Instant::now();
-        let base = self.config.base_url.trim_end_matches('/');
+        self.send(prompt, None)
+    }
 
-        let text = match prompt.format {
-            PromptFormat::Fim => {
-                let url = format!("{base}/api/generate");
-                let mut body = json!({
-                    "model": self.config.model,
-                    "prompt": prompt.prompt,
-                    "stream": false,
-                    "keep_alive": self.config.keep_alive,
-                    "options": {
-                        "temperature": 0.0,
-                        "num_predict": prompt.max_tokens,
-                        "stop": prompt.stop,
-                    }
-                });
-                if let Some(suffix) = &prompt.suffix {
-                    body["suffix"] = json!(suffix);
-                }
-                let mut resp = self
-                    .agent
-                    .post(&url)
-                    .send_json(&body)
-                    .with_context(|| format!("Ollama FIM request to {url} failed"))?;
-                let payload: Value = resp.body_mut().read_json()?;
-                payload["response"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing `response` in Ollama payload: {payload}"))?
-                    .to_owned()
-            }
-            PromptFormat::EditRegion | PromptFormat::StructuredJson => {
-                let url = format!("{base}/api/chat");
-                let mut messages = Vec::new();
-                if !prompt.system.is_empty() {
-                    messages.push(json!({ "role": "system", "content": prompt.system }));
-                }
-                messages.push(json!({ "role": "user", "content": prompt.prompt }));
-                let body = json!({
-                    "model": self.config.model,
-                    "messages": messages,
-                    "stream": false,
-                    "keep_alive": self.config.keep_alive,
-                    "options": {
-                        "temperature": 0.0,
-                        "num_predict": prompt.max_tokens,
-                        "stop": prompt.stop,
-                    }
-                });
-                let mut resp = self
-                    .agent
-                    .post(&url)
-                    .send_json(&body)
-                    .with_context(|| format!("Ollama chat request to {url} failed"))?;
-                let payload: Value = resp.body_mut().read_json()?;
-                payload["message"]["content"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("missing `message.content` in Ollama payload: {payload}"))?
-                    .to_owned()
-            }
-        };
+    fn complete_cancellable(&self, prompt: &CompiledPrompt, cancel: &AtomicBool) -> Result<BackendCompletion> {
+        self.send(prompt, Some(cancel))
+    }
+}
 
-        Ok(BackendCompletion {
-            text,
-            backend_name: self.config.name.clone(),
-            latency_ms: started.elapsed().as_millis() as u64,
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::testing::serve;
+
+    fn backend(base_url: &str) -> OllamaBackend {
+        OllamaBackend::new(serde_json::from_value(json!({ "name": "o", "base_url": base_url, "model": "m" })).unwrap())
+    }
+
+    #[test]
+    fn zeta_prompts_go_in_raw_and_replies_stream_back() {
+        let reply = "{\"response\":\"ab\",\"done\":false}\n{\"response\":\"c\",\"done\":true,\"done_reason\":\"length\"}\n";
+        let (url, sent) = serve(vec![(200, reply.into())]);
+        let done = backend(&url).complete(&CompiledPrompt::new(PromptFormat::Zeta2_1, "p", 9)).unwrap();
+        assert_eq!((done.text.as_str(), done.truncated), ("abc", true));
+        let sent = sent.recv().unwrap();
+        assert_eq!((sent.path.as_str(), &sent.body["raw"]), ("/api/generate", &json!(true)));
+        assert_eq!(sent.body["options"]["num_ctx"], 8192);
+    }
+
+    #[test]
+    fn chat_formats_use_the_chat_endpoint() {
+        let (url, sent) = serve(vec![(200, "{\"message\":{\"content\":\"hi\"},\"done\":true}\n".into())]);
+        assert_eq!(backend(&url).complete(&CompiledPrompt::new(PromptFormat::EditSpan, "p", 9)).unwrap().text, "hi");
+        let sent = sent.recv().unwrap();
+        assert_eq!((sent.path.as_str(), &sent.body["messages"][0]["role"]), ("/api/chat", &json!("user")));
     }
 }

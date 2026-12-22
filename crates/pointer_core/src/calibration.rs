@@ -85,13 +85,16 @@ pub struct OnlineCalibrator {
     pending_features: HashMap<String, (PredictionFeatures, String, String)>,
 }
 
+/// Explicit triggers, diagnostics, history, and cross-file cues boost confidence; very large edits
+/// slightly reduce automatic confidence.
+const PRIOR_WEIGHTS: [f32; 8] = [1.2, 0.7, 0.65, 0.5, 0.4, 0.2, -0.15, 0.5];
+const PRIOR_BIAS: f32 = 0.25;
+
 impl Default for OnlineCalibrator {
     fn default() -> Self {
         Self {
-            // Sensible prior weights: explicit triggers, diagnostics, history, and cross-file
-            // cues boost confidence; very large edits slightly reduce automatic confidence.
-            weights: [1.2, 0.7, 0.65, 0.5, 0.4, 0.2, -0.15, 0.5],
-            bias: 0.25,
+            weights: PRIOR_WEIGHTS,
+            bias: PRIOR_BIAS,
             language_biases: HashMap::new(),
             backend_biases: HashMap::new(),
             consecutive_rejections: 0,
@@ -139,6 +142,19 @@ impl OnlineCalibrator {
         prob
     }
 
+    /// A suggestion was held back. Hidden suggestions get no feedback, so without a slow way back
+    /// a bad spell would silence them for good.
+    pub fn record_held_back(&mut self) {
+        const RECOVERY: f32 = 0.02;
+        self.bias += RECOVERY * (PRIOR_BIAS - self.bias);
+        for (weight, prior) in self.weights.iter_mut().zip(PRIOR_WEIGHTS) {
+            *weight += RECOVERY * (prior - *weight);
+        }
+        for bias in self.language_biases.values_mut().chain(self.backend_biases.values_mut()) {
+            *bias -= RECOVERY * *bias;
+        }
+    }
+
     /// Whether a suggestion with `confidence` should be shown for `trigger`.
     /// Explicit user requests always bypass the gate. After 3+ consecutive rejections,
     /// temporarily raise the automatic threshold by `+0.15` to give the user breathing room.
@@ -178,10 +194,8 @@ impl OnlineCalibrator {
             FeedbackOutcome::Ignored => None,
         };
 
-        let Some(y) = target else {
-            self.pending_features.remove(prediction_id);
-            return;
-        };
+        // An ignored suggestion may come back, and be accepted then.
+        let Some(y) = target else { return };
         let Some((features, lang, backend)) = self.pending_features.remove(prediction_id) else {
             return;
         };
@@ -315,5 +329,30 @@ mod tests {
             cal.language_biases.get("rust").copied().unwrap_or(0.0)
                 > cal.language_biases.get("python").copied().unwrap_or(0.0)
         );
+    }
+
+    #[test]
+    fn suggestions_come_back_after_a_bad_spell() {
+        let mut ws = WorkspaceContext::default();
+        ws.open_document("a.rs".into(), "rust".into(), "let x = 1;", 1);
+        let (at, history) = (Position::new(0, 10), EditHistory::default());
+        let ctx = ws.build_context("a.rs", at, TriggerKind::Automatic, &history, &ContextConfig::default()).unwrap();
+        let edits = vec![TextEdit::new(Range::empty_at(at), " + 2")];
+        let action = PredictionAction::Edit { uri: "a.rs".into(), edits, next_jump: None };
+
+        let mut calibrator = OnlineCalibrator::default();
+        let shows = |calibrator: &mut OnlineCalibrator| {
+            let confidence = calibrator.score_and_track("p", &ctx, &action);
+            calibrator.should_show(confidence, TriggerKind::Automatic)
+        };
+        while shows(&mut calibrator) {
+            calibrator.record_feedback("p", FeedbackOutcome::Rejected);
+        }
+        let mut held_back = 0;
+        while !shows(&mut calibrator) && held_back < 500 {
+            calibrator.record_held_back();
+            held_back += 1;
+        }
+        assert!((3..100).contains(&held_back), "came back after {held_back}");
     }
 }

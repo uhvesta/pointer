@@ -4,7 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Persistent stdio JSON bridge between Pointer and @github/copilot-sdk",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
-    "@github/copilot-sdk": "latest"
+    "@github/copilot-sdk": "^1.0.34"
   }
 }

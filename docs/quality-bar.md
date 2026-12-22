@@ -1,0 +1,80 @@
+# The bar: better than Cursor Tab
+
+This is what "better than Cursor ever was" has to mean before anyone says it about pointer, where
+pointer stands on each point, and how to check. Update it whenever a number changes.
+
+**Nothing here shows that pointer beats Cursor yet.** The parts that need no model are measured.
+How good the suggestions are depends on a live model, and that has not been measured.
+
+## What Cursor has published
+
+| Figure | Value | Source |
+| --- | --- | --- |
+| Server latency, median, first Tab model | 475 ms | [Jan 2025](https://cursor.com/blog/tab-update) |
+| Server latency, median, Fusion | 260 ms | [Jan 2025](https://cursor.com/blog/tab-update) |
+| Context, Fusion | 13,000 tokens | [Jan 2025](https://cursor.com/blog/tab-update) |
+| Suggestions shown, after online training | 21% fewer | [Sep 2025](https://cursor.com/blog/tab-rl) |
+| Accept rate, after online training | 28% higher (relative) | [Sep 2025](https://cursor.com/blog/tab-rl) |
+
+Cursor has published no accept rate as a plain percentage, no accuracy on a public benchmark, no
+figure for jumps, and no latency as the user sees it. Where the table below has a target for one of
+these, it is pointer's own choice and not a Cursor number.
+
+The closest published figures from others are Zed's for Zeta 2.1, an open model that pointer can run:
+median 136 ms and 90th percentile 350 ms, with about 90 output tokens
+([May 2026](https://zed.dev/blog/zeta2-1)).
+
+## The bar
+
+| | Target | Where it comes from | Pointer today | Check with |
+| --- | --- | --- | --- | --- |
+| 1. Model answers | 260 ms median | Cursor's published figure | **not measured** | `pointer-tune bench` |
+| 2. Right suggestion on screen before the line is typed out | 90% of lines | our own | 100% simulated, was 0% | `tests/bench/typing.mjs` |
+| 3. Edits exactly right | 60% | our own | **not measured** | `pointer-tune bench` |
+| 4. Shown suggestions that are exactly right | 70% | our own | **not measured** | `pointer-tune bench` |
+| 5. Next-edit jumps | all bench cases | our own | engine can deliver all 4; **live model not measured** | `pointer-tune bench` |
+| 6. Quiet where nothing is wanted | all bench cases | our own | filters tested; **live model not measured** | `pointer-tune bench` |
+| 7. Suggestions accepted in real use | 30% | our own (Cursor's example breaks even at 25%) | **not measured** | `pointer.stats`, `:PointerStats` |
+
+Rows 1 and 3 to 6 need one run with a live model. Row 7, and a fair comparison with Cursor, need
+someone to write code with both for a few days.
+
+## The typing simulation
+
+`tests/bench/typing.mjs` types 50 lines of TypeScript, Python, Rust and Go into the real `pointerd`,
+one key every 130 ms (about 90 words a minute). The model is a stand-in that always knows the line,
+but takes as long as a real one would. So this measures everything except the model's judgement, and
+real savings will be lower.
+
+"Before" is the version at commit `7c1c27b` with its own prompt format; "after" uses `edit_span`.
+
+| Stand-in model | | Right suggestion in time, typing on | From stopping to type to the suggestion | Output tokens per line |
+| --- | --- | --- | --- | --- |
+| 160 ms to first token, 250 tokens/s | before | 0% | 989 ms | 153 |
+| (about Cursor's 260 ms in all) | after | 100% | already there | 48 |
+| 500 ms, 150 tokens/s | before | not run | 1,921 ms | 144 |
+| (slow network) | after | 97% | 231 ms, on the few lines it missed | 37 |
+| 100 ms, 60 tokens/s | before | not run | 3,142 ms | 180 |
+| (small local GPU) | after | 100% | already there | 55 |
+
+"From stopping" is the median wait of a user who types 12 characters of a line and then pauses.
+
+Two things made the difference. Each key used to cancel the request made for the key before, so
+nothing arrived until the typing stopped. And the model used to write out all of the 30 to 50
+lines around the cursor again; now it writes only the line that changes.
+
+## Running the model benchmark
+
+```sh
+cargo build --release --workspace
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY, GEMINI_API_KEY
+./target/release/pointer-tune bench --backends claude-haiku,openai,gemini-flash --show
+```
+
+For a local model, start it first and name `zeta` instead (see the README). One run is 33 requests
+of up to a few thousand tokens per backend. `--show` prints every answer that wasn't right, which is
+the place to start when a number is low. The cases are in `crates/pointer_tune/bench/cases.txt`; add
+one whenever pointer gets something wrong in real use.
+
+`pointer-tune eval` is older and answers a different question: its 12 cases are also written into
+the test simulators, so 100% there says that the plumbing works and nothing about a model.

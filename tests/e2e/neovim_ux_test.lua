@@ -38,6 +38,12 @@ local function ns_extmarks(bufnr)
   return vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })
 end
 
+-- Press keys as the user does. Calling the function behind a mapping would hide what Neovim forbids
+-- while a mapping runs.
+local function press(keys)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "mx", false)
+end
+
 local results = {
   editor = "neovim",
   nvim_version = tostring(vim.version().major) .. "." .. tostring(vim.version().minor) .. "." .. tostring(vim.version().patch),
@@ -123,9 +129,8 @@ record("nvim_cross_file_jump_hint_rendered", jump_hint_text:find("src/button.rs:
   virt_text = jump_hint_text,
 })
 
--- User presses <Tab> (`pointer.accept_or_jump()`) -> Neovim jumps to src/button.rs line 4!
-local jumped = pointer.accept_or_jump()
-assert(jumped, "expected Tab to perform cross-file jump")
+-- User presses <Tab> -> Neovim jumps to src/button.rs line 4!
+press("<Tab>")
 local cur_file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
 local cur_pos = vim.api.nvim_win_get_cursor(0)
 record("nvim_tab_jumped_across_files", cur_file == "src/button.rs" and cur_pos[1] == 4, {
@@ -143,7 +148,7 @@ record("nvim_multiline_diff_preview_rendered", has_diff_preview == true, {
 
 -- User presses <Tab> -> applies aria_label edit in src/button.rs AND chains next jump to src/form.rs!
 vim.diagnostic.reset(diag_ns, vim.api.nvim_get_current_buf())
-assert(pointer.accept_or_jump(), "expected Tab to accept edit in button.rs")
+press("<Tab>")
 local button_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 record("nvim_tab_applied_edit_in_button_rs", button_after:find('aria_label: "Save Changes".into()', 1, true) ~= nil, {
   content = button_after,
@@ -151,14 +156,14 @@ record("nvim_tab_applied_edit_in_button_rs", button_after:find('aria_label: "Sav
 
 -- Chained after_accept jump to src/form.rs!
 wait_for(function() return pointer.has_prediction() end, 4000, "chained jump to form.rs")
-assert(pointer.accept_or_jump(), "expected Tab to jump to form.rs")
+press("<Tab>")
 local cur_file2 = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
 record("nvim_tab_chain_jumped_to_form_rs", cur_file2 == "src/form.rs", { file = cur_file2 })
 
 -- Wait for edit in form.rs and accept with Tab!
 wait_for(function() return pointer.has_prediction() end, 4000, "edit prediction in form.rs")
 vim.diagnostic.reset(diag_ns, form_buf)
-assert(pointer.accept_or_jump(), "expected Tab to accept edit in form.rs")
+press("<Tab>")
 local form_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 local flow_ms = math.floor(((vim.uv or vim.loop).hrtime() - t0) / 1e6)
 record("nvim_3file_cursor_flow_complete", form_after:find('aria_label: "Cancel Action".into()', 1, true) ~= nil, {
@@ -241,7 +246,7 @@ pointer.trigger("automatic")
 wait_for(function() return pointer.has_prediction() end, 4000, "multi-hunk rename prediction")
 local rename_marks = ns_extmarks(user_buf)
 local rename_mark_count = #rename_marks
-assert(pointer.accept_or_jump(), "expected Tab to apply multi-hunk rename")
+press("<Tab>")
 local user_after = vim.api.nvim_buf_get_lines(user_buf, 0, -1, false)
 record(
   "nvim_multi_hunk_surgical_rename",
@@ -266,7 +271,7 @@ vim.api.nvim_win_set_cursor(0, { 2, #utf8_line2 })
 vim.wait(60)
 pointer.trigger("explicit")
 wait_for(function() return pointer.has_prediction() end, 4000, "utf8 inline completion")
-assert(pointer.accept_or_jump(), "expected Tab to apply UTF-8 inline completion")
+press("a<Tab>") -- in Insert mode, as when typing
 local utf8_after = vim.api.nvim_buf_get_lines(utf8_buf, 1, 2, false)[1]
 record(
   "nvim_utf8_multibyte_inline_completion",
@@ -320,7 +325,7 @@ vim.api.nvim_win_set_cursor(0, { 2, 14 })
 vim.wait(60)
 pointer.trigger("explicit")
 wait_for(function() return pointer.has_prediction() end, 4000, "yank intent prediction")
-assert(pointer.accept_or_jump(), "expected Tab to apply yank intent completion")
+press("<Tab>")
 local dto_after = table.concat(vim.api.nvim_buf_get_lines(dto_buf, 0, -1, false), "\n")
 local status_str = pointer.statusline()
 record(
@@ -359,7 +364,7 @@ vim.wait(60)
 pointer.trigger("explicit")
 pointer.trigger("explicit")
 wait_for(function() return pointer.has_prediction() end, 4000, "dedup suffix prediction")
-assert(pointer.accept_or_jump(), "expected Tab to apply deduped edit")
+press("<Tab>")
 local view_after = vim.api.nvim_buf_get_lines(view_buf, 0, 1, false)[1]
 record(
   "nvim_inflight_cancel_and_dedup_suffix",

@@ -11,11 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{EditHistory, extract_identifiers};
-use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, TriggerKind};
+use crate::breakage::{Breakage, find_breakages};
+use crate::history::{EditHistory, EditHunk, extract_identifiers};
+use crate::noise::LastEdit;
+use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::workspace_index::WorkspaceIndex;
 
 /// Snapshot of an open document tracked by Pointer.
@@ -23,7 +26,7 @@ use crate::workspace_index::WorkspaceIndex;
 pub struct DocumentState {
     pub uri: DocumentUri,
     pub language_id: String,
-    pub lines: Vec<String>,
+    pub lines: Arc<Vec<String>>,
     pub version: u64,
     pub cursor: Position,
     pub diagnostics: Vec<Diagnostic>,
@@ -36,7 +39,7 @@ impl DocumentState {
         Self {
             uri,
             language_id,
-            lines: split_lines(text),
+            lines: Arc::new(split_lines(text)),
             version,
             cursor: Position::default(),
             diagnostics: Vec::new(),
@@ -50,6 +53,21 @@ impl DocumentState {
 
     pub fn line_count(&self) -> usize {
         self.lines.len()
+    }
+
+    /// The text inside `range`, or nothing if it lies outside the document.
+    pub fn text_in(&self, range: Range) -> String {
+        let Some(lines) = self.lines.get(range.start.line..=range.end.line) else {
+            return String::new();
+        };
+        let mut out: Vec<String> = lines.to_vec();
+        if let Some(last) = out.last_mut() {
+            *last = last.chars().take(range.end.column).collect();
+        }
+        if let Some(first) = out.first_mut() {
+            *first = first.chars().skip(range.start.column).collect();
+        }
+        out.join("\n")
     }
 }
 
@@ -79,6 +97,9 @@ pub struct ContextSnippet {
 pub struct JumpCandidate {
     pub target: JumpTarget,
     pub score: u32,
+    /// The user's own edit broke this place: it still uses a name they removed, or has an error
+    /// about something they changed. Only these are worth offering without the model's say-so.
+    pub broken_by_edit: bool,
 }
 
 /// Parameters controlling editable window size and prompt token budget.
@@ -128,8 +149,12 @@ pub struct PredictionContext {
     pub uri: DocumentUri,
     pub language_id: String,
     pub document_version: u64,
+    /// The whole document this context was built from.
+    pub document: Arc<Vec<String>>,
     pub cursor: Position,
     pub trigger: TriggerKind,
+    /// The latest edit, when it was in this file.
+    pub last_edit: Option<LastEdit>,
     /// Stable cross-file snippets, deterministically sorted by `(uri, start_line)` for KV-cache hits.
     pub cross_file_snippets: Vec<ContextSnippet>,
     /// Read-only lines above the editable region (`[prefix_start, editable_start)`).
@@ -147,6 +172,8 @@ pub struct PredictionContext {
     pub diagnostics: Vec<(DocumentUri, Diagnostic)>,
     /// NES-formatted recent merged edit trajectory.
     pub edit_trajectory: String,
+    /// The edits behind `edit_trajectory`, oldest first.
+    pub recent_edits: Vec<EditHunk>,
     /// Ranked same-file and cross-file jump candidates.
     pub jump_candidates: Vec<JumpCandidate>,
     /// Changed identifiers from recent edits (used by online confidence calibrator).
@@ -258,14 +285,14 @@ impl WorkspaceContext {
         let new_lines = split_lines(text);
         if let Some(doc) = self.documents.get_mut(uri) {
             history.record_edit(uri, &doc.lines, &new_lines);
-            doc.lines = new_lines;
+            doc.lines = Arc::new(new_lines);
             doc.version = version;
             doc.last_touched = self.touch_clock;
         } else {
             let state = DocumentState {
                 uri: uri.to_owned(),
                 language_id: infer_language_from_uri(uri).to_owned(),
-                lines: new_lines,
+                lines: Arc::new(new_lines),
                 version,
                 cursor: Position::default(),
                 diagnostics: Vec::new(),
@@ -290,7 +317,7 @@ impl WorkspaceContext {
         let lines = self
             .documents
             .get(uri)
-            .map(|d| &d.lines)
+            .map(|d| &*d.lines)
             .or_else(|| self.index.file(uri).map(|f| &f.lines));
         let Some(lines) = lines else { return };
         if lines.is_empty() {
@@ -337,6 +364,12 @@ impl WorkspaceContext {
         self.documents.get(uri)
     }
 
+    /// Put other text into an open document, and return what was there. For a look at what a
+    /// suggestion would lead to; put the old text back afterwards.
+    pub(crate) fn swap_lines(&mut self, uri: &str, lines: Arc<Vec<String>>) -> Option<Arc<Vec<String>>> {
+        Some(std::mem::replace(&mut self.documents.get_mut(uri)?.lines, lines))
+    }
+
     pub fn document_count(&self) -> usize {
         self.documents.len()
     }
@@ -359,7 +392,7 @@ impl WorkspaceContext {
             owned_doc = DocumentState {
                 uri: uri.to_owned(),
                 language_id: infer_language_from_uri(uri).to_owned(),
-                lines: indexed.lines.clone(),
+                lines: Arc::new(indexed.lines.clone()),
                 version: 0,
                 cursor,
                 diagnostics: Vec::new(),
@@ -399,6 +432,23 @@ impl WorkspaceContext {
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
         let removed_symbols = history.recent_removed_symbols(config.history_hunks);
+        let broken = Broken {
+            names: history.recent_removed_declarations(config.history_hunks),
+            breakages: history
+                .recent_hunks(config.history_hunks)
+                .into_iter()
+                .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
+                .flatten()
+                .collect(),
+        };
+        // Adding a parameter called `id` changes no name long enough to search for, but it does
+        // change every caller.
+        let signature_changed = history.recent_hunks(1).last().is_some_and(|hunk| {
+            // So does a new field, for everywhere a struct is built.
+            hunk.uri == doc.uri
+                && (hunk.new_lines.iter().any(|l| parse_declaration_name(l.trim()).is_some())
+                    || is_in_type_with_fields(&doc.lines, hunk.start_line))
+        });
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
 
@@ -409,6 +459,8 @@ impl WorkspaceContext {
             editable_end,
             &changed_symbols,
             &removed_symbols,
+            &broken,
+            signature_changed,
             &local_symbols,
             &imports,
             config,
@@ -443,8 +495,14 @@ impl WorkspaceContext {
             uri: doc.uri.clone(),
             language_id: doc.language_id.clone(),
             document_version: doc.version,
+            document: Arc::clone(&doc.lines),
             cursor: clamped_cursor,
             trigger,
+            last_edit: history.recent_hunks(1).last().filter(|h| h.uri == doc.uri).map(|h| LastEdit {
+                start_line: h.start_line,
+                old_lines: h.old_lines.clone(),
+                new_lines: h.new_lines.clone(),
+            }),
             cross_file_snippets,
             prefix_start_line: prefix_start,
             file_prefix,
@@ -455,6 +513,7 @@ impl WorkspaceContext {
             file_suffix,
             diagnostics,
             edit_trajectory: history.format_trajectory(config.history_hunks),
+            recent_edits: history.recent_hunks(config.history_hunks).into_iter().cloned().collect(),
             jump_candidates,
             changed_symbols,
             refactor_signals: history.format_refactor_signals(config.history_hunks),
@@ -472,12 +531,25 @@ impl WorkspaceContext {
         editable_end: usize,
         changed_symbols: &BTreeSet<String>,
         removed_symbols: &BTreeSet<String>,
+        broken: &Broken,
+        signature_changed: bool,
         local_symbols: &BTreeSet<String>,
         imports: &BTreeSet<String>,
         config: &ContextConfig,
     ) -> (Vec<ContextSnippet>, Vec<JumpCandidate>) {
         let mut raw_snippets: Vec<ContextSnippet> = Vec::new();
         let mut candidates: Vec<JumpCandidate> = Vec::new();
+
+        // An error counts as the user's own doing when it, or its line, names something they edited.
+        let enclosing_names = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
+        let is_broken_by_edit = |diag: &Diagnostic, line: Option<&String>| {
+            let mentions = |text: &str| {
+                first_matching_symbol(text, changed_symbols).is_some()
+                    || (!changed_symbols.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
+            };
+            diag.severity == DiagnosticSeverity::Error
+                && (mentions(&diag.message) || line.is_some_and(|l| mentions(l)))
+        };
 
         // 1. Same-file jump candidates outside the editable window.
         for diag in &active.diagnostics {
@@ -492,12 +564,14 @@ impl WorkspaceContext {
                         preview,
                     },
                     score,
+                    broken_by_edit: is_broken_by_edit(diag, active.lines.get(diag.range.start.line)),
                 });
             }
         }
-        if !changed_symbols.is_empty() {
+        if !changed_symbols.is_empty() || signature_changed || !broken.breakages.is_empty() {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
             let mut same_file_query = changed_symbols.clone();
+            same_file_query.extend(broken.breakages.iter().map(|b| b.name().to_owned()));
             for sym in &enclosing_symbols {
                 same_file_query.insert(sym.clone());
             }
@@ -522,6 +596,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score: base + proximity_bonus,
+                        broken_by_edit: broken.is_at(&sym, &active.lines, idx),
                     });
                 }
             }
@@ -544,6 +619,11 @@ impl WorkspaceContext {
         }
 
         // 3. Cross-file snippets & jump candidates across all other open buffers.
+        let mut wanted = changed_symbols.clone();
+        wanted.extend(broken.breakages.iter().map(|b| b.name().to_owned()));
+        if signature_changed {
+            wanted.extend(extract_enclosing_declaration_symbols(&active.lines, cursor.line));
+        }
         let mut open_uris: BTreeSet<String> = BTreeSet::new();
         open_uris.insert(active.uri.clone());
 
@@ -571,6 +651,7 @@ impl WorkspaceContext {
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
                     },
                     score,
+                    broken_by_edit: is_broken_by_edit(diag, other.lines.get(line)),
                 });
                 raw_snippets.push(make_window_snippet(
                     &other.uri,
@@ -584,7 +665,7 @@ impl WorkspaceContext {
 
             let mut matched_lines: BTreeMap<usize, (String, u32)> = BTreeMap::new();
             for (idx, line) in other.lines.iter().enumerate() {
-                if let Some(sym) = first_matching_symbol(line, changed_symbols) {
+                if let Some(sym) = first_matching_symbol(line, &wanted) {
                     let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
                     let score = 95 + import_boost + recency_boost + removed_boost;
                     matched_lines.entry(idx).or_insert((format!("uses changed symbol `{sym}`"), score));
@@ -596,6 +677,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score,
+                        broken_by_edit: broken.is_at(&sym, &other.lines, idx),
                     });
                 } else if import_boost > 0
                     && let Some(sym) = first_matching_symbol(line, local_symbols)
@@ -605,21 +687,27 @@ impl WorkspaceContext {
                 }
             }
 
-            let mut last_end = 0usize;
-            for (line_idx, (reason, score)) in matched_lines {
-                if line_idx < last_end {
-                    continue;
+            // One snippet for matches that are close together, up to a size.
+            let mut windows: Vec<(usize, usize, String, u32)> = Vec::new();
+            for (line, (reason, score)) in matched_lines {
+                match windows.last_mut() {
+                    Some((first, last, _, best)) if line <= *last + 8 && line - *first < 32 => {
+                        *last = line;
+                        *best = score.max(*best);
+                    }
+                    _ => windows.push((line, line, reason, score)),
                 }
-                let snip = make_window_snippet(&other.uri, &other.lines, line_idx, 4, reason, score);
-                last_end = snip.end_line + 1;
-                raw_snippets.push(snip);
+            }
+            for (first, last, reason, score) in windows {
+                let (center, radius) = (first.midpoint(last), (last - first).div_ceil(2) + 4);
+                raw_snippets.push(make_window_snippet(&other.uri, &other.lines, center, radius, reason, score));
             }
         }
 
         // 4. Unopened workspace files on disk via `WorkspaceIndex`!
-        if !changed_symbols.is_empty() && self.index.file_count() > 0 {
+        if (!wanted.is_empty() || signature_changed) && self.index.file_count() > 0 {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
-            let mut query_symbols = changed_symbols.clone();
+            let mut query_symbols = wanted.clone();
             for sym in &enclosing_symbols {
                 query_symbols.insert(sym.clone());
             }
@@ -645,6 +733,7 @@ impl WorkspaceContext {
                         preview: Some(line_text.trim().to_owned()),
                     },
                     score,
+                    broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
                 });
                 raw_snippets.push(make_window_snippet(
                     &hit.uri,
@@ -694,7 +783,17 @@ impl WorkspaceContext {
         }
         chosen.sort_by(|a, b| a.uri.cmp(&b.uri).then_with(|| a.start_line.cmp(&b.start_line)));
 
-        // Deduplicate & rank jump candidates.
+        // Deduplicate & rank jump candidates. The place that uses a name needs the follow-up, not
+        // the import of it, unless the name itself is gone.
+        for candidate in &mut candidates {
+            if candidate.broken_by_edit {
+                candidate.score += 30;
+            }
+            let preview = candidate.target.preview.as_deref().unwrap_or_default().trim_start();
+            if !candidate.broken_by_edit && ["import ", "use ", "from ", "#include"].iter().any(|s| preview.starts_with(s)) {
+                candidate.score = candidate.score.saturating_sub(40);
+            }
+        }
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.target.uri.cmp(&b.target.uri)));
         let mut deduped: Vec<JumpCandidate> = Vec::new();
         for cand in candidates {
@@ -794,7 +893,38 @@ fn extract_enclosing_declaration_symbols(lines: &[String], cursor_line: usize) -
     symbols
 }
 
-fn parse_declaration_name(trimmed: &str) -> Option<String> {
+/// Places that the user's own edits left broken.
+struct Broken {
+    /// Names that are gone. Every use of one is broken.
+    names: BTreeSet<String>,
+    breakages: Vec<Breakage>,
+}
+
+impl Broken {
+    fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {
+        self.names.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
+    }
+}
+
+/// The line that starts the declaration around `line`, if it isn't closed before that.
+pub(crate) fn enclosing_declaration(lines: &[String], line: usize) -> Option<&String> {
+    let above = &lines[..line.min(lines.len())];
+    above
+        .iter()
+        .rev()
+        .take(40)
+        .take_while(|l| !l.starts_with('}'))
+        .find(|l| parse_declaration_name(l.trim()).is_some())
+}
+
+/// Whether `line` is between the braces of a struct, enum, interface or object type.
+fn is_in_type_with_fields(lines: &[String], line: usize) -> bool {
+    enclosing_declaration(lines, line).is_some_and(|head| {
+        head.split_whitespace().any(|word| ["struct", "enum", "interface", "type"].contains(&word))
+    })
+}
+
+pub(crate) fn parse_declaration_name(trimmed: &str) -> Option<String> {
     let mut rest = trimmed;
     for prefix in [
         "export default ",

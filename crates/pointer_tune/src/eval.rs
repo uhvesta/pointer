@@ -53,7 +53,7 @@ fn new_eval_engine(backend: &Arc<dyn PredictionBackend>) -> PointerEngine {
     )
 }
 
-fn apply_text_edits(content: &str, edits: &[pointer_core::TextEdit]) -> String {
+pub(crate) fn apply_text_edits(content: &str, edits: &[pointer_core::TextEdit]) -> String {
     let mut lines: Vec<String> = content.split('\n').map(str::to_owned).collect();
     let mut sorted = edits.to_vec();
     sorted.sort_by(|a, b| {
@@ -511,13 +511,8 @@ pub fn replay_trajectories(
 
     for rec in records {
         let prompt = pointer_core::CompiledPrompt {
-            format: backend.prompt_format(),
             system: rec.system_prompt.clone(),
-            prompt: rec.user_prompt.clone(),
-            suffix: None,
-            speculative_draft: None,
-            stop: Vec::new(),
-            max_tokens: 512,
+            ..pointer_core::CompiledPrompt::new(backend.prompt_format(), rec.user_prompt.as_str(), 512)
         };
         let comp = backend.complete(&prompt)?;
         total_ms += comp.latency_ms;

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_tune::{
-    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset,
-    format_comparison_table, generate_recipe, load_trajectories, replay_trajectories,
+    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset, format_bench,
+    format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench,
 };
 
 fn main() -> Result<()> {
@@ -85,6 +85,41 @@ fn main() -> Result<()> {
             let report = evaluate_backend(reg.active())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        "bench" => {
+            let mut config_path: Option<PathBuf> = None;
+            let mut names: Vec<String> = Vec::new();
+            let (mut repeat, mut as_json, mut show) = (1, false, false);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--config" => config_path = args.next().map(PathBuf::from),
+                    "--backend" | "--backends" => {
+                        names.extend(args.next().unwrap_or_default().split(',').map(|n| n.trim().to_owned()));
+                    }
+                    "--repeat" => repeat = args.next().unwrap_or_default().parse()?,
+                    "--json" => as_json = true,
+                    "--show" => show = true,
+                    other => anyhow::bail!("unknown bench flag: {other}"),
+                }
+            }
+            let cfg = match config_path {
+                Some(p) => PointerConfig::load_from_path(&p)?,
+                None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
+            };
+            let mut registry = BackendRegistry::from_config(&cfg)?;
+            if names.is_empty() {
+                names.push(registry.active_name().to_owned());
+            }
+            let mut reports = Vec::new();
+            for name in names {
+                eprintln!("running {name} ...");
+                reports.push(run_bench(&registry.switch(&name)?, repeat)?);
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                print!("{}", format_bench(&reports, show));
+            }
+        }
         "compare" => {
             let mut config_path: Option<PathBuf> = None;
             let mut backends_arg: Option<String> = None;
@@ -155,7 +190,8 @@ fn print_help() {
          Subcommands:\n\
          \x20 export  --input <trajectories.jsonl> --output <out.jsonl> [--format sft-chatml|dpo|nep-tokens|zeta] [--keep-ratio 0.2]\n\
          \x20 recipe  --target unsloth-sft|unsloth-dpo|mlx-lora|ollama-modelfile [--base-model MODEL] [--dataset PATH] [--out-dir DIR]\n\
-         \x20 eval    [--config PATH] [--backend NAME]\n\
+         \x20 bench   [--config PATH] [--backends a,b] [--repeat N] [--show] [--json]   accuracy and speed on realistic edits\n\
+         \x20 eval    [--config PATH] [--backend NAME]   the 12 cases that the simulators also know\n\
          \x20 compare [--config PATH] [--backends a,b] [--json]\n\
          \x20 replay  --trajectories <path.jsonl> [--config PATH] [--backend NAME]",
         env!("CARGO_PKG_VERSION")

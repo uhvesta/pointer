@@ -1,14 +1,14 @@
 //! `pointerd`: Editor-agnostic Next Edit Prediction daemon.
 //!
 //! Usage:
-//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor]
+//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --init | --trust]
 
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use pointer_backends::PointerConfig;
+use pointer_backends::{PointerConfig, ProjectConfig};
 use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor};
 use pointer_daemon::protocol::{DaemonState, serve_connection};
 
@@ -19,6 +19,7 @@ fn main() -> Result<()> {
     let mut socket_path: Option<PathBuf> = None;
     let mut doctor_mode = false;
     let mut init_mode = false;
+    let mut trust_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -28,9 +29,10 @@ fn main() -> Result<()> {
             "--stdio" => {}
             "--doctor" => doctor_mode = true,
             "--init" => init_mode = true,
+            "--trust" => trust_mode = true,
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --init]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --init | --trust]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -39,7 +41,19 @@ fn main() -> Result<()> {
         }
     }
 
+    if trust_mode {
+        let project = ProjectConfig::read(&std::env::current_dir()?)?;
+        let project = project.ok_or_else(|| anyhow::anyhow!("there is no .pointer.json here"))?;
+        project.trust()?;
+        println!("From now on, pointer follows {}. It may:", project.path.display());
+        for effect in project.effects() {
+            println!("  {effect}");
+        }
+        return Ok(());
+    }
+
     if init_mode {
+        let is_for_project = config_path.is_none();
         let out_path = config_path.unwrap_or_else(|| PathBuf::from(".pointer.json"));
         let (cfg, summary) = generate_init_config();
         if let Some(parent) = out_path.parent()
@@ -49,6 +63,9 @@ fn main() -> Result<()> {
         }
         std::fs::write(&out_path, serde_json::to_string_pretty(&cfg)?)?;
         println!("Wrote {}\n{summary}\n", out_path.display());
+        if is_for_project && let Some(project) = ProjectConfig::read(&std::env::current_dir()?)? {
+            project.trust()?;
+        }
         let report = run_doctor(&cfg, &cfg.active_backend);
         print!("{}", format_doctor_table(&report));
         return Ok(());

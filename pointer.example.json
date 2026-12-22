@@ -1,68 +1,87 @@
 {
-  "active_backend": "copilot-sdk",
+  "active_backend": "resilient-auto",
   "backends": [
     {
-      "type": "copilot_sdk",
-      "name": "copilot-sdk",
-      "runtime": "node",
-      "bridge_script": "tools/copilot-bridge/index.mjs",
-      "model": "gpt-4.1",
-      "prompt_format": "structured_json"
-    },
-    {
-      "type": "gemini",
-      "name": "gemini-flash",
-      "base_url": "https://generativelanguage.googleapis.com/v1beta",
-      "model": "gemini-2.5-flash",
-      "api_key_env": "GEMINI_API_KEY",
-      "prompt_format": "structured_json",
-      "thinking_budget": 0,
-      "temperature": 0.0,
-      "timeout_ms": 12000
+      "type": "open_ai_compat",
+      "name": "zeta",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "model": "zed-industries/zeta-2.1",
+      "prompt_format": "zeta2_1",
+      "timeout_ms": 5000
     },
     {
       "type": "anthropic",
-      "name": "claude-sonnet",
-      "base_url": "https://api.anthropic.com/v1",
-      "model": "claude-sonnet-4-20250514",
+      "name": "claude-haiku",
+      "model": "claude-haiku-5-5",
       "api_key_env": "ANTHROPIC_API_KEY",
-      "prompt_format": "structured_json",
-      "prompt_caching": true,
-      "temperature": 0.0,
-      "timeout_ms": 12000
+      "prompt_format": "edit_span"
     },
     {
       "type": "open_ai_compat",
       "name": "openai",
       "base_url": "https://api.openai.com/v1",
-      "model": "gpt-4.1-mini",
+      "model": "gpt-6-luna",
       "api_key_env": "OPENAI_API_KEY",
-      "prompt_format": "structured_json",
-      "speculative_edits": true,
-      "reasoning_effort": "minimal",
-      "prompt_cache_key": "pointer-openai",
-      "timeout_ms": 12000,
-      "temperature": 0.0
+      "prompt_format": "edit_span",
+      "reasoning_effort": "none",
+      "prompt_cache_key": "pointer-openai"
+    },
+    {
+      "type": "gemini",
+      "name": "gemini-flash",
+      "model": "gemini-3.5-flash-lite",
+      "api_key_env": "GEMINI_API_KEY",
+      "prompt_format": "edit_span"
+    },
+    {
+      "type": "anthropic",
+      "name": "claude-sonnet",
+      "model": "claude-sonnet-5-6",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "prompt_format": "edit_span"
+    },
+    {
+      "type": "copilot_sdk",
+      "name": "copilot-sdk",
+      "runtime": "node",
+      "bridge_script": "tools/copilot-bridge/index.mjs",
+      "model": "gpt-6-luna",
+      "prompt_format": "edit_span"
     },
     {
       "type": "ollama",
       "name": "ollama-qwen",
       "base_url": "http://127.0.0.1:11434",
       "model": "qwen2.5-coder:7b",
-      "prompt_format": "edit_region",
-      "keep_alive": "10m",
-      "timeout_ms": 15000
+      "prompt_format": "fim",
+      "keep_alive": "10m"
     },
     {
       "type": "open_ai_compat",
       "name": "llamacpp",
       "base_url": "http://127.0.0.1:8080/v1",
       "model": "local-model",
-      "prompt_format": "edit_region",
-      "speculative_edits": true,
-      "prompt_cache_key": "pointer-local",
-      "timeout_ms": 10000,
-      "temperature": 0.0
+      "prompt_format": "edit_span",
+      "prompt_cache_key": "pointer-local"
+    },
+    {
+      "type": "fallback",
+      "name": "resilient-auto",
+      "backends": [
+        "zeta",
+        "claude-haiku",
+        "openai",
+        "gemini-flash"
+      ],
+      "failure_threshold": 3,
+      "cooldown_secs": 30
+    },
+    {
+      "type": "router",
+      "name": "smart-router",
+      "fast": "zeta",
+      "deep": "claude-sonnet",
+      "complexity_chars": 4000
     },
     {
       "type": "dual_stage",
@@ -71,24 +90,12 @@
       "editor": "copilot-sdk"
     },
     {
-      "type": "fallback",
-      "name": "resilient-auto",
-      "backends": ["copilot-sdk", "gemini-flash", "openai", "ollama-qwen"],
-      "failure_threshold": 3,
-      "cooldown_secs": 30
-    },
-    {
-      "type": "router",
-      "name": "smart-router",
-      "fast": "gemini-flash",
-      "deep": "copilot-sdk",
-      "complexity_chars": 4000
-    },
-    {
       "type": "command",
       "name": "custom-script",
       "program": "python3",
-      "args": ["scripts/my_backend.py"],
+      "args": [
+        "scripts/my_backend.py"
+      ],
       "prompt_format": "structured_json"
     }
   ]

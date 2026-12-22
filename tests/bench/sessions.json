@@ -1,0 +1,87 @@
+[
+  {
+    "path": "src/cart.ts",
+    "language": "typescript",
+    "file": "import { Product, Coupon } from \"./types\";\n\nexport interface CartLine {\n  product: Product;\n  quantity: number;\n}\n\nexport class Cart {\n  private lines: CartLine[] = [];\n  private coupon: Coupon | null = null;\n\n  add(product: Product, quantity = 1) {\n    const existing = this.lines.find((line) => line.product.id === product.id);\n    if (existing) {\n      existing.quantity += quantity;\n    } else {\n      this.lines.push({ product, quantity });\n    }\n  }\n\n$HERE$\n  clear() {\n    this.lines = [];\n    this.coupon = null;\n  }\n}\n",
+    "type": [
+      "  subtotal(): number {",
+      "    return this.lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);",
+      "  }",
+      "",
+      "  total(): number {",
+      "    const subtotal = this.subtotal();",
+      "    if (!this.coupon) return subtotal;",
+      "    return Math.max(0, subtotal - this.coupon.amount);",
+      "  }",
+      ""
+    ]
+  },
+  {
+    "path": "app/users.py",
+    "language": "python",
+    "file": "from dataclasses import dataclass\nfrom datetime import datetime, timedelta\n\nfrom app.db import Session\nfrom app.models import User\n\n\n@dataclass\nclass UserFilter:\n    active_only: bool = True\n    created_after: datetime | None = None\n\n\ndef count_users(session: Session) -> int:\n    return session.query(User).count()\n\n\n$HERE$\n\ndef delete_user(session: Session, user_id: int) -> None:\n    session.query(User).filter(User.id == user_id).delete()\n    session.commit()\n",
+    "type": [
+      "def list_users(session: Session, filters: UserFilter) -> list[User]:",
+      "    query = session.query(User)",
+      "    if filters.active_only:",
+      "        query = query.filter(User.active.is_(True))",
+      "    if filters.created_after is not None:",
+      "        query = query.filter(User.created_at >= filters.created_after)",
+      "    return query.order_by(User.created_at.desc()).all()",
+      ""
+    ]
+  },
+  {
+    "path": "src/config.rs",
+    "language": "rust",
+    "file": "use std::collections::HashMap;\nuse std::path::{Path, PathBuf};\n\nuse anyhow::{Context, Result};\nuse serde::Deserialize;\n\n#[derive(Debug, Deserialize)]\npub struct Config {\n    pub root: PathBuf,\n    pub port: u16,\n    pub env: HashMap<String, String>,\n}\n\nimpl Config {\n$HERE$\n    pub fn address(&self) -> String {\n        format!(\"127.0.0.1:{}\", self.port)\n    }\n}\n",
+    "type": [
+      "    pub fn load(path: &Path) -> Result<Self> {",
+      "        let raw = std::fs::read_to_string(path)",
+      "            .with_context(|| format!(\"failed to read {}\", path.display()))?;",
+      "        let mut config: Self = toml::from_str(&raw).context(\"invalid config\")?;",
+      "        if config.root.is_relative() {",
+      "            config.root = path.parent().unwrap_or(Path::new(\".\")).join(&config.root);",
+      "        }",
+      "        Ok(config)",
+      "    }",
+      ""
+    ]
+  },
+  {
+    "path": "internal/store/store.go",
+    "language": "go",
+    "file": "package store\n\nimport (\n\t\"context\"\n\t\"database/sql\"\n\t\"errors\"\n\t\"fmt\"\n)\n\nvar ErrNotFound = errors.New(\"not found\")\n\ntype Order struct {\n\tID     string\n\tStatus string\n\tTotal  int64\n}\n\ntype Store struct {\n\tdb *sql.DB\n}\n\nfunc New(db *sql.DB) *Store {\n\treturn &Store{db: db}\n}\n\n$HERE$\nfunc (s *Store) Close() error {\n\treturn s.db.Close()\n}\n",
+    "type": [
+      "func (s *Store) Order(ctx context.Context, id string) (*Order, error) {",
+      "\trow := s.db.QueryRowContext(ctx, \"SELECT id, status, total FROM orders WHERE id = $1\", id)",
+      "\tvar order Order",
+      "\tif err := row.Scan(&order.ID, &order.Status, &order.Total); err != nil {",
+      "\t\tif errors.Is(err, sql.ErrNoRows) {",
+      "\t\t\treturn nil, ErrNotFound",
+      "\t\t}",
+      "\t\treturn nil, fmt.Errorf(\"load order %s: %w\", id, err)",
+      "\t}",
+      "\treturn &order, nil",
+      "}",
+      ""
+    ]
+  },
+  {
+    "path": "components/SearchBox.tsx",
+    "language": "typescriptreact",
+    "file": "import { useEffect, useState } from \"react\";\nimport { useDebounce } from \"../hooks/useDebounce\";\nimport { searchProducts } from \"../api/search\";\nimport type { Product } from \"../types\";\n\ninterface Props {\n  onSelect: (product: Product) => void;\n}\n\nexport function SearchBox({ onSelect }: Props) {\n  const [query, setQuery] = useState(\"\");\n  const [results, setResults] = useState<Product[]>([]);\n  const debouncedQuery = useDebounce(query, 200);\n\n$HERE$\n  return (\n    <div className=\"search\">\n      <input value={query} onChange={(event) => setQuery(event.target.value)} />\n    </div>\n  );\n}\n",
+    "type": [
+      "  useEffect(() => {",
+      "    if (!debouncedQuery.trim()) {",
+      "      setResults([]);",
+      "      return;",
+      "    }",
+      "    const controller = new AbortController();",
+      "    searchProducts(debouncedQuery, { signal: controller.signal }).then(setResults);",
+      "    return () => controller.abort();",
+      "  }, [debouncedQuery]);",
+      ""
+    ]
+  }
+]

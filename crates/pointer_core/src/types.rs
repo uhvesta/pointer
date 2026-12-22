@@ -53,6 +53,10 @@ impl TextEdit {
     pub fn is_pure_insertion(&self) -> bool {
         self.range.is_empty() && !self.new_text.is_empty()
     }
+
+    pub fn is_noop(&self) -> bool {
+        self.range.is_empty() && self.new_text.is_empty()
+    }
 }
 
 /// Diagnostic severity aligned with LSP.
@@ -156,6 +160,12 @@ pub enum PromptFormat {
     StructuredJson,
     /// Classic Fill-in-the-Middle (FIM) for completion models (Codestral, Qwen-Coder-Base, StarCoder).
     Fim,
+    /// Reply with only the changed lines between numbered markers. Best for general chat models:
+    /// a few dozen output tokens instead of the whole region.
+    EditSpan,
+    /// The raw prompt that Zed's Zeta 2.1 was trained on. Needs a text-completion endpoint.
+    #[serde(rename = "zeta2_1")]
+    Zeta2_1,
 }
 
 /// A compiled prompt ready to be sent to any `PredictionBackend`.
@@ -177,6 +187,29 @@ pub struct CompiledPrompt {
     pub stop: Vec<String>,
     /// Maximum output tokens to request.
     pub max_tokens: u32,
+    /// The same request in the other formats that the backend asked for (`PredictionBackend::formats`).
+    #[serde(skip)]
+    pub alternates: Vec<CompiledPrompt>,
+}
+
+impl CompiledPrompt {
+    pub fn new(format: PromptFormat, prompt: impl Into<String>, max_tokens: u32) -> Self {
+        Self {
+            format,
+            system: String::new(),
+            prompt: prompt.into(),
+            suffix: None,
+            speculative_draft: None,
+            stop: Vec::new(),
+            max_tokens,
+            alternates: Vec::new(),
+        }
+    }
+
+    /// This request written in `format`, or as it is when it wasn't compiled for that format.
+    pub fn in_format(&self, format: PromptFormat) -> &Self {
+        self.alternates.iter().find(|p| p.format == format).filter(|_| self.format != format).unwrap_or(self)
+    }
 }
 
 /// Raw text completion returned by a backend before diff extraction & calibration.
@@ -185,4 +218,16 @@ pub struct BackendCompletion {
     pub text: String,
     pub backend_name: String,
     pub latency_ms: u64,
+    /// The model hit its output limit, so `text` may stop mid-edit.
+    #[serde(default)]
+    pub truncated: bool,
+    /// The format of `text`, when it isn't the one that the backend names in `prompt_format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<PromptFormat>,
+}
+
+impl BackendCompletion {
+    pub fn new(text: impl Into<String>, backend_name: impl Into<String>, latency_ms: u64) -> Self {
+        Self { text: text.into(), backend_name: backend_name.into(), latency_ms, truncated: false, format: None }
+    }
 }
