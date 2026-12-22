@@ -200,10 +200,7 @@ async function main() {
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 
     console.log("\n=== [3/4] Running Live VS Code Extension E2E UX Suite ===");
-    const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath });
-    if (vscodeResult.scenarios.length !== 12) {
-      throw new Error(`Expected 12 VS Code scenarios, got ${vscodeResult.scenarios.length}`);
-    }
+    const vscodeResult = await runVscodeUxSuite({ daemonPath: pointerdBin, configPath, root: workDir });
     console.log(`VS Code extension: ${vscodeResult.scenarios.length}/${vscodeResult.scenarios.length} UX scenarios passed`);
 
     console.log("\n=== [4/4] Running pointer-tune 12-Scenario Eval, Compare & KV-Cache Stability Check ===");

@@ -174,6 +174,8 @@ pub struct PointerEngine {
     next_prediction_id: u64,
     request_epoch: u64,
     /// Shown predictions still waiting for the user's verdict, newest last.
+    /// The line and text version where the user last dismissed a suggestion.
+    dismissed_at: Option<(DocumentUri, u64, usize)>,
     pending_trajectories: VecDeque<(String, PendingTrajectory)>,
     trajectories: Vec<TrajectoryRecord>,
     total_predictions: u64,
@@ -199,6 +201,7 @@ impl PointerEngine {
             backend,
             next_prediction_id: 1,
             request_epoch: 0,
+            dismissed_at: None,
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
             total_predictions: 0,
@@ -365,6 +368,7 @@ impl PointerEngine {
         self.calibrator.record_feedback(prediction_id, outcome);
 
         let waiting = self.pending_trajectories.iter().position(|(id, _)| id == prediction_id);
+        let asked_in = waiting.map(|i| self.pending_trajectories[i].1.uri.clone());
         if outcome != FeedbackOutcome::PartialAccepted
             && let Some((pid, pending)) = waiting.and_then(|i| self.pending_trajectories.remove(i))
         {
@@ -399,6 +403,7 @@ impl PointerEngine {
                 self.cache.set_pending_jump(next_jump);
             }
             FeedbackOutcome::Rejected => {
+                self.dismissed_at = asked_in.and_then(|uri| self.place(&uri));
                 self.cache.reject(prediction_id);
                 self.cache.set_pending_jump(None);
             }
@@ -406,6 +411,12 @@ impl PointerEngine {
             FeedbackOutcome::Ignored => self.cache.hide(prediction_id),
             FeedbackOutcome::PartialAccepted => {}
         }
+    }
+
+    /// Where the cursor is in `uri`, and in which version of the text.
+    fn place(&self, uri: &str) -> Option<(DocumentUri, u64, usize)> {
+        let document = self.workspace.document(uri)?;
+        Some((uri.to_owned(), document.version, document.cursor.line))
     }
 
     /// Prepare a background prefetch for the active prediction's `next_jump` target
@@ -472,6 +483,13 @@ impl PointerEngine {
     pub fn try_fast_predict(&mut self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<Prediction> {
         self.total_predictions += 1;
         let doc_version = self.workspace.document(uri).map_or(0, |d| d.version);
+
+        // After a dismissal, stay quiet on that line until something changes.
+        if trigger == TriggerKind::Automatic
+            && self.dismissed_at.as_ref() == Some(&(uri.to_owned(), doc_version, cursor.line))
+        {
+            return Some(self.keep_prediction(doc_version, 0));
+        }
 
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
         if matches!(trigger, TriggerKind::AfterAccept)
@@ -871,6 +889,10 @@ mod tests {
         engine.record_feedback(&first.id, FeedbackOutcome::Rejected);
         let again = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
         assert_eq!(again.action, PredictionAction::Keep);
+        engine.did_change("a.rs", "let total = c ", 2);
+        engine.did_change("a.rs", "let total = c", 3);
+        let still = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        assert_eq!(still.action, PredictionAction::Keep, "the same suggestion came back");
         let asked = engine.predict("a.rs", at, TriggerKind::Explicit).unwrap();
         assert_eq!(inserted(&asked), Some("ompute(items);"));
     }

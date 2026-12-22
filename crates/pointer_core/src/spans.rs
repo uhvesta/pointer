@@ -135,14 +135,31 @@ pub fn apply_replace(
     bounds: &[usize],
     first: usize,
     last: usize,
-    replacement: Vec<String>,
+    mut replacement: Vec<String>,
 ) -> Option<Vec<String>> {
     let start = *bounds.get(first.checked_sub(1)?)?;
     let end = *bounds.get(last.checked_sub(1)?)?;
+    if replacement.len() > end.saturating_sub(start) {
+        drop_overlap(&region[..start], &mut replacement, &region[end..]);
+    }
     let mut out = region[..start].to_vec();
     out.extend(replacement);
     out.extend_from_slice(&region[end..]);
     Some(out)
+}
+
+/// Models like to go on past the block they name, or to start before it, and copy lines that are
+/// already there. Take such copies off both ends, so that they don't end up in the file twice.
+fn drop_overlap(before: &[String], lines: &mut Vec<String>, after: &[String]) {
+    let is_code = |lines: &[String]| lines.iter().any(|line| !line.trim().is_empty());
+    let below = (1..=lines.len().min(after.len()))
+        .rev()
+        .find(|&n| lines[lines.len() - n..] == after[..n] && is_code(&after[..n]));
+    lines.truncate(lines.len() - below.unwrap_or(0));
+    let above = (1..=lines.len().min(before.len()))
+        .rev()
+        .find(|&n| lines[..n] == before[before.len() - n..] && is_code(&lines[..n]));
+    lines.drain(..above.unwrap_or(0));
 }
 
 struct Tag {
@@ -176,6 +193,20 @@ mod tests {
 
     fn numbered(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("line {i}")).collect()
+    }
+
+    #[test]
+    fn lines_copied_from_outside_the_block_are_not_written_twice() {
+        let lines = |text: &str| text.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        let region = lines("fn f() {\n    g(\n}\n\nfn h() {}");
+        let bounds = fine_bounds(&region, 1);
+        let apply = |reply: &str| apply_replace(&region, &bounds, 2, 3, lines(reply)).unwrap().join("\n");
+        let fixed = "fn f() {\n    g(1);\n}\n\nfn h() {}";
+        assert_eq!(apply("    g(1);"), fixed);
+        assert_eq!(apply("    g(1);\n}"), fixed);
+        assert_eq!(apply("fn f() {\n    g(1);\n}\n"), fixed);
+        // A brace of its own, further in, is new code.
+        assert_eq!(apply("    g(1, || {\n    });"), "fn f() {\n    g(1, || {\n    });\n}\n\nfn h() {}");
     }
 
     #[test]

@@ -9,7 +9,9 @@ local config = {
   backend = nil,
   config_path = nil,
   calibrator_path = nil,
-  debounce_ms = 90,
+  -- Ask the model only once no key came for this long. Suggestions that need no model, because
+  -- they still fit what you typed, show up at once.
+  debounce_ms = 30,
   auto_trigger = true,
   respect_pum = true,
   keymaps = {
@@ -26,7 +28,10 @@ local active_backend_name = "pointer"
 local available_backends = {}
 local active_prediction = nil
 local active_bufnr = nil
-local debounce_timer = nil
+-- Set while the buffer has changed and no answer for the new text has come. What is on screen then
+-- was made for other text, so <Tab> must not apply it.
+local outdated = false
+local tidy_timer = nil
 local applying_edit = false
 local buf_versions = {}
 local last_synced_tick = {}
@@ -82,6 +87,7 @@ local function sync_diagnostics(bufnr)
 end
 
 local function clear_active(outcome)
+  outdated = false
   if active_prediction and active_prediction.id and outcome then
     rpc.notify("pointer/feedback", { id = active_prediction.id, outcome = outcome })
   end
@@ -120,10 +126,11 @@ function M.trigger(kind)
     uri = uri,
     position = pos,
     trigger = kind or "automatic",
+    debounce_ms = config.debounce_ms,
   }, function(err, pred)
-    if in_flight_req_id == my_id then
-      in_flight_req_id = nil
-    end
+    -- A newer request, or a cancel, means that nobody waits for this answer.
+    if in_flight_req_id ~= my_id then return end
+    in_flight_req_id = nil
     if err or type(pred) ~= "table" or type(pred.action) ~= "table" then return end
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
     if bufnr ~= vim.api.nvim_get_current_buf() then return end
@@ -132,6 +139,7 @@ function M.trigger(kind)
     if not pred.from_cache and (pred.document_version or 0) > 0 and pred.document_version < cur_ver then
       return
     end
+    outdated = false
     if pred.action.kind == "keep" then
       active_prediction = nil
       ui.clear(bufnr)
@@ -144,20 +152,22 @@ function M.trigger(kind)
   in_flight_req_id = my_id
 end
 
-local function schedule_trigger()
-  if not enabled or not config.auto_trigger then return end
-  if debounce_timer then
-    debounce_timer:stop()
-  else
-    debounce_timer = (vim.uv or vim.loop).new_timer()
-  end
-  debounce_timer:start(config.debounce_ms, 0, vim.schedule_wrap(function()
-    M.trigger("automatic")
+-- Leave the ghost text up for a moment after a key, so that it doesn't flicker when it still fits.
+local function mark_outdated(bufnr)
+  if not active_prediction then return end
+  outdated = true
+  tidy_timer = tidy_timer or (vim.uv or vim.loop).new_timer()
+  tidy_timer:stop()
+  tidy_timer:start(50, 0, vim.schedule_wrap(function()
+    if not outdated then return end
+    outdated = false
+    active_prediction = nil
+    ui.clear(bufnr)
   end))
 end
 
 function M.has_prediction()
-  return active_prediction ~= nil and active_prediction.action ~= nil and active_prediction.action.kind ~= "keep"
+  return not outdated and active_prediction ~= nil and active_prediction.action ~= nil and active_prediction.action.kind ~= "keep"
 end
 
 local function apply_edits_utf8(bufnr, edits)
@@ -427,8 +437,11 @@ function M.setup(opts)
       if active_bufnr and active_bufnr ~= ev.buf then
         clear_active("ignored")
       end
-      buf_versions[ev.buf] = buf_versions[ev.buf] or 1
-      last_synced_tick[ev.buf] = vim.api.nvim_buf_get_changedtick(ev.buf)
+      -- Opening it again would make the daemon forget where the cursor and the errors are.
+      local tick = vim.api.nvim_buf_get_changedtick(ev.buf)
+      if buf_versions[ev.buf] and last_synced_tick[ev.buf] == tick then return end
+      buf_versions[ev.buf] = (buf_versions[ev.buf] or 0) + 1
+      last_synced_tick[ev.buf] = tick
       rpc.notify("pointer/didOpen", {
         uri = buf_uri(ev.buf),
         language_id = vim.bo[ev.buf].filetype or "plaintext",
@@ -458,7 +471,10 @@ function M.setup(opts)
         cursor = cursor_pos(ev.buf),
       })
       if not applying_edit then
-        schedule_trigger()
+        mark_outdated(ev.buf)
+        if config.auto_trigger then
+          M.trigger("automatic")
+        end
       end
     end,
   })
