@@ -49,8 +49,9 @@ To infer developer intent across a file and across files without a proprietary c
 3. **Imported Unopened Module Outlines & $O(k)$ Incremental Re-indexing**: `WorkspaceIndex` tracks per-file symbol lists for $O(\text{file symbols})$ eviction on save (`pointer/didSave`) and injects compact outlines of unopened modules directly imported by the active file.
 4. **Uncommitted `git diff` Session Seeding**: Refreshed on workspace index and save, placed at the top of the stable prefix so KV-cache reuse stays high across keystrokes.
 5. **Yank / Clipboard Intent (`pointer/didYank`)**: Recent yanks (`TextYankPost` in Neovim) are surfaced inside `### Recent Yank / Clipboard` so struct-to-DTO and copy-adapt edits are inferred naturally.
-6. **Diagnostic-Driven Intent**: Active LSP/compiler diagnostics (type errors, missing fields, arity mismatches, undefined identifiers) in both the active file and other open files are included and scored as high-priority jump targets.
-7. **16-Line Block-Quantized KV-Cache Layout**: Editable bounds snap to 16-line blocks and `prefix_start` snaps down to 32-line boundaries. Context sections are ordered strictly **stable → volatile**, splitting at `\n### Session Signals\n` (used by Anthropic ephemeral prompt caching):
+6. **Breakage without a language server** (`breakage`): An edit to a parameter list or a struct is compared with its calls and values, and the ones that no longer match become jump targets. This is how small models without a notion of jumps, such as Zeta, still get Tab-Tab-Tab chains.
+7. **Diagnostic-Driven Intent**: Active LSP/compiler diagnostics (type errors, missing fields, arity mismatches, undefined identifiers) in both the active file and other open files are included and scored as high-priority jump targets.
+8. **16-Line Block-Quantized KV-Cache Layout**: Editable bounds snap to 16-line blocks and `prefix_start` snaps down to 32-line boundaries. Context sections are ordered strictly **stable → volatile**, splitting at `\n### Session Signals\n` (used by Anthropic ephemeral prompt caching):
    1. System instructions / task schema
    2. Uncommitted `git diff` + stable cross-file excerpts & imported outlines (sorted deterministically by `(uri, start_line)`)
    3. Active file header (no volatile line numbers) + read-only prefix & suffix
@@ -59,14 +60,21 @@ To infer developer intent across a file and across files without a proprietary c
 
 ### 2.3 Guardrails, Speculative Prefix Reuse, Post-Hoc Rebasing & SSE Cancellation (`pointer_core::prompt`, `speculative`, `engine`)
 - **Balanced JSON, Suffix Dedup & Truncation Guard**: Uses a brace-balanced, string-aware JSON extractor (ignoring trailing prose containing `{}`), strips duplicate closing delimiters (`strip_overlapping_suffix` preventing `foo(x))`), rejects suspicious automatic region truncations, and validates/clamps jump targets against known workspace files.
-- **Post-Hoc In-Flight Rebasing**: Predictions execute in 3 stages (`try_fast_predict` → lock-free `PreparedPrediction::execute_cancellable()` → `finalize_prediction`). If the user kept typing at 120+ WPM while an LLM call was in flight, pure single- or multi-line insertions are rebased onto the latest buffer/cursor position, while stale incompatible replacements are cleanly suppressed.
-- **Cooperative SSE Cancellation & Pre-Warmed Clean Sessions**: Streaming OpenAI-compatible backends abort immediately on `$/cancelRequest` or stop-sequence hit. The Copilot SDK bridge (`tools/copilot-bridge/index.mjs`) pre-warms clean single-turn sessions with `availableTools: []` and supports `{cancel: id}` aborts.
+- **Late replies are fitted, not thrown away** (`rebase`, `dispatch` in `pointer_daemon`): A key comes every 100 to 200 ms and a model takes longer, so a reply is nearly always for older text. The daemon lets the oldest and the newest model request run; the first reply with something that still fits the current text answers the editor's newest request. "Fits" means that what was typed since is the start of what was suggested, allowing for brackets the editor closed by itself and for changes elsewhere in the file.
+- **Cancellation**: `$/cancelRequest` is answered at once. The model request outlives it by 120 ms, because editors cancel on every key just before they ask again, and is then stopped. Every HTTP backend streams, so stopping closes the connection.
+- **Noise filter** (`noise`): Blank-line changes, undoing the user's last edit, copies of a neighbouring line, and a suggestion they dismissed on that line are never shown unasked.
 - **Zero-Latency Forward Stability & Auto-Prefetch**: Typing ahead against a cached prediction advances locally in 0 ms. Whenever `pointerd`'s worker thread is idle, it speculatively prefetches the active `next_jump` target (including unopened disk files via `WorkspaceIndex`), turning `Tab → Tab → Tab` jumps into instant 0 ms hits.
 
 ### 2.4 Per-Language & Per-Backend Online Adaptive Confidence Gate (`pointer_core::calibration`)
 - Extracts a compact feature vector $x \in \mathbb{R}^{8}$ per candidate prediction (trigger kind, edit size, diagnostics proximity, history, cross-file context, jump vs. inline edit, end-of-line position, recent accept rate EMA).
 - Combines global weights with adaptive **per-language** and **per-backend** biases: $p = \sigma(w^\top x + b + b_{\text{lang}} + b_{\text{backend}})$.
 - Enforces a **3-rejection cooldown** (temporarily raising the automatic threshold by `+0.15`, bypassed on explicit trigger), distinguishes explicit `Rejected` from `Ignored`, and auto-saves weights periodically (every 25 feedback events) and on shutdown.
+
+### 2.5 Prompt Formats (`pointer_core::prompt`, `spans`)
+What a model writes is most of the wait, so the default formats ask for the changed lines only. The editable region is cut into numbered blocks, and the reply names the span it replaces: `<|marker_4|>`, the new lines, `<|marker_5|>`. Repeating one tag means "no edit". A reply without its closing tag was cut off and is dropped, so it can't be read as a deletion.
+- **`edit_span`** (chat models): every line near the cursor is a block of its own, and other places in the project are listed as `<|jump_1|>` for the model to pick.
+- **`zeta2_1`**: the exact layout that [Zeta 2.1](https://zed.dev/blog/zeta2-1) was trained on, with blocks of 6 to 16 lines, sent raw to a completion endpoint.
+- `edit_region` and `structured_json` rewrite the whole region, and stay for configs and fine-tuned models that use them.
 
 ---
 
@@ -85,7 +93,7 @@ To infer developer intent across a file and across files without a proprietary c
                 ▼                                   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                     pointerd (crates/pointer_daemon)                    │
-│  • Single-flight latest-wins async worker (lock-free SSE cancellation)  │
+│  • Oldest + newest model request in flight, first fitting reply wins    │
 │  • $/cancelRequest, didSave, didYank, telemetry, doctor, --init         │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │
@@ -94,7 +102,7 @@ To infer developer intent across a file and across files without a proprietary c
 │                        pointer_core (Rust crate)                        │
 │  • EditHistory (Alg 1: Incremental Diff + Instant Merge + Renames)      │
 │  • WorkspaceIndex + ContextEngine (O(k) save, outlines, git diff, yank) │
-│  • PromptCompiler (balanced JSON, suffix dedup, truncation guard)       │
+│  • PromptCompiler (changed-lines formats, dedup, noise filter)          │
 │  • SpeculativeCache (LCS multi-hunk, rebasing, partial accept, prefetch)│
 │  • OnlineCalibrator (per-lang/backend biases + rejection cooldown)      │
 └───────────────────────────────────┬─────────────────────────────────────┘
@@ -105,7 +113,7 @@ To infer developer intent across a file and across files without a proprietary c
 │  • FallbackBackend (circuit breaker + cooldown) / RouterBackend         │
 │  • CopilotSdkBackend (pre-warmed single-turn tools/copilot-bridge)      │
 │  • GeminiBackend / AnthropicBackend (ephemeral cache split)             │
-│  • OpenAiCompatBackend (Speculative Edits + SSE streaming cancel)       │
+│  • OpenAiCompatBackend (chat, raw prompts for Zeta, fill-in-the-middle) │
 │  • OllamaBackend / DualStageBackend / CommandBackend / MockBackend      │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -117,8 +125,9 @@ To infer developer intent across a file and across files without a proprietary c
 - `crates/pointer_core` — Core NEP algorithms, guardrails, telemetry, zero UI dependencies.
 - `crates/pointer_backends` — Pluggable backend trait, registry, SSE streaming, circuit-breaker `FallbackBackend`, `RouterBackend`, and providers.
 - `crates/pointer_daemon` — `pointerd` async JSON-RPC 2.0 daemon (stdio + Unix socket), `--doctor`, and `--init`.
-- `crates/pointer_tune` — `pointer-tune` CLI for SFT/DPO/NEP/Zeta export, LoRA/MLX/Ollama recipes, 12-scenario `eval`, `compare`, and `replay`.
+- `crates/pointer_tune` — `pointer-tune` CLI for SFT/DPO/NEP/Zeta export, LoRA/MLX/Ollama recipes, the model benchmark `bench`, and `eval`, `compare`, `replay`.
 - `editors/nvim/` — Neovim Lua plugin (`pointer.nvim`) with UTF-8 extmarks, live cancel, `didSave`, multi-hunk previews, partial accept, yank intent, statusline, `:PointerDoctor`, and `:PointerStats`.
 - `editors/vscode/` — VS Code extension with `CancellationToken`-wired multi-hunk `InlineCompletionItemProvider`, viewport/`didSave` hooks, partial accept, context keys, jump decorations, QuickPick switching, `pointer.doctor`, and `pointer.stats`.
 - `tools/copilot-bridge/` — Pre-warmed single-turn Node/Bun bridge for `@github/copilot-sdk` with `availableTools: []` and abort/cancel support.
-- `tests/e2e/` — Streaming Gemini Neon & Copilot SDK simulators plus unified Rust (14/14), Neovim (14/14), VS Code (12/12), `pointer-tune` (12/12 + `compare`), and KV-cache E2E harness (`run_all.mjs`).
+- `tests/e2e/` — Streaming Gemini Neon & Copilot SDK simulators plus the Rust, Neovim, VS Code, `pointer-tune`, and KV-cache suites that `run_all.mjs` runs.
+- `tests/bench/` — Typing simulation that compares versions of pointer without a model (see [quality-bar.md](quality-bar.md)).

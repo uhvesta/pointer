@@ -433,4 +433,10 @@ mod tests {
         let config: PointerConfig = serde_json::from_str(old).unwrap();
         assert!(BackendRegistry::from_config(&config).is_ok());
     }
+
+    #[test]
+    fn the_example_config_loads() {
+        let config: PointerConfig = serde_json::from_str(include_str!("../../../pointer.example.json")).unwrap();
+        assert!(BackendRegistry::from_config(&config).is_ok());
+    }
 }

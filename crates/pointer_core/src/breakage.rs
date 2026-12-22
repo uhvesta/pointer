@@ -88,7 +88,7 @@ fn arity(line: &str, name: &str) -> Option<(usize, Option<usize>)> {
     let takes_more = |p: &&String| p.starts_with('*') || p.starts_with("...") || p.contains("...");
     let is_optional = |p: &&String| takes_more(p) || p.contains('=') || p.contains("?:");
     let required = params.iter().filter(|p| !is_optional(p)).count();
-    let total = (!params.iter().any(|p| takes_more(p))).then_some(params.len());
+    let total = (!params.iter().any(takes_more)).then_some(params.len());
     Some((required, total))
 }
 
