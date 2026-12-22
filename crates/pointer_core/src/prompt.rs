@@ -84,10 +84,16 @@ fn span_region(ctx: &PredictionContext) -> &[String] {
     }
 }
 
-fn render_span_region(ctx: &PredictionContext) -> String {
-    let region = span_region(ctx);
+fn span_bounds(ctx: &PredictionContext, format: PromptFormat) -> Vec<usize> {
+    match format {
+        PromptFormat::Zeta2_1 => spans::block_bounds(span_region(ctx)),
+        _ => spans::fine_bounds(span_region(ctx), ctx.cursor_in_editable.line),
+    }
+}
+
+fn render_span_region(ctx: &PredictionContext, format: PromptFormat) -> String {
     let cursor = (ctx.cursor_in_editable.line, ctx.cursor_in_editable.column);
-    spans::render(region, &spans::block_bounds(region), cursor)
+    spans::render(span_region(ctx), &span_bounds(ctx, format), cursor)
 }
 
 fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
@@ -96,11 +102,11 @@ fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
     append_stable_active_file_context(&mut prompt, ctx);
     append_volatile_signals(&mut prompt, ctx, JumpList::Tagged);
     prompt.push_str("\n### Editable Region\n");
-    prompt.push_str(&render_span_region(ctx));
+    prompt.push_str(&render_span_region(ctx, PromptFormat::EditSpan));
 
     // The likeliest reply is the cursor's block with a small change.
     let region = span_region(ctx);
-    let bounds = spans::block_bounds(region);
+    let bounds = span_bounds(ctx, PromptFormat::EditSpan);
     let block = spans::block_of(&bounds, ctx.cursor_in_editable.line);
     let draft = format!(
         "{}\n{}\n{}",
@@ -162,7 +168,7 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
     if !ctx.file_prefix.is_empty() {
         push_with_newline(&mut prompt, &ctx.file_prefix);
     }
-    prompt.push_str(&render_span_region(ctx));
+    prompt.push_str(&render_span_region(ctx, PromptFormat::Zeta2_1));
     prompt.push_str(SEED_MIDDLE);
 
     CompiledPrompt {
@@ -580,7 +586,7 @@ pub fn parse_reply(
 
     match format {
         PromptFormat::Fim => parse_fim(ctx, raw, truncated),
-        PromptFormat::EditSpan | PromptFormat::Zeta2_1 => parse_spans(ctx, raw),
+        PromptFormat::EditSpan | PromptFormat::Zeta2_1 => parse_spans(ctx, format, raw),
         // The missing end of a full-region reply would read as deleted lines.
         PromptFormat::EditRegion | PromptFormat::StructuredJson if truncated => PredictionAction::Keep,
         PromptFormat::EditRegion => {
@@ -609,7 +615,7 @@ fn parse_fim(ctx: &PredictionContext, raw: &str, truncated: bool) -> PredictionA
     }
 }
 
-fn parse_spans(ctx: &PredictionContext, raw: &str) -> PredictionAction {
+fn parse_spans(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> PredictionAction {
     let chosen = chosen_jump(ctx, raw);
     let jump_or_keep = |target: Option<JumpTarget>| match target {
         Some(target) => PredictionAction::Jump { target },
@@ -620,7 +626,7 @@ fn parse_spans(ctx: &PredictionContext, raw: &str) -> PredictionAction {
         SpanReply::NoEdit => jump_or_keep(chosen.or_else(|| idle_jump(ctx))),
         SpanReply::Replace { first, last, lines } => {
             let region = span_region(ctx);
-            let bounds = spans::block_bounds(region);
+            let bounds = span_bounds(ctx, format);
             let Some(mut rewritten) = spans::apply_replace(region, &bounds, first, last, lines) else {
                 return PredictionAction::Keep;
             };

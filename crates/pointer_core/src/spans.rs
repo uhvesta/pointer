@@ -21,7 +21,7 @@ pub const USER_CURSOR: &str = "<|user_cursor|>";
 const TAG_PREFIX: &str = "<|marker_";
 const TAG_SUFFIX: &str = "|>";
 
-/// Block sizes, in lines. Blocks end at a blank line where possible.
+/// Block sizes that Zeta was trained on, in lines. Blocks end at a blank line where possible.
 const MIN_BLOCK: usize = 6;
 const MAX_BLOCK: usize = 16;
 
@@ -38,6 +38,24 @@ pub fn block_bounds(lines: &[String]) -> Vec<usize> {
         let closes_a_scope = line.trim_start().starts_with(['}', ')', ']']);
         let room_after = lines.len() - i >= MIN_BLOCK;
         if (size >= MIN_BLOCK && room_after && starts_a_section && !closes_a_scope) || size >= MAX_BLOCK {
+            bounds.push(i);
+        }
+    }
+    bounds.push(lines.len());
+    bounds
+}
+
+/// Finer blocks for chat models, which were trained on no particular size: each line near the
+/// cursor by itself, then a few at a time. Every line in a block has to be written out again, so
+/// finishing one line takes about 25 output tokens this way instead of 100.
+pub fn fine_bounds(lines: &[String], cursor_line: usize) -> Vec<usize> {
+    const NEAR: usize = 4;
+    const FAR_BLOCK: usize = 4;
+    let near = cursor_line.saturating_sub(NEAR)..cursor_line + NEAR + 1;
+    let mut bounds = vec![0];
+    for i in 1..lines.len() {
+        let size = i - bounds[bounds.len() - 1];
+        if near.contains(&i) || i == near.end || size >= FAR_BLOCK {
             bounds.push(i);
         }
     }
@@ -158,6 +176,13 @@ mod tests {
 
     fn numbered(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("line {i}")).collect()
+    }
+
+    #[test]
+    fn lines_near_the_cursor_get_a_block_each() {
+        let region: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
+        assert_eq!(fine_bounds(&region, 10), [0, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20]);
+        assert_eq!(fine_bounds(&region[..1], 0), [0, 1]);
     }
 
     #[test]
