@@ -215,7 +215,11 @@ record("nvim_zero_latency_forward_stability", spec_pred and spec_pred.from_cache
 })
 
 -- Switch back to Copilot SDK for power-user Scenarios 9-12
-vim.cmd("PointerBackend copilot-sdk")
+-- Without a name, it asks which one.
+vim.ui.select = function(names, _, choose)
+  choose(vim.tbl_contains(names, "copilot-sdk") and "copilot-sdk" or nil)
+end
+vim.cmd("PointerBackend")
 vim.wait(100)
 
 -- === Scenario 9: Multi-hunk surgical rename (line 3 untouched) ===

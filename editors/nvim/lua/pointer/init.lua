@@ -663,9 +663,12 @@ function M.setup(opts)
   end
 
   vim.api.nvim_create_user_command("PointerBackend", function(args)
-    M.switch_backend(args.args)
+    if args.args ~= "" then return M.switch_backend(args.args) end
+    vim.ui.select(available_backends, { prompt = "Which model should Pointer use?" }, function(name)
+      if name then M.switch_backend(name) end
+    end)
   end, {
-    nargs = 1,
+    nargs = "?",
     complete = function(lead)
       local matches = {}
       for _, name in ipairs(available_backends) do
@@ -696,11 +699,6 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("PointerTrigger", function()
     M.trigger("explicit")
   end, { desc = "Explicitly trigger Pointer prediction" })
-  vim.api.nvim_create_user_command("PointerToggle", function()
-    enabled = not enabled
-    if not enabled then M.dismiss() end
-    vim.notify("[pointer.nvim] " .. (enabled and "enabled" or "disabled"), vim.log.levels.INFO)
-  end, { desc = "Toggle Pointer NEP" })
 end
 
 return M
