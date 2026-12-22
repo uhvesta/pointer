@@ -156,6 +156,12 @@ pub enum PromptFormat {
     StructuredJson,
     /// Classic Fill-in-the-Middle (FIM) for completion models (Codestral, Qwen-Coder-Base, StarCoder).
     Fim,
+    /// Reply with only the changed lines between numbered markers. Best for general chat models:
+    /// a few dozen output tokens instead of the whole region.
+    EditSpan,
+    /// The raw prompt that Zed's Zeta 2.1 was trained on. Needs a text-completion endpoint.
+    #[serde(rename = "zeta2_1")]
+    Zeta2_1,
 }
 
 /// A compiled prompt ready to be sent to any `PredictionBackend`.
@@ -185,4 +191,7 @@ pub struct BackendCompletion {
     pub text: String,
     pub backend_name: String,
     pub latency_ms: u64,
+    /// The model hit its output limit, so `text` may stop mid-edit.
+    #[serde(default)]
+    pub truncated: bool,
 }
