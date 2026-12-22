@@ -4,3 +4,6 @@ node_modules/
 .pointer.json
 *.swp
 .DS_Store
+/editors/vscode/bin
+/editors/vscode/LICENSE.txt
+*.vsix

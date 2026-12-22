@@ -31,6 +31,14 @@ jobs:
             target
           key: rust-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked
+      - name: Package for VS Code
+        run: npm run package
+        working-directory: editors/vscode
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pointer-vscode-${{ matrix.os }}
+          path: editors/vscode/*.vsix
+          if-no-files-found: error
 
   editors:
     runs-on: ubuntu-latest

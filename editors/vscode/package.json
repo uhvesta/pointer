@@ -4,6 +4,12 @@
   "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Claude, Ollama, OpenAI, llama.cpp).",
   "version": "0.1.0",
   "publisher": "uhvesta",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/uhvesta/pointer.git",
+    "directory": "editors/vscode"
+  },
   "engines": {
     "vscode": "^1.100.0"
   },
@@ -178,6 +184,7 @@
     }
   },
   "scripts": {
+    "package": "node package.mjs",
     "test": "node --test --test-timeout=10000 test/extension.test.mjs"
   }
 }
