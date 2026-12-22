@@ -6,12 +6,13 @@
 //!   `TextEdit` hunks** inside an editable region (so editing lines 12 and 19 never clobbers
 //!   unchanged lines 13..18), with character-level refinement on single-line hunks.
 //! - `accept_next_word` & `accept_next_line`: Granular partial acceptance for ghost text.
-//! - `SpeculativeCache`: Zero-latency forward stability when typing matches a predicted prefix,
-//!   plus a **prefetch cache** keyed by `(uri, line)` so jumping to `next_jump` can display
-//!   the target edit in 0 ms!
+//! - `SpeculativeCache`: remembers the last few predictions, so typing along with one, or deleting
+//!   a typo made on the way, needs no new request. Also holds the edit prefetched for `next_jump`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
+use crate::rebase::{Remaining, advance, carry_over};
 use crate::types::{DocumentUri, JumpTarget, Position, Prediction, PredictionAction, Range, TextEdit};
 
 /// Compute minimal, disjoint `TextEdit` hunks transforming `old_lines` into `new_lines`,
@@ -177,35 +178,47 @@ pub enum PartialAcceptGranularity {
     Line,
 }
 
-/// Split a pure insertion `TextEdit` into `(accepted_part, optional_remaining_part)` at
-/// a word or line boundary. Returns `None` if the edit is not a pure insertion.
+/// Split an edit at the cursor into `(accepted_part, optional_remaining_part)` at a word or line
+/// boundary. The edit may replace text the editor put after the cursor on its own, such as the `)`
+/// in `f(|)`; that text stays until the accepted part reaches it. Returns `None` for other edits.
 pub fn split_partial_accept(
     edit: &TextEdit,
     granularity: PartialAcceptGranularity,
+    replaced: &str,
 ) -> Option<(TextEdit, Option<TextEdit>)> {
-    if !edit.is_pure_insertion() {
+    if edit.new_text.is_empty() || !is_subsequence(replaced, &edit.new_text) {
         return None;
     }
-    let text = &edit.new_text;
-    let split_byte = match granularity {
-        PartialAcceptGranularity::Word => next_word_boundary(text),
-        PartialAcceptGranularity::Line => next_line_boundary(text),
+    let split = match granularity {
+        PartialAcceptGranularity::Word => next_word_boundary(&edit.new_text),
+        PartialAcceptGranularity::Line => next_line_boundary(&edit.new_text),
     };
-    if split_byte == 0 {
+    let (taken, left) = edit.new_text.split_at(split);
+    if taken.is_empty() {
         return None;
     }
-
-    let accepted_str = &text[..split_byte];
-    let remaining_str = &text[split_byte..];
-    let accepted = TextEdit::new(edit.range, accepted_str.to_owned());
-
-    if remaining_str.is_empty() {
-        return Some((accepted, None));
+    if left.is_empty() {
+        return Some((edit.clone(), None));
     }
 
-    let new_pos = advance_position(edit.range.start, accepted_str);
-    let remaining = TextEdit::new(Range::empty_at(new_pos), remaining_str.to_owned());
+    let used = replaced
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([replaced.len()])
+        .find(|&i| is_subsequence(&replaced[i..], left))
+        .unwrap_or(replaced.len());
+    let accepted = TextEdit::new(
+        Range::new(edit.range.start, advance(edit.range.start, &replaced[..used])),
+        taken,
+    );
+    let from = advance(edit.range.start, taken);
+    let remaining = TextEdit::new(Range::new(from, advance(from, &replaced[used..])), left);
     Some((accepted, Some(remaining)))
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut rest = haystack.chars();
+    needle.chars().all(|c| rest.any(|h| h == c))
 }
 
 fn next_word_boundary(s: &str) -> usize {
@@ -254,86 +267,102 @@ fn next_line_boundary(s: &str) -> usize {
     }
 }
 
-fn advance_position(start: Position, inserted: &str) -> Position {
-    match inserted.rfind('\n') {
-        None => Position::new(start.line, start.column + inserted.chars().count()),
-        Some(idx) => Position::new(
-            start.line + inserted.matches('\n').count(),
-            inserted[idx + 1..].chars().count(),
-        ),
+/// How many predictions to remember. Enough for the last few pauses in typing.
+const REMEMBERED: usize = 8;
+const REMEMBERED_REJECTIONS: usize = 32;
+
+/// A prediction as the model made it, with the text it was made for.
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub prediction: Prediction,
+    pub document: Arc<Vec<String>>,
+    pub cursor: Position,
+}
+
+impl Made {
+    /// This prediction restated for the current text, or `None` if it no longer fits.
+    fn for_text(&self, lines: &[String], cursor: Position, version: u64) -> Option<Prediction> {
+        let mut now = self.prediction.clone();
+        now.from_cache = true;
+        now.latency_ms = 0;
+        now.document_version = version;
+        if *self.document == lines {
+            return Some(now);
+        }
+        let PredictionAction::Edit { edits, next_jump, .. } = &mut now.action else {
+            return None;
+        };
+        match carry_over(&self.document, edits, lines, cursor) {
+            Remaining::Edits(rest) => *edits = rest,
+            Remaining::Done => {
+                let target = next_jump.take()?;
+                now.id.push_str("-jump");
+                now.action = PredictionAction::Jump { target };
+            }
+            Remaining::Stale => return None,
+        }
+        Some(now)
     }
 }
 
-/// Caches active predictions for zero-latency speculative prefix reuse,
-/// Tab-Tab-Tab jump chains, and prefetched post-jump predictions.
+/// Recent predictions, the one on screen, and the state of a Tab-Tab-Tab chain.
 #[derive(Clone, Debug, Default)]
 pub struct SpeculativeCache {
-    active: Option<Prediction>,
+    shown: Option<Prediction>,
+    made: VecDeque<Made>,
+    rejected: VecDeque<String>,
     pending_jump: Option<JumpTarget>,
-    /// Prefetched predictions keyed by `uri` -> `(target_line, Prediction)`.
-    prefetched: HashMap<DocumentUri, (usize, Prediction)>,
-}
-
-/// Rebase a pure-insertion `edit` (computed against an older buffer state) onto
-/// `current_lines` when the user has typed forward from `edit.range.start` to `cursor`
-/// (including across newlines for multi-line insertions).
-///
-/// Returns:
-/// - `Some(Some(rebased_edit))` if the typed prefix matches and text remains
-/// - `Some(None)` if the user finished typing the entire predicted insertion
-/// - `None` if the user diverged or the edit is not a pure insertion
-pub fn rebase_insertion_onto_current(
-    edit: &TextEdit,
-    current_lines: &[String],
-    cursor: Position,
-) -> Option<Option<TextEdit>> {
-    if !edit.is_pure_insertion() || cursor < edit.range.start {
-        return None;
-    }
-    let start = edit.range.start;
-    if start.line >= current_lines.len() || cursor.line >= current_lines.len() {
-        return None;
-    }
-
-    let typed = if start.line == cursor.line {
-        let line = &current_lines[start.line];
-        line.chars()
-            .skip(start.column)
-            .take(cursor.column - start.column)
-            .collect::<String>()
-    } else {
-        let mut buf = String::new();
-        let first_line = &current_lines[start.line];
-        buf.extend(first_line.chars().skip(start.column));
-        for line in current_lines.iter().take(cursor.line).skip(start.line + 1) {
-            buf.push('\n');
-            buf.push_str(line);
-        }
-        buf.push('\n');
-        let last_line = &current_lines[cursor.line];
-        buf.extend(last_line.chars().take(cursor.column));
-        buf
-    };
-
-    let remaining = edit.new_text.strip_prefix(&typed)?;
-    if remaining.is_empty() {
-        Some(None)
-    } else {
-        Some(Some(TextEdit::new(Range::empty_at(cursor), remaining.to_owned())))
-    }
+    /// Prefetched predictions keyed by `uri` -> `(target_line, prediction)`.
+    prefetched: HashMap<DocumentUri, (usize, Made)>,
 }
 
 impl SpeculativeCache {
-    pub fn store(&mut self, prediction: Prediction) {
-        self.active = Some(prediction);
+    /// The prediction on screen, restated for the current text.
+    pub fn shown(&self) -> Option<&Prediction> {
+        self.shown.as_ref()
     }
 
-    pub fn active(&self) -> Option<&Prediction> {
-        self.active.as_ref()
+    pub fn set_shown(&mut self, prediction: Option<Prediction>) {
+        self.shown = prediction;
     }
 
-    pub fn clear(&mut self) {
-        self.active = None;
+    /// Take the prediction with `id` off screen, if it is the one there.
+    pub fn hide(&mut self, id: &str) {
+        self.shown.take_if(|p| p.id == id);
+    }
+
+    pub fn remember(&mut self, made: Made) {
+        self.made.push_front(made);
+        self.made.truncate(REMEMBERED);
+    }
+
+    /// Stop offering the prediction with `id`.
+    pub fn forget(&mut self, id: &str) {
+        self.made.retain(|m| m.prediction.id != id);
+    }
+
+    /// Stop offering the prediction with `id`, and anything identical that a model comes up with.
+    pub fn reject(&mut self, id: &str) {
+        let action = self.shown.iter().chain(self.made.iter().map(|m| &m.prediction)).find(|p| p.id == id);
+        if let Some(key) = action.map(|p| rejection_key(&p.action)) {
+            self.rejected.push_front(key);
+            self.rejected.truncate(REMEMBERED_REJECTIONS);
+        }
+        self.hide(id);
+        self.forget(id);
+    }
+
+    pub fn was_rejected(&self, action: &PredictionAction) -> bool {
+        self.rejected.contains(&rejection_key(action))
+    }
+
+    /// Find a remembered prediction that still fits the text and cursor.
+    pub fn recall(&self, uri: &str, lines: &[String], cursor: Position, version: u64) -> Option<Prediction> {
+        self.made
+            .iter()
+            .filter(|m| matches!(&m.prediction.action, PredictionAction::Edit { uri: u, .. } if u == uri))
+            .filter(|m| m.cursor == cursor || *m.document != lines)
+            .find_map(|m| m.for_text(lines, cursor, version))
     }
 
     pub fn set_pending_jump(&mut self, jump: Option<JumpTarget>) {
@@ -344,85 +373,44 @@ impl SpeculativeCache {
         self.pending_jump.take()
     }
 
-    /// Store a speculatively prefetched prediction for a future jump target.
-    pub fn store_prefetched(&mut self, uri: DocumentUri, target_line: usize, mut prediction: Prediction) {
-        prediction.from_cache = true;
-        prediction.latency_ms = 0;
-        self.prefetched.insert(uri, (target_line, prediction));
+    /// Store a prediction made ahead of time for a future jump target.
+    pub fn store_prefetched(&mut self, target: &JumpTarget, made: Made) {
+        self.prefetched.insert(target.uri.clone(), (target.position.line, made));
     }
 
-    /// Consume a prefetched prediction if the user landed near `target_line` in `uri`.
-    pub fn take_prefetched(&mut self, uri: &str, cursor_line: usize) -> Option<Prediction> {
-        let matches = self
-            .prefetched
-            .get(uri)
-            .is_some_and(|(line, _)| line.abs_diff(cursor_line) <= 4);
-        if matches {
-            self.prefetched.remove(uri).map(|(_, p)| p)
-        } else {
-            None
-        }
-    }
-
-    pub fn clear_prefetched(&mut self) {
-        self.prefetched.clear();
-    }
-
-    /// Attempt to satisfy a prediction request for `uri` at `cursor` from the cached prediction
-    /// when the user has typed a prefix of the predicted text (forward stability = 0ms latency,
-    /// including across newlines for multi-line insertions).
-    pub fn try_speculative_hit(
+    /// Use up the prefetched prediction if the user landed near its line and it still fits the
+    /// text. `lines` is `None` for a file that is not open.
+    pub fn take_prefetched(
         &mut self,
-        uri: &DocumentUri,
-        current_lines: &[String],
+        uri: &str,
+        lines: Option<&[String]>,
         cursor: Position,
-        new_version: u64,
+        version: u64,
     ) -> Option<Prediction> {
-        let cached = self.active.as_ref()?;
-        let PredictionAction::Edit { uri: cached_uri, edits, next_jump } = &cached.action else {
-            return None;
-        };
-        if cached_uri != uri || edits.len() != 1 {
+        let (line, _) = self.prefetched.get(uri)?;
+        if line.abs_diff(cursor.line) > 4 {
             return None;
         }
-        let rebased_opt = rebase_insertion_onto_current(&edits[0], current_lines, cursor)?;
+        let (_, made) = self.prefetched.remove(uri)?;
+        let document = Arc::clone(&made.document);
+        made.for_text(lines.unwrap_or(&document), cursor, version)
+    }
 
-        let cached_id = cached.id.clone();
-        let cached_conf = cached.confidence;
-        let cached_backend = cached.backend.clone();
-        let jump = next_jump.clone();
-        match rebased_opt {
-            None => {
-                // User finished typing the whole prediction.
-                self.active = None;
-                jump.map(|target| Prediction {
-                    id: format!("{cached_id}-jump"),
-                    action: PredictionAction::Jump { target },
-                    confidence: cached_conf,
-                    backend: cached_backend,
-                    document_version: new_version,
-                    latency_ms: 0,
-                    from_cache: true,
-                })
-            }
-            Some(rebased_edit) => {
-                let rebased = Prediction {
-                    id: cached_id,
-                    action: PredictionAction::Edit {
-                        uri: uri.clone(),
-                        edits: vec![rebased_edit],
-                        next_jump: jump,
-                    },
-                    confidence: cached_conf,
-                    backend: cached_backend,
-                    document_version: new_version,
-                    latency_ms: 0,
-                    from_cache: true,
-                };
-                self.active = Some(rebased.clone());
-                Some(rebased)
-            }
+    /// Drop everything that came from the previous backend.
+    pub fn clear(&mut self) {
+        *self = Self { rejected: std::mem::take(&mut self.rejected), ..Self::default() };
+    }
+}
+
+/// What makes two suggestions the same to the person looking at them.
+fn rejection_key(action: &PredictionAction) -> String {
+    match action {
+        PredictionAction::Edit { uri, edits, .. } => {
+            let texts: Vec<&str> = edits.iter().map(|e| e.new_text.trim()).collect();
+            format!("edit {uri} {}", texts.join("\0"))
         }
+        PredictionAction::Jump { target } => format!("jump {} {}", target.uri, target.position.line),
+        PredictionAction::Keep => String::new(),
     }
 }
 
@@ -477,11 +465,11 @@ mod tests {
             Range::empty_at(Position::new(2, 8)),
             "compute_total(items)\n    .unwrap_or(0);",
         );
-        let (w_acc, w_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Word).unwrap();
+        let (w_acc, w_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Word, "").unwrap();
         assert_eq!(w_acc.new_text, "compute_total");
         assert_eq!(w_rem.unwrap().new_text, "(items)\n    .unwrap_or(0);");
 
-        let (l_acc, l_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Line).unwrap();
+        let (l_acc, l_rem) = split_partial_accept(&edit, PartialAcceptGranularity::Line, "").unwrap();
         assert_eq!(l_acc.new_text, "compute_total(items)\n");
         let rem = l_rem.unwrap();
         assert_eq!(rem.range.start, Position::new(3, 0));
@@ -489,34 +477,79 @@ mod tests {
     }
 
     #[test]
-    fn speculative_cache_advances_as_user_types_prefix() {
-        let mut cache = SpeculativeCache::default();
-        cache.store(Prediction {
-            id: "p1".into(),
-            action: PredictionAction::Edit {
-                uri: "a.rs".into(),
-                edits: vec![TextEdit::new(Range::empty_at(Position::new(0, 8)), "compute(42);")],
-                next_jump: None,
-            },
-            confidence: 0.9,
-            backend: "mock".into(),
-            document_version: 1,
-            latency_ms: 120,
-            from_cache: false,
-        });
+    fn partial_accept_leaves_an_auto_closed_bracket_until_it_is_reached() {
+        let range = Range::new(Position::new(0, 2), Position::new(0, 3));
+        let edit = TextEdit::new(range, "a, b)");
+        let (taken, left) = split_partial_accept(&edit, PartialAcceptGranularity::Word, ")").unwrap();
+        assert_eq!(taken, TextEdit::new(Range::empty_at(Position::new(0, 2)), "a"));
+        let left = left.unwrap();
+        assert_eq!(left, TextEdit::new(Range::new(Position::new(0, 3), Position::new(0, 4)), ", b)"));
+        let (all, none) = split_partial_accept(&left, PartialAcceptGranularity::Line, ")").unwrap();
+        assert_eq!((all, none), (left, None));
+    }
 
-        let lines = vec!["let x = comp".to_owned()];
-        let hit = cache
-            .try_speculative_hit(&"a.rs".into(), &lines, Position::new(0, 12), 2)
-            .expect("speculative hit");
-        assert!(hit.from_cache);
-        assert_eq!(hit.latency_ms, 0);
+    fn made(id: &str, base: &str, at: Position, text: &str) -> Made {
+        Made {
+            prediction: Prediction {
+                id: id.into(),
+                action: PredictionAction::Edit {
+                    uri: "a.rs".into(),
+                    edits: vec![TextEdit::new(Range::empty_at(at), text)],
+                    next_jump: None,
+                },
+                confidence: 0.9,
+                backend: "mock".into(),
+                document_version: 1,
+                latency_ms: 120,
+                from_cache: false,
+            },
+            document: Arc::new(base.split('\n').map(str::to_owned).collect()),
+            cursor: at,
+        }
+    }
+
+    fn recalled(cache: &SpeculativeCache, line: &str) -> Option<String> {
+        let cursor = Position::new(0, line.chars().count());
+        let hit = cache.recall("a.rs", &[line.to_owned()], cursor, 2)?;
+        assert!(hit.from_cache && hit.latency_ms == 0);
         match hit.action {
-            PredictionAction::Edit { edits, .. } => {
-                assert_eq!(edits[0].range, Range::empty_at(Position::new(0, 12)));
-                assert_eq!(edits[0].new_text, "ute(42);");
-            }
+            PredictionAction::Edit { edits, .. } => Some(edits[0].new_text.clone()),
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_prediction_survives_typing_along_and_fixing_a_typo() {
+        let mut cache = SpeculativeCache::default();
+        cache.remember(made("p1", "let x = ", Position::new(0, 8), "compute(42);"));
+        assert_eq!(recalled(&cache, "let x = comp").as_deref(), Some("ute(42);"));
+        assert_eq!(recalled(&cache, "let x = comq"), None);
+        assert_eq!(recalled(&cache, "let x = com").as_deref(), Some("pute(42);"));
+        assert_eq!(recalled(&cache, "let x = ").as_deref(), Some("compute(42);"));
+    }
+
+    #[test]
+    fn an_older_prediction_is_used_when_the_newest_does_not_fit() {
+        let mut cache = SpeculativeCache::default();
+        cache.remember(made("p1", "x = ", Position::new(0, 4), "alpha()"));
+        cache.remember(made("p2", "x = b", Position::new(0, 5), "eta()"));
+        assert_eq!(recalled(&cache, "x = al").as_deref(), Some("pha()"));
+        cache.reject("p1");
+        assert_eq!(recalled(&cache, "x = al"), None);
+        let again = made("p3", "y = ", Position::new(0, 4), "alpha()").prediction.action;
+        assert!(cache.was_rejected(&again));
+    }
+
+    #[test]
+    fn a_prefetched_edit_is_dropped_when_the_file_has_changed() {
+        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(0, 0), reason: None, preview: None };
+        let take = |lines: &str| {
+            let mut cache = SpeculativeCache::default();
+            cache.store_prefetched(&target, made("p1", "a\nb", Position::new(1, 1), "!"));
+            let lines: Vec<String> = lines.split('\n').map(str::to_owned).collect();
+            cache.take_prefetched("a.rs", Some(&lines), Position::new(0, 0), 2)
+        };
+        assert!(take("a\nb").is_some());
+        assert!(take("new\na\nb").is_none());
     }
 }
