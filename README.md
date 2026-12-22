@@ -11,13 +11,13 @@ It ships as a standalone Rust workspace containing `pointer_core`, pluggable res
 ## Key Capabilities
 
 - **Incremental Diff, Rename Detection & Refactor Signals** (`crates/pointer_core/src/history.rs`): Coalesces overlapping keystroke edits into cohesive line-numbered NES diff hunks across files, detects identifier renames, filters primitive types, and surfaces explicit refactoring intent in prompts.
-- **Cross-File Intent, Git Diff, Yank Signals & Incremental Workspace Index** (`crates/pointer_core/src/context.rs`, `workspace_index.rs`): Combines multi-file edit trajectories, enclosing-declaration caller discovery (both same-file distant call sites and unopened workspace files), compact outlines of unopened imported modules, uncommitted `git diff` session seeding, $O(k)$ incremental re-indexing on `pointer/didSave`, recent yank/clipboard intent (`pointer/didYank` / `TextYankPost`), passive viewport snapshots, scope-aware editable windows, and LSP/compiler diagnostics.
+- **Cross-File Intent, Git Diff, Yank Signals & Incremental Workspace Index** (`crates/pointer_core/src/context.rs`, `workspace_index.rs`): Combines multi-file edit trajectories, enclosing-declaration caller discovery (both same-file distant call sites and unopened workspace files), compact outlines of unopened imported modules, the declarations of what the code near the cursor uses, suggestions you turned down and text you just deleted, uncommitted `git diff` session seeding, $O(k)$ incremental re-indexing on `pointer/didSave`, recent yank/clipboard intent (`pointer/didYank` / `TextYankPost`), passive viewport snapshots, scope-aware editable windows, and LSP/compiler diagnostics.
 - **Block-Quantized KV-Cache Layout** (`crates/pointer_core/src/context.rs`, `prompt.rs`): Uses 16-line block-quantized editable windows, 32-line quantized prefixes, and strict stable→volatile prompt ordering (with `\n### Session Signals\n` cache splitting for Anthropic ephemeral prompt caching), sustaining `>75%` KV-cache prefix reuse across consecutive edits.
 - **Production Guardrails & Balanced Parsing** (`crates/pointer_core/src/prompt.rs`, `engine.rs`): Brace-balanced string-aware JSON extraction (immune to trailing prose with `{}`), closing-delimiter suffix deduplication (`strip_overlapping_suffix` preventing `foo(x))`), hallucinated truncation guard on automatic edits, and jump target URI/line clamping against known workspace files.
 - **Multi-Hunk LCS Diff, Post-Hoc Rebasing & Auto-Prefetch** (`crates/pointer_core/src/speculative.rs`, `engine.rs`): Produces disjoint minimal hunks, supports word/line partial acceptance (`<M-Right>` / `<M-Down>`), rebases in-flight single- and multi-line insertions while typing at 120+ WPM (suppressing stale incompatible replacements), advances cached insertions in 0 ms when typing ahead, and prefetches `next_jump` targets (including unopened disk files) for instant `Tab → Tab → Tab` chains.
 - **Suggestions while you type** (`crates/pointer_daemon/src/dispatch.rs`, `pointer_core/src/rebase.rs`): Up to two model requests run at once, the oldest and the newest. Whichever comes back first with something that still fits what you have typed since is shown, so typing on doesn't throw away the wait so far. Cancelled requests are answered at once and stopped shortly after. No model call holds up anything else.
 - **Broken-by-your-edit jumps** (`crates/pointer_core/src/breakage.rs`): Finds calls that no longer match a function's parameters, values missing a field that was just added, and uses of a renamed declaration, in open and unopened files, without a language server or a model.
-- **Telemetry & Health Diagnostics** (`crates/pointer_daemon`): Auto-saves online calibrator weights periodically and on shutdown, and provides `pointerd --init`, `pointerd --doctor`, `:PointerDoctor`, `:PointerStats`, `pointer.doctor`, and `pointer.stats`. The doctor says when a configured model has been retired.
+- **Telemetry & Health Diagnostics** (`crates/pointer_daemon`): Auto-saves online calibrator weights periodically and on shutdown, and provides `pointerd --init`, `pointerd --test`, `pointerd --doctor`, `:checkhealth pointer`, `:PointerDoctor`, `:PointerStats`, `pointer.doctor`, and `pointer.stats`. The doctor says when a configured model has been retired.
 - **Per-Language & Per-Backend Online Calibration** (`crates/pointer_core/src/calibration.rs`): Client-side logistic accept/reject gate updated via online SGD with independent per-language and per-backend biases, a 3-rejection cooldown threshold bump (`+0.15`, bypassed on explicit triggers), `Rejected` vs `Ignored` distinction, a slow way back after a bad spell, disk persistence, and live tuning.
 - **Pluggable & Resilient Model Backends** (`crates/pointer_backends`), all streaming and cancellable:
   - **Zed's Zeta 2.1** on your own GPU, through vLLM, llama.cpp or Ollama (`prompt_format: "zeta2_1"`), an open model trained for exactly this
@@ -38,33 +38,68 @@ It ships as a standalone Rust workspace containing `pointer_core`, pluggable res
 
 ## Quickstart
 
-### 1. Auto-Configure, Check Health & Run the E2E UX Suite
+You need [Rust](https://rustup.rs), plus Node.js for VS Code.
+
+### VS Code and VSCodium (1.100 or later)
+
+```sh
+cd editors/vscode
+npm run package                             # builds pointerd and puts it in the extension
+code --install-extension pointer-*.vsix
+```
+
+GitHub Actions also keeps a ready-made `.vsix` for Linux and for Macs with Apple silicon under each run on `main`.
+
+Then click **Pointer** in the status bar and choose a model. Pointer asks for an API key if that model needs one, keeps it in your system's password store, and tries the model at once.
+
+| Key | What it does |
+| --- | --- |
+| `Tab` | Take the suggestion, or go to the next place that needs a change |
+| `Alt+→`, `Alt+↓` | Take only the next word or line |
+| `Esc` | Turn the suggestion down |
+| `Alt+\` | Ask for a suggestion |
+
+The status bar item is also where you change or test the model, and turn Pointer off everywhere or for one language.
+
+### Neovim (0.9 or later)
 
 ```sh
 cargo build --release --workspace
-# Binaries: target/release/pointerd and target/release/pointer-tune
-
-# Auto-detect keys, local servers, and Copilot SDK to generate .pointer.json:
-./target/release/pointerd --init
-
-# Check configured backend readiness:
-./target/release/pointerd --doctor
-
-# Run every end-to-end suite: Rust, headless Neovim, the VS Code extension, and the KV-cache check:
-node tests/e2e/run_all.mjs
 ```
 
-### 2. Configure Backends
+Then add `editors/nvim`, for example with `lazy.nvim`:
 
-**On your own GPU** (quickest, free to run, and your code stays on your machine):
-
-```sh
-vllm serve zed-industries/zeta-2.1 --max-model-len 8192   # 8B parameters, so about 16 GB of weights unquantized
+```lua
+{
+  dir = "/path/to/pointer/editors/nvim",
+  config = function()
+    require("pointer").setup({
+      -- backend = "claude-haiku", -- any backend in your config; its active_backend by default
+    })
+  end,
+}
 ```
 
-**Hosted:** set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`.
+It finds the `pointerd` in the same checkout, or else on your `PATH`. Set the API key in the shell that starts Neovim. Then run `:checkhealth pointer`: it tries the model and says what is missing.
 
-Then run `pointerd --init`. It writes a `.pointer.json` that uses whatever it found, a local model first, and falls back to the next when one is down. Or copy `pointer.example.json` to `~/.config/pointer/config.json` (or `.pointer.json` in your repo root) and set `active_backend` to any backend in it.
+The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
+
+### Choose a model
+
+| Model | You need | Your code goes to |
+| --- | --- | --- |
+| Zeta 2.1, made for exactly this | a GPU with about 16 GB, and `vllm serve zed-industries/zeta-2.1 --max-model-len 8192` | nobody |
+| Claude Haiku, GPT-6 Luna or Gemini Flash-Lite | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` | that provider |
+| Qwen 2.5 Coder | Ollama; it only fills in text at the cursor | nobody |
+| GitHub Copilot | a Copilot plan, and `npm install` in `tools/copilot-bridge` | GitHub |
+
+If suggestions don't come, `pointerd --test` tries the model and says why in plain words. `pointerd --doctor` checks every model in your config.
+
+Files that tend to hold secrets, such as `.env` and `*.pem`, are never sent. `pointer.disabledFiles` in VS Code and `disabled_files` in Neovim hold the list.
+
+### Your own config
+
+`pointerd --init` writes a `.pointer.json` that uses whatever it found, a local model first, and falls back to the next when one is down. Or copy `pointer.example.json` to `~/.config/pointer/config.json` and set `active_backend` to any backend in it.
 
 A `.pointer.json` can name programs to run and servers to send your code and keys to, so one that you didn't write with `--init` is used only after you agree to it: press the button in VS Code, or run `:PointerTrust` in Neovim or `pointerd --trust` in the project. If the file changes, pointer asks again.
 
@@ -79,34 +114,16 @@ A `.pointer.json` can name programs to run and servers to send your code and key
 
 A `fim` model behind a server that takes no `suffix` field (vLLM, for one) also needs its layout, for example `"fim_template": "<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>"` for Qwen-Coder.
 
-For the **GitHub Copilot SDK** backend:
+### Work on pointer itself
+
 ```sh
-cd tools/copilot-bridge && npm install
+cargo test --workspace
+node tests/e2e/run_all.mjs           # Rust, headless Neovim and the VS Code extension against stand-in models
+node tests/bench/typing.mjs          # do suggestions come in time while someone types?
+pointer-tune bench --context         # does the prompt hold what each edit depends on? Needs no model
 ```
 
-### 3. Use in Neovim (0.9+ & 0.10+)
-
-Add `editors/nvim` to your Neovim runtimepath (e.g. with `lazy.nvim`):
-
-```lua
-{
-  dir = "/path/to/pointer/editors/nvim",
-  config = function()
-    require("pointer").setup({
-      cmd = { "/path/to/pointer/target/release/pointerd", "--stdio" },
-      -- backend = "claude-haiku", -- any backend in your config; its active_backend by default
-    })
-  end,
-}
-```
-
-Includes full UTF-8 multibyte safety, multi-hunk extmark rendering (`inline` on 0.10+, `overlay` fallback on 0.9), `BufWritePost` `didSave`, `TextYankPost` & `WinScrolled` context hooks, `<Tab>` / `<M-Right>` / `<M-Down>` acceptance, `require("pointer").statusline()`, `:PointerBackend` completion, `:PointerDoctor`, `:PointerStats`, `:PointerExport`, and `:PointerTune`.
-
-### 4. Use in VS Code / VSCodium
-
-Needs VS Code 1.100 or later. Load `editors/vscode` as an extension (`code --extensionDevelopmentPath=/path/to/pointer/editors/vscode` to try it) and set `pointer.daemonPath` to `/path/to/pointer/target/release/pointerd`. Includes `CancellationToken`-wired multi-hunk `InlineCompletionItemProvider`, `onDidSaveTextDocument` & `onDidChangeTextEditorVisibleRanges` hooks, `pointer.acceptWord` / `pointer.acceptLine`, context keys (`pointer.hasPrediction`, `pointer.hasJumpOrMultiEdit`), in-editor jump decorations, QuickPick backend switching, `pointer.doctor`, `pointer.stats`, and `pointer.didYank`.
-
-### 5. Benchmark, Tune & Replay Models (`pointer-tune`)
+### Benchmark, tune and replay models (`pointer-tune`)
 
 ```sh
 pointer-tune bench --backends claude-haiku,openai --show
