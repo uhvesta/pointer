@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync } from "node:fs";
+import { register } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createPointerExtension } from "../src/extension.mjs";
+import { createHost } from "./host.mjs";
+
+const daemon = fileURLToPath(new URL("fake_pointerd.mjs", import.meta.url));
+chmodSync(daemon, 0o755);
+
+const ROOT = mkdtempSync(path.join(tmpdir(), "pointer-vscode-"));
+const cleanups = [];
+afterEach(async () => {
+  for (const stop of cleanups.splice(0)) await stop();
+});
+
+const at = (line, column) => ({ line, column });
+const edit = (start, end, new_text) => ({ range: { start, end }, new_text });
+const editAction = (uri, edits, next_jump) => ({ kind: "edit", uri, edits, next_jump });
+
+async function start({ files, actions = [], settings = {} }) {
+  const host = createHost({ root: ROOT, settings: { daemonPath: daemon, ...settings } });
+  for (const [name, text] of Object.entries(files)) host.addDocument(name, "rust", text);
+  process.env.FAKE_PREDICTIONS = JSON.stringify(actions);
+  const extension = createPointerExtension(host.vscode);
+  const handle = await extension.activate({ subscriptions: [] });
+  cleanups.push(() => extension.deactivate());
+  const messages = async (method) =>
+    (await handle.client.request("test/messages")).filter((m) => m.method === method).map((m) => m.params);
+  return { host, handle, messages };
+}
+
+test("the file VS Code loads exports activate and deactivate", async () => {
+  const stub = "export default {}";
+  register(
+    `data:text/javascript,${encodeURIComponent(`
+      export const resolve = (s, c, next) => s === "vscode"
+        ? { url: "data:text/javascript,${stub}", shortCircuit: true } : next(s, c);`)}`
+  );
+  const { default: manifest } = await import("../package.json", { with: { type: "json" } });
+  const entry = await import(new URL(manifest.main, new URL("../", import.meta.url)));
+  assert.equal(typeof entry.activate, "function");
+  assert.equal(typeof entry.deactivate, "function");
+});
+
+test("typing is an automatic request and the shortcut is an explicit one", async () => {
+  const { host, messages } = await start({ files: { "a.rs": "let x = \n" } });
+  await host.open("a.rs");
+  host.moveTo(0, 8);
+  await host.type("c");
+  await host.vscode.commands.executeCommand("pointer.trigger");
+  const triggers = (await messages("pointer/predict")).map((p) => p.trigger);
+  assert.deepEqual(triggers, ["automatic", "explicit"]);
+});
+
+test("files are named relative to the workspace, and columns count characters", async () => {
+  const { host, messages } = await start({ files: { "src/a.rs": 'let s = "😀"\n' } });
+  await host.open("src/a.rs");
+  host.moveTo(0, 12);
+  await host.type(";");
+  const [request] = await messages("pointer/predict");
+  assert.equal(request.uri, "src/a.rs");
+  assert.deepEqual(request.position, at(0, 12));
+});
+
+test("diff views, output panes and secret files are never sent", async () => {
+  const { host, messages } = await start({
+    files: { "a.rs": "real\n", ".env.local": "TOKEN=1\n" },
+    settings: { disabledFiles: [".env*"] },
+  });
+  for (const scheme of ["git", "output", "vscode-chat-code-block"]) {
+    host.events.open.fire(host.addDocument("a.rs", "rust", "old revision\n", scheme));
+  }
+  const opened = await messages("pointer/didOpen");
+  assert.deepEqual(opened.map((d) => [d.uri, d.text]), [["a.rs", "real\n"]]);
+});
+
+test("Tab accepts ghost text and the hunks shown with it, then offers the next jump", async () => {
+  const { host } = await start({
+    files: { "a.rs": "let total = comp\nkeep\nold\n" },
+    actions: [
+      editAction("a.rs", [edit(at(0, 17), at(0, 17), "ute(\n  x)"), edit(at(2, 0), at(2, 3), "new")]),
+      { kind: "jump", target: { uri: "b.rs", position: at(4, 0), reason: "caller" } },
+    ],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 16);
+  await host.type("p");
+  assert.equal(host.ghost(), "ute(\n  x)");
+  assert.deepEqual(host.editor().labels(), ["  → new"]);
+  await host.tab();
+  assert.equal(host.editor().document.text, "let total = comppute(\n  x)\nkeep\nnew\n");
+  assert.match(host.editor().labels()[0], /Tab -> b\.rs:5 \(caller\)/);
+});
+
+test("an edit VS Code cannot draw as ghost text is labelled before Tab applies it", async () => {
+  const { host } = await start({
+    files: { "a.rs": "fn f(id: u32) {\n    get(user_id)\n}\n" },
+    actions: [editAction("a.rs", [edit(at(1, 8), at(1, 15), "id")])],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 8);
+  await host.type(" ");
+  assert.equal(host.ghost(), null);
+  assert.deepEqual(host.editor().labels(), ["  → id"]);
+  await host.tab();
+  assert.match(host.editor().document.text, /get\(id\)/);
+});
+
+test("an edit off screen takes one Tab to reach and a second to apply", async () => {
+  const far = `${"line\n".repeat(80)}old\n`;
+  const { host } = await start({
+    files: { "a.rs": far },
+    actions: [editAction("a.rs", [edit(at(80, 0), at(80, 3), "new")])],
+  });
+  await host.open("a.rs");
+  await host.type("x");
+  assert.ok(host.editor().labels().includes("  ⇥ Tab to edit line 81"));
+  await host.tab();
+  assert.equal(host.editor().selection.active.line, 80);
+  assert.match(host.editor().document.text, /old\n$/);
+  await host.tab();
+  assert.match(host.editor().document.text, /new\n$/);
+});
+
+test("Tab is an ordinary tab once the suggestion is out of date", async () => {
+  const { host } = await start({
+    files: { "a.rs": "a\nold\n" },
+    actions: [editAction("a.rs", [edit(at(1, 0), at(1, 3), "new")])],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 1);
+  await host.type("b");
+  assert.equal(host.contextKeys.get("pointer.hasJumpOrMultiEdit"), true);
+  host.change(host.editor().document, "a\nb\nold\n");
+  assert.equal(await host.tab(), "typed a tab");
+  assert.equal(host.editor().document.text, "a\nb\nold\n");
+});
+
+test("a jump opens a file that is relative to the workspace", async () => {
+  const { host } = await start({
+    files: { "a.rs": "a\n", "src/b.rs": "one\ntwo\n" },
+    actions: [{ kind: "jump", target: { uri: "src/b.rs", position: at(1, 1) } }],
+  });
+  await host.open("a.rs");
+  await host.type("x");
+  await host.tab();
+  assert.equal(host.editor().document.uri.fsPath, `${ROOT}/src/b.rs`);
+  assert.equal(host.editor().selection.active.line, 1);
+});
+
+test("escape reports a rejection and typing past a suggestion reports it ignored", async () => {
+  const action = editAction("a.rs", [edit(at(1, 0), at(1, 3), "new")]);
+  const { host, messages } = await start({ files: { "a.rs": "a\nold\n" }, actions: [action, action] });
+  await host.open("a.rs");
+  await host.type("x");
+  await host.type("y");
+  await host.vscode.commands.executeCommand("pointer.dismiss");
+  assert.deepEqual(await messages("pointer/feedback"), [
+    { id: "p1", outcome: "ignored" },
+    { id: "p2", outcome: "rejected" },
+  ]);
+});
+
+test("a missing daemon is reported in the status bar instead of throwing", async () => {
+  const { handle } = await start({ files: {}, settings: { daemonPath: "/nope/pointerd" } });
+  assert.match(handle.getStatusBarText(), /warning/);
+});
+
+test("the daemon is restarted after a crash and the open files are sent again", async () => {
+  const { host, handle, messages } = await start({ files: { "a.rs": "a\n" } });
+  await assert.rejects(handle.client.request("test/crash"));
+  const deadline = Date.now() + 5_000;
+  while (!/fake/.test(handle.getStatusBarText())) {
+    assert.ok(Date.now() < deadline, "daemon did not come back");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal((await messages("pointer/didOpen")).length, 1);
+  assert.deepEqual(host.warnings, []);
+});

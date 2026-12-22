@@ -1,0 +1,266 @@
+/**
+ * A stand-in VS Code window for tests. It copies the parts of the API that decide whether a
+ * suggestion is usable: typed `Uri`s, UTF-16 columns, the numeric trigger kinds, and the rule that
+ * ghost text is drawn only on the cursor's line.
+ */
+import path from "node:path";
+import { isGhostText } from "../src/text.mjs";
+
+class Emitter {
+  #listeners = new Set();
+  event = (fn) => {
+    this.#listeners.add(fn);
+    return { dispose: () => this.#listeners.delete(fn) };
+  };
+  fire(value) {
+    for (const fn of [...this.#listeners]) fn(value);
+  }
+}
+
+class Position {
+  constructor(line, character) {
+    Object.assign(this, { line, character });
+  }
+}
+
+class Range {
+  constructor(start, end) {
+    Object.assign(this, { start, end });
+  }
+  get isEmpty() {
+    return this.start.line === this.end.line && this.start.character === this.end.character;
+  }
+}
+
+class Selection extends Range {
+  constructor(anchor, active) {
+    super(anchor, active);
+    Object.assign(this, { anchor, active });
+  }
+}
+
+class Uri {
+  constructor(scheme, fsPath) {
+    Object.assign(this, { scheme, fsPath, path: fsPath });
+  }
+  static file = (p) => new Uri("file", p);
+  static parse = (s) => new Uri(s.slice(0, s.indexOf(":")), s.slice(s.indexOf(":") + 1));
+  toString() {
+    return `${this.scheme}:${this.fsPath}`;
+  }
+}
+
+function replaceRange(text, { start, end }, newText) {
+  const lines = text.split("\n");
+  const head = lines[start.line].slice(0, start.character);
+  const tail = lines[end.line].slice(end.character);
+  lines.splice(start.line, end.line - start.line + 1, ...`${head}${newText}${tail}`.split("\n"));
+  return lines.join("\n");
+}
+
+export function createHost({ root, settings = {}, visibleLines = 40 }) {
+  const events = Object.fromEntries(
+    ["open", "close", "change", "save", "config", "select", "visible", "diagnostics"].map((n) => [n, new Emitter()])
+  );
+  const documents = new Map();
+  const diagnostics = new Map();
+  const commands = new Map();
+  const contextKeys = new Map();
+  const warnings = [];
+  let provider = null;
+  let activeEditor = null;
+  let ghost = null;
+  let quickPick = null;
+
+  function addDocument(name, languageId, text, scheme = "file") {
+    const uri = new Uri(scheme, path.isAbsolute(name) ? name : path.join(root, name));
+    const document = {
+      uri,
+      languageId,
+      version: 1,
+      text,
+      getText: () => document.text,
+      get lineCount() {
+        return document.text.split("\n").length;
+      },
+      lineAt: (line) => ({ text: document.text.split("\n")[line] }),
+    };
+    documents.set(String(uri), document);
+    return document;
+  }
+
+  function change(document, text) {
+    document.text = text;
+    document.version += 1;
+    events.change.fire({ document, contentChanges: [{ text }] });
+  }
+
+  function createEditor(document) {
+    const decorations = new Map();
+    let selection = new Selection(new Position(0, 0), new Position(0, 0));
+    let top = 0;
+    const editor = {
+      document,
+      get selection() {
+        return selection;
+      },
+      set selection(value) {
+        selection = value;
+        events.select.fire({ textEditor: editor, selections: [value] });
+      },
+      get visibleRanges() {
+        return [new Range(new Position(top, 0), new Position(top + visibleLines - 1, 0))];
+      },
+      revealRange(range) {
+        if (range.start.line < top || range.start.line >= top + visibleLines) top = range.start.line;
+      },
+      setDecorations: (type, list) => decorations.set(type, list),
+      /** Every label currently drawn beside the code. */
+      labels: () =>
+        [...decorations.values()].flat().flatMap((d) => d.renderOptions?.after?.contentText ?? []),
+      async edit(build) {
+        const edits = [];
+        build({ replace: (range, newText) => edits.push({ range, newText }) });
+        change(document, edits.reduce((text, e) => replaceRange(text, e.range, e.newText), document.text));
+        return true;
+      },
+    };
+    return editor;
+  }
+
+  const vscode = {
+    Position,
+    Range,
+    Selection,
+    Uri,
+    ThemeColor: class {},
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    InlineCompletionTriggerKind: { Invoke: 0, Automatic: 1 },
+    workspace: {
+      workspaceFolders: [{ uri: Uri.file(root) }],
+      get textDocuments() {
+        return [...documents.values()];
+      },
+      getConfiguration: () => ({ get: (key) => settings[key] }),
+      onDidOpenTextDocument: events.open.event,
+      onDidCloseTextDocument: events.close.event,
+      onDidChangeTextDocument: events.change.event,
+      onDidSaveTextDocument: events.save.event,
+      onDidChangeConfiguration: events.config.event,
+      async openTextDocument(uri) {
+        const document = documents.get(String(uri));
+        if (!document) throw new Error(`no such document: ${uri}`);
+        return document;
+      },
+    },
+    window: {
+      get activeTextEditor() {
+        return activeEditor;
+      },
+      get visibleTextEditors() {
+        return activeEditor ? [activeEditor] : [];
+      },
+      onDidChangeTextEditorSelection: events.select.event,
+      onDidChangeTextEditorVisibleRanges: events.visible.event,
+      createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
+      createStatusBarItem: () => ({ text: "", show() {}, dispose() {} }),
+      createTextEditorDecorationType: () => ({ dispose() {} }),
+      showWarningMessage: (message) => warnings.push(message),
+      showQuickPick: async (items) => quickPick ?? items[0],
+      async showTextDocument(document) {
+        if (activeEditor?.document !== document) activeEditor = createEditor(document);
+        return activeEditor;
+      },
+    },
+    languages: {
+      onDidChangeDiagnostics: events.diagnostics.event,
+      getDiagnostics: (uri) => diagnostics.get(String(uri)) ?? [],
+      registerInlineCompletionItemProvider(_selector, p) {
+        provider = p;
+        return { dispose() {} };
+      },
+    },
+    commands: {
+      registerCommand(name, fn) {
+        commands.set(name, fn);
+        return { dispose() {} };
+      },
+      async executeCommand(name, ...args) {
+        if (name === "setContext") return void contextKeys.set(args[0], args[1]);
+        if (name === "editor.action.inlineSuggest.trigger") return requestGhost(0);
+        if (!commands.has(name)) throw new Error(`command not found: ${name}`);
+        return commands.get(name)(...args);
+      },
+    },
+  };
+
+  /** Ask the provider the way VS Code does, and keep only what VS Code would draw. */
+  async function requestGhost(triggerKind, token) {
+    const { document, selection } = activeEditor;
+    const { items } = await provider.provideInlineCompletionItems(
+      document,
+      selection.active,
+      { triggerKind },
+      token
+    );
+    ghost = items.find((item) => {
+      const edit = { range: item.range, newText: item.insertText };
+      return isGhostText(document.lineAt(item.range.start.line).text, edit, selection.active);
+    });
+    return ghost;
+  }
+
+  return {
+    vscode,
+    addDocument,
+    change,
+    contextKeys,
+    warnings,
+    events,
+    editor: () => activeEditor,
+    ghost: () => ghost?.insertText ?? null,
+    pickNext: (value) => (quickPick = value),
+    async open(name) {
+      const document = documents.get(String(Uri.file(path.join(root, name))));
+      return vscode.window.showTextDocument(document);
+    },
+    moveTo(line, character) {
+      const position = new Position(line, character);
+      activeEditor.selection = new Selection(position, position);
+    },
+    setDiagnostics(name, list) {
+      const uri = Uri.file(path.join(root, name));
+      diagnostics.set(
+        String(uri),
+        list.map((d) => ({ ...d, range: new Range(new Position(...d.from), new Position(...d.to)) }))
+      );
+      events.diagnostics.fire({ uris: [uri] });
+    },
+    /** Type `text` at the cursor, then ask for ghost text as VS Code does after a keystroke. */
+    async type(text, token) {
+      const { document, selection } = activeEditor;
+      ghost = null;
+      const at = selection.active;
+      change(document, replaceRange(document.text, selection, text));
+      const lines = text.split("\n");
+      const column = (lines.length === 1 ? at.character : 0) + lines.at(-1).length;
+      this.moveTo(at.line + lines.length - 1, column);
+      return requestGhost(1, token);
+    },
+    requestGhost,
+    /** Press Tab. VS Code takes it for ghost text; otherwise the extension's keybinding applies. */
+    async tab() {
+      if (ghost) {
+        const { insertText, range, command } = ghost;
+        ghost = null;
+        await activeEditor.edit((b) => b.replace(range, insertText));
+        const lines = insertText.split("\n");
+        const column = (lines.length === 1 ? range.start.character : 0) + lines.at(-1).length;
+        this.moveTo(range.start.line + lines.length - 1, column);
+        return vscode.commands.executeCommand(command.command, ...command.arguments);
+      }
+      if (!contextKeys.get("pointer.hasJumpOrMultiEdit")) return "typed a tab";
+      return vscode.commands.executeCommand("pointer.acceptOrJump");
+    },
+  };
+}

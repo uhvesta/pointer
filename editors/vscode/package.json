@@ -5,30 +5,69 @@
   "version": "0.1.0",
   "publisher": "uhvesta",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.100.0"
   },
-  "categories": ["Machine Learning", "Other"],
-  "activationEvents": ["onStartupFinished"],
-  "main": "./src/extension.mjs",
+  "categories": [
+    "Machine Learning",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/main.js",
   "type": "module",
   "contributes": {
     "commands": [
-      { "command": "pointer.trigger", "title": "Pointer: Trigger Next Edit Prediction" },
-      { "command": "pointer.acceptOrJump", "title": "Pointer: Accept Edit or Jump" },
-      { "command": "pointer.acceptWord", "title": "Pointer: Accept Next Word" },
-      { "command": "pointer.acceptLine", "title": "Pointer: Accept Next Line" },
-      { "command": "pointer.dismiss", "title": "Pointer: Dismiss Prediction" },
-      { "command": "pointer.switchBackend", "title": "Pointer: Switch Backend" },
-      { "command": "pointer.doctor", "title": "Pointer: Run Backend Doctor" },
-      { "command": "pointer.exportTrajectories", "title": "Pointer: Export Trajectories" },
-      { "command": "pointer.stats", "title": "Pointer: Show Telemetry Stats" },
-      { "command": "pointer.status", "title": "Pointer: Show Status" }
+      {
+        "command": "pointer.trigger",
+        "title": "Pointer: Trigger Next Edit Prediction"
+      },
+      {
+        "command": "pointer.acceptOrJump",
+        "title": "Pointer: Accept Edit or Jump"
+      },
+      {
+        "command": "pointer.acceptWord",
+        "title": "Pointer: Accept Next Word"
+      },
+      {
+        "command": "pointer.acceptLine",
+        "title": "Pointer: Accept Next Line"
+      },
+      {
+        "command": "pointer.dismiss",
+        "title": "Pointer: Dismiss Prediction"
+      },
+      {
+        "command": "pointer.toggle",
+        "title": "Pointer: Turn On or Off"
+      },
+      {
+        "command": "pointer.switchBackend",
+        "title": "Pointer: Switch Backend"
+      },
+      {
+        "command": "pointer.doctor",
+        "title": "Pointer: Run Backend Doctor"
+      },
+      {
+        "command": "pointer.exportTrajectories",
+        "title": "Pointer: Export Trajectories"
+      },
+      {
+        "command": "pointer.stats",
+        "title": "Pointer: Show Latency and Acceptance"
+      },
+      {
+        "command": "pointer.status",
+        "title": "Pointer: Show Status"
+      }
     ],
     "keybindings": [
       {
         "command": "pointer.acceptOrJump",
         "key": "tab",
-        "when": "editorTextFocus && pointer.hasJumpOrMultiEdit && !suggestWidgetVisible"
+        "when": "pointer.hasJumpOrMultiEdit && editorTextFocus && !editorReadonly && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !editorTabMovesFocus && !editorHasSelection"
       },
       {
         "command": "pointer.trigger",
@@ -57,12 +96,13 @@
         "pointer.daemonPath": {
           "type": "string",
           "default": "pointerd",
-          "description": "Path to the pointerd binary."
+          "description": "Path to the pointerd binary.",
+          "scope": "machine"
         },
         "pointer.backend": {
           "type": "string",
           "default": "",
-          "description": "Optional backend override (e.g. copilot-sdk, gemini-flash, claude-sonnet, ollama-qwen, openai)."
+          "description": "Backend to use, by its name in the Pointer config. Empty uses the config's active backend."
         },
         "pointer.configPath": {
           "type": "string",
@@ -73,8 +113,47 @@
           "type": "string",
           "default": "",
           "description": "Optional path to persist online calibrator weights."
+        },
+        "pointer.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Suggest edits as you type."
+        },
+        "pointer.disabledLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Language ids that never get suggestions, such as markdown."
+        },
+        "pointer.disabledFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".env*",
+            "*.env",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            "*.pfx",
+            "id_rsa*",
+            "id_ed25519*",
+            "credentials*"
+          ],
+          "description": "File names whose text is never read or sent to a model. * matches anything."
+        },
+        "pointer.predictOnCursorMove": {
+          "type": "boolean",
+          "default": true,
+          "description": "Shortly after an edit, also look for a next edit when the cursor comes to rest somewhere else."
         }
       }
     }
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=10000 test/extension.test.mjs"
   }
 }
