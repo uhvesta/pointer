@@ -188,6 +188,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       async executeCommand(name, ...args) {
         if (name === "setContext") return void contextKeys.set(args[0], args[1]);
         if (name === "editor.action.inlineSuggest.trigger") return requestGhost(0);
+        if (name === "editor.action.inlineSuggest.hide") return void (ghost = null);
         if (!commands.has(name)) throw new Error(`command not found: ${name}`);
         return commands.get(name)(...args);
       },

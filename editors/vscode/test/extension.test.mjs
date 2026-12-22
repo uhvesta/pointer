@@ -165,6 +165,34 @@ test("escape reports a rejection and typing past a suggestion reports it ignored
   ]);
 });
 
+test("escape turns down ghost text too, and takes it off screen", async () => {
+  const action = editAction("a.rs", [edit(at(0, 1), at(0, 1), "yz")]);
+  const { host, messages } = await start({ files: { "a.rs": "" }, actions: [action] });
+  await host.open("a.rs");
+  await host.type("x");
+  assert.equal(host.ghost(), "yz");
+  const { default: manifest } = await import("../package.json", { with: { type: "json" } });
+  const escape = manifest.contributes.keybindings.find((k) => k.key === "escape");
+  assert.match(escape.when, /inlineSuggestionVisible/);
+  await host.vscode.commands.executeCommand(escape.command);
+  assert.equal(host.ghost(), null);
+  assert.deepEqual(await messages("pointer/feedback"), [{ id: "p1", outcome: "rejected" }]);
+});
+
+test("part of a suggestion is not put into text that has changed since", async () => {
+  process.env.FAKE_PARTS = JSON.stringify([edit(at(0, 1), at(0, 1), "y")]);
+  const action = editAction("a.rs", [edit(at(0, 1), at(0, 1), "yz")]);
+  const { host } = await start({ files: { "a.rs": "" }, actions: [action, action] });
+  const document = (await host.open("a.rs")).document;
+  await host.type("x");
+  const accepting = host.vscode.commands.executeCommand("pointer.acceptWord");
+  host.change(document, "x!");
+  await accepting;
+  assert.equal(document.text, "x!");
+  await host.vscode.commands.executeCommand("pointer.acceptWord");
+  assert.equal(document.text, "x!");
+});
+
 test("a missing daemon is reported in the status bar instead of throwing", async () => {
   const { handle } = await start({ files: {}, settings: { daemonPath: "/nope/pointerd" } });
   assert.match(handle.getStatusBarText(), /warning/);

@@ -14,6 +14,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (method === "test/crash") process.exit(3);
   seen.push({ method, params });
   if (id === undefined) return;
+  const parts = JSON.parse(process.env.FAKE_PARTS ?? "[]");
   const results = {
     "pointer/initialize": () => ({ active_backend: "fake", available_backends: ["fake"] }),
     "pointer/predict": () => ({
@@ -21,6 +22,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       action: actions[served++] ?? { kind: "keep" },
       backend: "fake",
     }),
+    "pointer/partialAccept": () => ({ accepted_edit: parts[0] ?? null, remaining_prediction: null }),
     "test/messages": () => seen,
   };
   const result = results[method]?.() ?? { ok: true };

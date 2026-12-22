@@ -87,7 +87,7 @@
       {
         "command": "pointer.dismiss",
         "key": "escape",
-        "when": "editorTextFocus && pointer.hasJumpOrMultiEdit && !suggestWidgetVisible"
+        "when": "editorTextFocus && pointer.hasPrediction && (pointer.hasJumpOrMultiEdit || inlineSuggestionVisible) && !suggestWidgetVisible"
       }
     ],
     "configuration": {

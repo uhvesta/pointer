@@ -375,17 +375,20 @@ export function createPointerExtension(vscode) {
   async function acceptPart(granularity) {
     const editor = vscode.window.activeTextEditor;
     if (!shown || !editor) return null;
-    const { document } = shown;
-    const res = await client.request("pointer/partialAccept", { id: shown.pred.id, granularity });
-    if (!res?.accepted_edit) return null;
+    const { pred, document, version } = shown;
+    const isOutdated = () => editor.document !== document || document.version !== version;
+    if (isOutdated()) return null;
+    const res = await client.request("pointer/partialAccept", { id: pred.id, granularity });
+    if (!res?.accepted_edit || isOutdated()) return null;
     const accepted = toEditorEdits(document, [res.accepted_edit]);
     const rest = res.remaining_prediction;
     clearShown();
     // VS Code asks again as soon as the text changes; answer that with what is left.
-    followUp = { document, version: document.version + 1, pred: Promise.resolve(rest) };
-    await applyEdits(editor, accepted);
+    followUp = { document, version: version + 1, pred: Promise.resolve(rest) };
+    if (!(await applyEdits(editor, accepted))) return null;
     moveCursor(editor, endOfEdits(accepted));
-    show(rest, document, editor.selection.active);
+    if (rest) show(rest, document, editor.selection.active);
+    else await continueFrom(editor);
     return res;
   }
 
@@ -555,7 +558,10 @@ export function createPointerExtension(vscode) {
       command("pointer.acceptOrJump", acceptOrJump),
       command("pointer.acceptWord", () => acceptPart("word")),
       command("pointer.acceptLine", () => acceptPart("line")),
-      command("pointer.dismiss", () => clearShown({ outcome: "rejected" })),
+      command("pointer.dismiss", () => {
+        clearShown({ outcome: "rejected" });
+        return vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
+      }),
       command("pointer.trigger", async () => {
         const editor = vscode.window.activeTextEditor;
         return editor ? predictAndShow(editor, "explicit") : null;
