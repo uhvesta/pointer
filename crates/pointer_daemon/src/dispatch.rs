@@ -71,6 +71,8 @@ struct Flight {
     uri: String,
     /// Set when this fetches the edit at a place the user may jump to next.
     prefetch: Option<JumpTarget>,
+    /// Set when it was made ahead of time, and the user has since asked for just that.
+    was_prefetch: bool,
     cancel: Arc<AtomicBool>,
     abandon_at: Option<Instant>,
 }
@@ -150,6 +152,7 @@ impl<W: Write> Dispatcher<W> {
                 // The user jumped before the edit there was back. It is on its way already.
                 Some(target) if target.uri == request.uri && target.position.line == request.position.line => {
                     flight.prefetch = None;
+                    flight.was_prefetch = true;
                     ticket = Some(flight.ticket);
                 }
                 Some(_) => continue,
@@ -225,6 +228,7 @@ impl<W: Write> Dispatcher<W> {
             ticket,
             uri: prepared.ctx.uri.clone(),
             prefetch,
+            was_prefetch: false,
             cancel: Arc::clone(&cancel),
             abandon_at: None,
         });
@@ -239,37 +243,50 @@ impl<W: Write> Dispatcher<W> {
 
     fn land(&mut self, ticket: u64, prepared: PreparedPrediction, result: Result<(BackendCompletion, u64)>) {
         self.threads -= 1;
-        let Some(at) = self.flights.iter().position(|flight| flight.ticket == ticket) else {
-            return;
-        };
-        let flight = self.flights.remove(at);
+        let at = self.flights.iter().position(|flight| flight.ticket == ticket);
+        let Some(flight) = at.and_then(|at| self.flights.remove(at)) else { return };
         let state = Arc::clone(&self.state);
         let mut state = state.lock().expect("daemon mutex");
-        if let Some(target) = flight.and_then(|flight| flight.prefetch) {
+        if let Some(target) = flight.prefetch {
             if let Ok((completion, _)) = result {
                 state.engine.finalize_prefetch(target, prepared, completion);
             }
             return;
         }
+        let Some(mut waiting) = self.waiting.take() else {
+            if let Ok((completion, elapsed_ms)) = result {
+                state.engine.keep_for_later(prepared, completion, elapsed_ms);
+            }
+            return;
+        };
 
+        let is_own = waiting.ticket == Some(ticket);
+        let is_current = state.engine.is_current(&prepared);
+        // Made for the same text, but for another place in it.
+        let is_elsewhere = !is_own && is_current && waiting.request.position != prepared.ctx.cursor;
         let prediction = match result {
-            Ok((completion, elapsed_ms)) => state.engine.finalize_prediction(prepared, completion, elapsed_ms),
-            Err(error) => {
-                if let Some(waiting) = &mut self.waiting {
-                    waiting.error = Some(error);
+            Ok((completion, elapsed_ms)) => {
+                waiting.error = None;
+                if is_elsewhere {
+                    state.engine.keep_for_later(prepared, completion, elapsed_ms);
+                    state.engine.keep_prediction(0, 0)
+                } else {
+                    state.engine.finalize_prediction(prepared, completion, elapsed_ms)
                 }
+            }
+            Err(error) => {
+                waiting.error = Some(error);
                 state.engine.keep_prediction(0, 0)
             }
         };
-        let Some(waiting) = self.waiting.take() else {
-            // It stays in the cache, for when the user types on or comes back.
-            state.engine.withdraw(&prediction.id);
-            return;
-        };
         let has_answer = prediction.action != PredictionAction::Keep;
+        if !has_answer && is_own && flight.was_prefetch && !is_current {
+            // The text turned out differently from what was expected. Ask again.
+            waiting.ticket = None;
+        }
         let more_to_come = !self.flights.is_empty() || waiting.ticket.is_none();
-        let was_its_own = waiting.ticket == Some(ticket) && waiting.error.is_none();
-        if !has_answer && !was_its_own && more_to_come {
+        let is_settled = is_own && waiting.ticket.is_some() && waiting.error.is_none();
+        if !has_answer && !is_settled && more_to_come {
             self.waiting = Some(waiting);
             return;
         }
@@ -309,7 +326,8 @@ mod tests {
     /// Answers from what the prompt contains, after a delay.
     struct Model {
         delay: Duration,
-        /// `(when the prompt contains this, reply with this)`, first match wins.
+        /// `(when the region contains this, reply with this)`, first match wins. `<here>` and
+        /// `<below>` stand for the tags around the cursor.
         replies: Vec<(&'static str, &'static str)>,
         asked: AtomicUsize,
         stopped: AtomicUsize,
@@ -340,7 +358,14 @@ mod tests {
             }
             let region = prompt.prompt.rsplit("### Editable Region").next().unwrap_or_default();
             let reply = self.replies.iter().find(|(needle, _)| region.contains(needle)).map(|(_, reply)| *reply);
-            Ok(BackendCompletion::new(reply.unwrap_or("<|marker_1|><|marker_1|>"), "model", 0))
+            anyhow::ensure!(reply != Some("fail"), "the server is busy");
+            let above = region.split("<|user_cursor|>").next().unwrap_or_default();
+            let here = above.matches("<|marker_").count();
+            let reply = reply
+                .unwrap_or("<|marker_1|><|marker_1|>")
+                .replace("<here>", &format!("<|marker_{here}|>"))
+                .replace("<below>", &format!("<|marker_{}|>", here + 1));
+            Ok(BackendCompletion::new(reply, "model", 0))
         }
     }
 
@@ -429,6 +454,14 @@ mod tests {
 
     const TOTAL: &str = "<|marker_1|>\nlet total = compute(items);\n<|marker_2|>";
 
+    fn renamed_signature(editor: &mut Editor) -> String {
+        let gap = (0..100).map(|i| format!("\nlet v{i} = 1;")).collect::<String>();
+        let after = format!("{gap}\nfn caller() {{ load() }}");
+        editor.set_text("a.rs", &format!("fn load() {{ get() }}{after}"));
+        editor.set_text("a.rs", &format!("fn load(id: u8) {{ get() }}{after}"));
+        after
+    }
+
     fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -514,6 +547,75 @@ mod tests {
         editor.ask(2, "b.rs", first["next_jump"]["position"]["line"].as_u64().unwrap() as usize, 14, 0);
         assert_eq!(editor.answer_to(2)["kind"], "edit");
         assert_eq!(editor.asked(), 2);
+    }
+
+    const BODY: (&str, &str) = ("{ get() }", "<|marker_1|>\nfn load(id: u8) {\n    get(id)\n}\n<|marker_2|>");
+
+    #[test]
+    fn a_jump_within_the_file_uses_the_edit_fetched_ahead_of_it() {
+        let mut editor = Editor::start(150, &[BODY, ("caller", "<here>\nfn caller() { load(1) }\n<below>")]);
+        let after = renamed_signature(&mut editor);
+        editor.ask(1, "a.rs", 0, 14, 0);
+        let line = editor.answer_to(1)["next_jump"]["position"]["line"].as_u64().unwrap() as usize;
+        editor.set_text("a.rs", &format!("fn load(id: u8) {{\n    get(id)\n}}{after}"));
+        // The answer says where the call is now, and accepting adds two lines above it.
+        editor.ask(2, "a.rs", line + 2, 14, 0);
+        assert_eq!(editor.answer_to(2)["edits"][0]["range"]["start"]["line"], line + 2);
+        assert_eq!(editor.asked(), 2);
+    }
+
+    #[test]
+    fn an_edit_fetched_for_text_that_turned_out_differently_is_asked_for_again() {
+        let mut editor = Editor::start(150, &[BODY, ("load() }", "<here>\nfn caller() { load(1) }\n<below>")]);
+        let after = renamed_signature(&mut editor);
+        editor.ask(1, "a.rs", 0, 14, 0);
+        let line = editor.answer_to(1)["next_jump"]["position"]["line"].as_u64().unwrap() as usize;
+        // One of the user's own, as long as the suggestion.
+        editor.set_text("a.rs", &format!("fn load(id: u8) {{\n    fetch(id)\n}}{after}"));
+        editor.ask(2, "a.rs", line + 2, 14, 0);
+        assert_eq!(editor.answer_to(2)["kind"], "edit");
+        assert_eq!(editor.asked(), 3);
+    }
+
+    #[test]
+    fn a_reply_for_another_place_in_the_same_text_is_not_shown_here() {
+        let mut editor = Editor::start(
+            200,
+            &[
+                ("v5<|user_cursor|>", "<here>\nfar\n<below>"),
+                ("v150<|user_cursor|>", "<here>\nnear\n<below>"),
+            ],
+        );
+        let text: Vec<String> = (0..200).map(|i| format!("v{i} = old({i});")).collect();
+        editor.set_text("a.rs", &text.join("\n"));
+        editor.ask(1, "a.rs", 5, 2, 0);
+        pause(100);
+        editor.ask(2, "a.rs", 150, 4, 0);
+        assert_eq!(editor.answer_to(2)["edits"][0]["range"]["start"]["line"], 150);
+    }
+
+    #[test]
+    fn a_failure_on_the_way_is_not_reported_when_the_answer_came_after_all() {
+        let mut editor = Editor::start(150, &[("let <|", "fail"), ("let", "<|marker_1|><|marker_1|>")]);
+        editor.set_text("a.rs", "let ");
+        editor.ask(1, "a.rs", 0, 4, 0);
+        pause(50);
+        editor.set_text("a.rs", "let x");
+        editor.ask(2, "a.rs", 0, 5, 0);
+        assert_eq!(editor.answer_to(2)["kind"], "keep");
+    }
+
+    #[test]
+    fn a_message_that_makes_no_sense_gets_an_error_and_nothing_else_stops() {
+        let mut editor = Editor::start(10, &[("let", TOTAL)]);
+        editor.set_text("a.rs", "let ");
+        for (line, code) in [(&b"{\"id\":7,\"params\":{}}\n"[..], -32600), (b"{\"id\":\n", -32700), (b"{\"a\":\"\xff\"}\n", -32700), (b"hello\n", -32700)] {
+            editor.to_daemon.write_all(line).unwrap();
+            let (answer, _) = editor.answers.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(answer["error"]["code"], code, "{answer}");
+        }
+        editor.ask(1, "a.rs", 0, 4, 0);
+        assert_eq!(editor.answer_to(1)["kind"], "edit");
     }
 
     #[test]

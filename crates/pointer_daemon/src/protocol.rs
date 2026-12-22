@@ -112,44 +112,61 @@ pub enum Framing {
     JsonLines,
 }
 
+/// What came in from the editor.
+#[derive(Debug)]
+pub enum Incoming {
+    Request(RpcRequest),
+    /// Something that is no request, and what to answer.
+    Malformed(RpcResponse),
+}
+
+impl Incoming {
+    fn parse(bytes: &[u8]) -> Self {
+        let value: Value = match serde_json::from_slice(bytes) {
+            Ok(value) => value,
+            Err(error) => return Self::Malformed(RpcResponse::err(Value::Null, -32700, error.to_string())),
+        };
+        let id = value["id"].clone();
+        match serde_json::from_value(value) {
+            Ok(request) => Self::Request(request),
+            Err(error) => Self::Malformed(RpcResponse::err(id, -32600, error.to_string())),
+        }
+    }
+}
+
 /// Read one JSON-RPC message from `reader`, auto-detecting `Content-Length:` vs raw JSON lines.
-pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<(RpcRequest, Framing)>> {
-    let mut first_line = String::new();
+/// `None` at the end of the input.
+pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<(Incoming, Framing)>> {
+    let mut line = Vec::new();
     loop {
-        first_line.clear();
-        let n = reader.read_line(&mut first_line)?;
-        if n == 0 {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(None);
         }
-        let trimmed = first_line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('{') {
-            let req: RpcRequest = serde_json::from_str(trimmed)?;
-            return Ok(Some((req, Framing::JsonLines)));
+        let is_header = !trimmed.starts_with(b"{") && trimmed.contains(&b':');
+        if !is_header {
+            return Ok(Some((Incoming::parse(trimmed), Framing::JsonLines)));
         }
         // LSP Content-Length header framing.
-        let mut content_length: Option<usize> = parse_content_length(trimmed);
+        let mut content_length = parse_content_length(&String::from_utf8_lossy(trimmed));
         loop {
-            let mut header = String::new();
-            let h = reader.read_line(&mut header)?;
-            if h == 0 {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
                 return Ok(None);
             }
-            let h_trimmed = header.trim();
-            if h_trimmed.is_empty() {
+            let header = line.trim_ascii();
+            if header.is_empty() {
                 break;
             }
-            if let Some(len) = parse_content_length(h_trimmed) {
-                content_length = Some(len);
-            }
+            content_length = parse_content_length(&String::from_utf8_lossy(header)).or(content_length);
         }
-        let len = content_length.unwrap_or(0);
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
-        let req: RpcRequest = serde_json::from_slice(&buf)?;
-        return Ok(Some((req, Framing::ContentLength)));
+        let mut body = vec![0u8; content_length.unwrap_or(0)];
+        reader.read_exact(&mut body)?;
+        return Ok(Some((Incoming::parse(&body), Framing::ContentLength)));
     }
 }
 
@@ -195,8 +212,30 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
     let dispatcher = Dispatcher::new(Arc::clone(&state), Arc::clone(&writer), receiver, events.clone());
     let dispatcher = std::thread::spawn(move || dispatcher.run());
 
-    let mut last = Event::EndOfInput;
-    while let Some((req, framing)) = read_message(&mut reader)? {
+    let result = read_requests(&mut reader, &writer, &state, &events);
+    let _ = events.send(match result {
+        Ok(true) => Event::Shutdown,
+        _ => Event::EndOfInput,
+    });
+    let _ = dispatcher.join();
+    result.map(|_| ())
+}
+
+/// Read until the input ends, or until the editor asks for a shutdown (`true`).
+fn read_requests<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &Arc<Mutex<W>>,
+    state: &Arc<Mutex<DaemonState>>,
+    events: &mpsc::Sender<Event>,
+) -> Result<bool> {
+    while let Some((incoming, framing)) = read_message(reader)? {
+        let req = match incoming {
+            Incoming::Request(req) => req,
+            Incoming::Malformed(response) => {
+                write_shared(writer, &response, framing);
+                continue;
+            }
+        };
         match req.method.as_str() {
             "$/cancelRequest" => {
                 if let Some(id) = req.params.get("id") {
@@ -205,33 +244,29 @@ pub fn serve_connection<R: BufRead, W: Write + Send + 'static>(
             }
             "pointer/predict" => {
                 let Some(id) = req.id else { continue };
-                match predict_now(&state, &id, framing, &req.params) {
+                match predict_now(state, &id, framing, &req.params) {
                     Ok(Ok(prediction)) => {
                         let _ = events.send(Event::AnsweredElsewhere);
-                        write_shared(&writer, &RpcResponse::ok(id, serde_json::to_value(prediction)?), framing);
+                        write_shared(writer, &RpcResponse::ok(id, serde_json::to_value(prediction)?), framing);
                     }
                     Ok(Err(request)) => {
                         let _ = events.send(Event::Predict(request));
                     }
-                    Err(e) => write_shared(&writer, &RpcResponse::err(id, -32000, e.to_string()), framing),
+                    Err(e) => write_shared(writer, &RpcResponse::err(id, -32000, e.to_string()), framing),
                 }
             }
             method => {
                 let is_shutdown = method == "pointer/shutdown";
-                if let Some(resp) = handle_request(&state, req) {
-                    write_shared(&writer, &resp, framing);
+                if let Some(resp) = handle_request(state, req) {
+                    write_shared(writer, &resp, framing);
                 }
                 if is_shutdown || state.lock().expect("daemon mutex").shutdown {
-                    last = Event::Shutdown;
-                    break;
+                    return Ok(true);
                 }
             }
         }
     }
-
-    let _ = events.send(last);
-    let _ = dispatcher.join();
-    Ok(())
+    Ok(false)
 }
 
 /// Answer `pointer/predict` from the cache, or say what to ask the model.
