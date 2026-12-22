@@ -217,6 +217,14 @@ impl OnlineCalibrator {
         }
     }
 
+    /// The user undid a suggestion that they had accepted.
+    pub fn take_back_accept(&mut self) {
+        self.accepted_count = self.accepted_count.saturating_sub(1);
+        self.rejected_count += 1;
+        self.consecutive_rejections = self.consecutive_rejections.saturating_add(1);
+        self.accept_ema *= 0.9;
+    }
+
     fn predict_with_context(&self, features: &PredictionFeatures, lang: &str, backend: &str) -> f32 {
         let mut z = self.bias
             + self.language_biases.get(lang).copied().unwrap_or(0.0)
