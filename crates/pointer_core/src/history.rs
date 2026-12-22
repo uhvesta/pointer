@@ -43,6 +43,13 @@ impl EditHunk {
         self.start_line + self.new_lines.len()
     }
 
+    /// Stay on the same code when `later` adds or removes lines above it.
+    fn follow(&mut self, later: &EditHunk) {
+        if self.uri == later.uri && self.start_line >= later.start_line + later.old_lines.len() {
+            self.start_line = self.start_line + later.new_lines.len() - later.old_lines.len();
+        }
+    }
+
     /// True if this hunk is a no-op (e.g. user typed something and then deleted it back).
     pub fn is_noop(&self) -> bool {
         self.old_lines == self.new_lines
@@ -137,6 +144,9 @@ pub struct EditHistoryConfig {
     pub merge_radius: usize,
     /// Number of surrounding unchanged context lines to store per hunk.
     pub context_lines: usize,
+    /// A hunk this long is a finished piece of work. What comes after it, even nearby, is kept
+    /// apart, or the latest small change would drown in it.
+    pub longest_hunk: usize,
 }
 
 impl Default for EditHistoryConfig {
@@ -145,6 +155,7 @@ impl Default for EditHistoryConfig {
             max_history: 6,
             merge_radius: 3,
             context_lines: 1,
+            longest_hunk: 24,
         }
     }
 }
@@ -184,8 +195,12 @@ impl EditHistory {
 
         if let Some(active) = &mut self.active
             && active.uri == delta.uri
+            && active.new_lines.len() < self.config.longest_hunk
             && hunks_overlap_or_adjacent(active, &delta, self.config.merge_radius)
         {
+            for hunk in &mut self.history {
+                hunk.follow(&delta);
+            }
             merge_into_active(active, &delta, pre_lines, post_lines, self.config.context_lines);
             if active.is_noop() {
                 self.active = None;
@@ -194,6 +209,9 @@ impl EditHistory {
         }
 
         self.flush_active();
+        for hunk in &mut self.history {
+            hunk.follow(&delta);
+        }
         self.active = Some(delta);
     }
 
@@ -308,7 +326,7 @@ impl EditHistory {
 }
 
 /// Compute the minimal localized changed line span between `pre` and `post`.
-fn compute_localized_hunk(
+pub(crate) fn compute_localized_hunk(
     uri: &str,
     pre: &[String],
     post: &[String],
@@ -570,5 +588,30 @@ mod tests {
         );
         let sig = history.format_refactor_signals(5);
         assert!(sig.contains("Renamed identifier `userId` -> `accountId` in `src/user.ts`"));
+    }
+
+    #[test]
+    fn older_edits_keep_their_place_when_lines_are_added_above_them() {
+        let text = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let body: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
+        let mut below = body.clone();
+        below[15] = "changed".into();
+        let above = [text(&["new", "newer"]), below.clone()].concat();
+        let mut history = EditHistory::default();
+        history.record_edit("a.rs", &body, &below);
+        history.record_edit("a.rs", &below, &above);
+        let starts: Vec<usize> = history.recent_hunks(5).iter().map(|h| h.start_line).collect();
+        assert_eq!(starts, [17, 0]);
+    }
+
+    #[test]
+    fn a_small_change_after_a_long_one_stands_by_itself() {
+        let long: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+        let mut tweaked = long.clone();
+        tweaked[3] = "tweak".into();
+        let mut history = EditHistory::default();
+        history.record_edit("a.rs", &[], &long);
+        history.record_edit("a.rs", &long, &tweaked);
+        assert_eq!(history.recent_hunks(1)[0].new_lines, ["tweak"]);
     }
 }

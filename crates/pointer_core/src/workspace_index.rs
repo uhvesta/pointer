@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::context::split_lines;
+use crate::context::{parse_declaration_name, split_lines};
 use crate::history::extract_identifiers;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -62,6 +62,8 @@ pub struct WorkspaceIndex {
     file_symbols: HashMap<String, Vec<String>>,
     /// Maps identifier -> list of `(uri, 0-indexed line)` hits.
     inverted: HashMap<String, Vec<SymbolHit>>,
+    /// Maps the name of a type or function to the places that declare it.
+    declarations: HashMap<String, Vec<SymbolHit>>,
 }
 
 impl WorkspaceIndex {
@@ -71,6 +73,7 @@ impl WorkspaceIndex {
         self.files.clear();
         self.file_symbols.clear();
         self.inverted.clear();
+        self.declarations.clear();
 
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -109,22 +112,18 @@ impl WorkspaceIndex {
 
     /// Add or refresh a single file in the index (e.g. on save) in O(symbols in file).
     pub fn index_file_content(&mut self, relative_uri: String, text: &str) {
-        if let Some(old_syms) = self.file_symbols.remove(&relative_uri) {
-            for sym in old_syms {
-                if let Some(hits) = self.inverted.get_mut(&sym) {
-                    hits.retain(|h| h.uri != relative_uri);
-                    if hits.is_empty() {
-                        self.inverted.remove(&sym);
-                    }
-                }
-            }
-        }
+        self.forget_symbols(&relative_uri);
 
         let lines = split_lines(text);
         let outline = extract_outline(&lines);
         let mut seen_syms = BTreeSet::new();
 
         for (line_idx, line) in lines.iter().enumerate() {
+            if let Some(name) = declared_name(line) {
+                let hit = SymbolHit { uri: relative_uri.clone(), line: line_idx };
+                seen_syms.insert(name.clone());
+                self.declarations.entry(name).or_default().push(hit);
+            }
             let idents = extract_identifiers(std::slice::from_ref(line));
             for ident in idents {
                 seen_syms.insert(ident.clone());
@@ -153,16 +152,25 @@ impl WorkspaceIndex {
     /// Remove a file and all of its inverted symbol hits from the index.
     pub fn remove_file(&mut self, relative_uri: &str) {
         self.files.remove(relative_uri);
-        if let Some(old_syms) = self.file_symbols.remove(relative_uri) {
-            for sym in old_syms {
-                if let Some(hits) = self.inverted.get_mut(&sym) {
-                    hits.retain(|h| h.uri != relative_uri);
+        self.forget_symbols(relative_uri);
+    }
+
+    fn forget_symbols(&mut self, uri: &str) {
+        for symbol in self.file_symbols.remove(uri).unwrap_or_default() {
+            for index in [&mut self.inverted, &mut self.declarations] {
+                if let Some(hits) = index.get_mut(&symbol) {
+                    hits.retain(|h| h.uri != uri);
                     if hits.is_empty() {
-                        self.inverted.remove(&sym);
+                        index.remove(&symbol);
                     }
                 }
             }
         }
+    }
+
+    /// Where `name` is declared as a type, a function or a constant.
+    pub fn declarations_of(&self, name: &str) -> &[SymbolHit] {
+        self.declarations.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// Return deterministic compact outlines `(uri, outline)` for unopened files whose
@@ -249,6 +257,40 @@ impl WorkspaceIndex {
         }
         Some(out)
     }
+}
+
+/// The name that `line` gives to a type, a function or a constant that other code may use.
+fn declared_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("impl") {
+        return None;
+    }
+    if let Some(name) = parse_declaration_name(trimmed) {
+        return Some(name);
+    }
+    if let Some(name) = method_name(trimmed) {
+        return Some(name);
+    }
+    // At the top level only: inside a function these are nobody else's business.
+    let rest = line.strip_prefix("export ").or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+    let rest = rest.strip_prefix("const ").or_else(|| rest.strip_prefix("static "))?;
+    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The name in `public static String shortDate(Instant when) {` or `apply(code: string): void {`.
+fn method_name(line: &str) -> Option<String> {
+    const NOT_NAMES: [&str; 14] = [
+        "if", "for", "while", "switch", "match", "catch", "return", "new", "else", "do", "with", "using", "function",
+        "sizeof",
+    ];
+    let (before, _) = line.strip_suffix('{')?.split_once('(')?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || " _<>[],*&:?".contains(c);
+    let words: Vec<&str> = before.split_whitespace().collect();
+    let name = words.last()?.trim_start_matches(['*', '&']);
+    let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let is_code = before.chars().all(is_plain) && words.iter().all(|w| !NOT_NAMES.contains(w));
+    (is_name && !name.is_empty() && is_code).then(|| name.to_owned())
 }
 
 fn is_source_file(path: &Path) -> bool {

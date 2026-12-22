@@ -166,6 +166,21 @@ pub fn carry_position(base: &[String], current: &[String], position: Position) -
     Position::new((position.line + current.len()).saturating_sub(base.len()), position.column)
 }
 
+/// The text inside `range`.
+pub fn text_between(lines: &[String], Range { start, end }: Range) -> String {
+    let (Some(first), Some(last)) = (lines.get(start.line), lines.get(end.line)) else { return String::new() };
+    if start.line == end.line {
+        return first.chars().take(end.column).skip(start.column).collect();
+    }
+    let mut text = suffix(first, start.column).to_owned();
+    for line in &lines[start.line + 1..end.line] {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    text + prefix(last, end.column)
+}
+
 /// `lines` with `edits` applied.
 pub fn apply_all(lines: &[String], edits: &[TextEdit]) -> Vec<String> {
     let mut edits: Vec<&TextEdit> = edits.iter().collect();

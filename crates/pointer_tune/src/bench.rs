@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use pointer_backends::MockBackend;
 use pointer_core::{
-    EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, TriggerKind,
+    EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ use crate::dataset::edit_similarity;
 use crate::eval::apply_text_edits;
 
 const CASES: &str = include_str!("../bench/cases.txt");
+const CONTEXT_CASES: &str = include_str!("../bench/context.txt");
 const CURSOR: char = '‸';
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +34,10 @@ struct Case {
     name: String,
     path: String,
     others: Vec<(String, String)>,
+    /// Files of the project that are not open.
+    on_disk: Vec<(String, String)>,
+    /// What the prompt has to hold.
+    needs: Vec<String>,
     before: Option<String>,
     now: String,
     cursor: Position,
@@ -88,6 +94,7 @@ fn parse_cases(text: &str) -> Result<Vec<Case>> {
 
 fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
     let (mut before, mut now, mut others, mut wanted, mut want) = (None, None, Vec::new(), Vec::new(), None);
+    let (mut on_disk, mut needs) = (Vec::new(), Vec::new());
     for section in format!("\n{body}").split("\n--- ").skip(1) {
         let (heading, content) = section.split_once('\n').unwrap_or((section, ""));
         let content = format!("{}\n", content.trim_end_matches('\n'));
@@ -95,6 +102,8 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
             ("before", _) => before = Some(content),
             ("now", _) => now = Some(content),
             ("file", other) => others.push((other.to_owned(), content)),
+            ("disk", path) => on_disk.push((path.to_owned(), content)),
+            ("needs", _) => needs = content.lines().map(|line| line.trim().to_owned()).collect(),
             ("want", _) => wanted.push(content),
             ("quiet", _) => want = Some(Want::Quiet),
             ("jump", place) => {
@@ -110,6 +119,7 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
     let cursor = Position::new(head.matches('\n').count(), last_line.chars().count());
     let want = match want {
         Some(want) => want,
+        None if !needs.is_empty() => Want::Quiet,
         None if wanted.is_empty() => bail!("nothing wanted"),
         None => Want::Text(wanted),
     };
@@ -117,6 +127,8 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
         name: name.to_owned(),
         path: path.to_owned(),
         others,
+        on_disk,
+        needs,
         before,
         now: format!("{head}{tail}"),
         cursor,
@@ -132,6 +144,7 @@ fn language_of(path: &str) -> &'static str {
         "py" => "python",
         "go" => "go",
         "css" => "css",
+        "java" => "java",
         "json" => "json",
         "md" => "markdown",
         _ => "plaintext",
@@ -171,7 +184,8 @@ fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
     (outcome, got)
 }
 
-fn run_case(backend: &Arc<dyn PredictionBackend>, case: &Case) -> CaseResult {
+/// An engine in the state that `case` describes.
+fn set_up(backend: &Arc<dyn PredictionBackend>, case: &Case) -> PointerEngine {
     // The confidence gate learns from one person's habits, so it says nothing about the model.
     let config = EngineConfig { enable_calibration_gate: false, ..EngineConfig::default() };
     let mut engine = PointerEngine::new(Arc::clone(backend), config);
@@ -184,6 +198,47 @@ fn run_case(backend: &Arc<dyn PredictionBackend>, case: &Case) -> CaseResult {
         engine.did_change(&case.path, &case.now, 2);
     }
     engine.did_move_cursor(&case.path, case.cursor);
+    engine
+}
+
+/// The cases of `context.txt`, with what each prompt lacks.
+pub fn missing_context(format: PromptFormat) -> Result<Vec<(String, Vec<String>)>> {
+    // `{140}` stands for that many lines of other code.
+    let filler: Vec<String> = (0..140).map(|i| format!("const FILLER_{i}: u32 = {i};")).collect();
+    let cases = parse_cases(&CONTEXT_CASES.replace("{140}", &filler.join("\n")))?;
+    let backend: Arc<dyn PredictionBackend> = Arc::new(MockBackend::new("none", format, ""));
+    let root = std::env::temp_dir().join(format!("pointer-context-{}-{format:?}", std::process::id()));
+    let mut results = Vec::new();
+    for case in cases {
+        let project = root.join(&case.name);
+        for (path, text) in &case.on_disk {
+            let path = project.join(path);
+            std::fs::create_dir_all(path.parent().context("a file needs a folder")?)?;
+            std::fs::write(path, text)?;
+        }
+        let mut engine = set_up(&backend, &case);
+        engine.index_workspace(&project);
+        let prepared = engine.prepare_prediction(&case.path, case.cursor, TriggerKind::Automatic);
+        let prompt = prepared.context("no prompt")?.prompt;
+        let held = prompt.prompt.replace("<|user_cursor|>", "") + prompt.suffix.as_deref().unwrap_or_default();
+        let missing = case.needs.iter().filter(|need| !held.contains(need.as_str())).cloned().collect();
+        results.push((case.name, missing));
+    }
+    let _ = std::fs::remove_dir_all(root);
+    Ok(results)
+}
+
+pub fn format_context(format: PromptFormat, results: &[(String, Vec<String>)]) -> String {
+    let complete = results.iter().filter(|(_, missing)| missing.is_empty()).count();
+    let mut out = format!("{format:?}: {complete} of {} prompts hold what the edit depends on\n", results.len());
+    for (name, missing) in results.iter().filter(|(_, missing)| !missing.is_empty()) {
+        out.push_str(&format!("  {name} lacks: {}\n", missing.join(" / ")));
+    }
+    out
+}
+
+fn run_case(backend: &Arc<dyn PredictionBackend>, case: &Case) -> CaseResult {
+    let mut engine = set_up(backend, case);
     let (outcome, got, latency_ms) = match engine.predict(&case.path, case.cursor, TriggerKind::Automatic) {
         Ok(prediction) => {
             let (outcome, got) = judge(case, &prediction.action);
@@ -278,7 +333,7 @@ pub fn format_bench(reports: &[BenchReport], show: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pointer_core::{BackendCompletion, CompiledPrompt, PromptFormat};
+    use pointer_core::{BackendCompletion, CompiledPrompt};
 
     /// Knows what every case wants, and writes it the way a model is asked to.
     struct Oracle {
@@ -335,6 +390,15 @@ mod tests {
             let report = run_bench(&oracle, 1).unwrap();
             let missed: Vec<_> = report.cases.iter().filter(|c| c.outcome != Outcome::Right).collect();
             assert!(missed.is_empty(), "{format:?}: {missed:#?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_holds_what_a_good_suggestion_depends_on() {
+        for format in [PromptFormat::EditSpan, PromptFormat::Zeta2_1] {
+            let lacking: Vec<_> =
+                missing_context(format).unwrap().into_iter().filter(|(_, missing)| !missing.is_empty()).collect();
+            assert!(lacking.is_empty(), "{format:?}: {lacking:#?}");
         }
     }
 
