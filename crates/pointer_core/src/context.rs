@@ -11,11 +11,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{EditHistory, extract_identifiers};
-use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, TriggerKind};
+use crate::history::{EditHistory, EditHunk, extract_identifiers};
+use crate::noise::LastEdit;
+use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::workspace_index::WorkspaceIndex;
 
 /// Snapshot of an open document tracked by Pointer.
@@ -51,6 +53,21 @@ impl DocumentState {
     pub fn line_count(&self) -> usize {
         self.lines.len()
     }
+
+    /// The text inside `range`, or nothing if it lies outside the document.
+    pub fn text_in(&self, range: Range) -> String {
+        let Some(lines) = self.lines.get(range.start.line..=range.end.line) else {
+            return String::new();
+        };
+        let mut out: Vec<String> = lines.to_vec();
+        if let Some(last) = out.last_mut() {
+            *last = last.chars().take(range.end.column).collect();
+        }
+        if let Some(first) = out.first_mut() {
+            *first = first.chars().skip(range.start.column).collect();
+        }
+        out.join("\n")
+    }
 }
 
 /// A recently viewed viewport region (Supermaven-style passive reading context).
@@ -79,6 +96,9 @@ pub struct ContextSnippet {
 pub struct JumpCandidate {
     pub target: JumpTarget,
     pub score: u32,
+    /// The user's own edit broke this place: it still uses a name they removed, or has an error
+    /// about something they changed. Only these are worth offering without the model's say-so.
+    pub broken_by_edit: bool,
 }
 
 /// Parameters controlling editable window size and prompt token budget.
@@ -128,8 +148,12 @@ pub struct PredictionContext {
     pub uri: DocumentUri,
     pub language_id: String,
     pub document_version: u64,
+    /// The whole document this context was built from.
+    pub document: Arc<Vec<String>>,
     pub cursor: Position,
     pub trigger: TriggerKind,
+    /// The latest edit, when it was in this file.
+    pub last_edit: Option<LastEdit>,
     /// Stable cross-file snippets, deterministically sorted by `(uri, start_line)` for KV-cache hits.
     pub cross_file_snippets: Vec<ContextSnippet>,
     /// Read-only lines above the editable region (`[prefix_start, editable_start)`).
@@ -147,6 +171,8 @@ pub struct PredictionContext {
     pub diagnostics: Vec<(DocumentUri, Diagnostic)>,
     /// NES-formatted recent merged edit trajectory.
     pub edit_trajectory: String,
+    /// The edits behind `edit_trajectory`, oldest first.
+    pub recent_edits: Vec<EditHunk>,
     /// Ranked same-file and cross-file jump candidates.
     pub jump_candidates: Vec<JumpCandidate>,
     /// Changed identifiers from recent edits (used by online confidence calibrator).
@@ -399,6 +425,12 @@ impl WorkspaceContext {
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
         let removed_symbols = history.recent_removed_symbols(config.history_hunks);
+        let broken_names = history.recent_removed_declarations(config.history_hunks);
+        // Adding a parameter called `id` changes no name long enough to search for, but it does
+        // change every caller.
+        let signature_changed = history.recent_hunks(1).last().is_some_and(|hunk| {
+            hunk.uri == doc.uri && hunk.new_lines.iter().any(|l| parse_declaration_name(l.trim()).is_some())
+        });
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
 
@@ -409,6 +441,8 @@ impl WorkspaceContext {
             editable_end,
             &changed_symbols,
             &removed_symbols,
+            &broken_names,
+            signature_changed,
             &local_symbols,
             &imports,
             config,
@@ -443,8 +477,14 @@ impl WorkspaceContext {
             uri: doc.uri.clone(),
             language_id: doc.language_id.clone(),
             document_version: doc.version,
+            document: Arc::new(doc.lines.clone()),
             cursor: clamped_cursor,
             trigger,
+            last_edit: history.recent_hunks(1).last().filter(|h| h.uri == doc.uri).map(|h| LastEdit {
+                start_line: h.start_line,
+                old_lines: h.old_lines.clone(),
+                new_lines: h.new_lines.clone(),
+            }),
             cross_file_snippets,
             prefix_start_line: prefix_start,
             file_prefix,
@@ -455,6 +495,7 @@ impl WorkspaceContext {
             file_suffix,
             diagnostics,
             edit_trajectory: history.format_trajectory(config.history_hunks),
+            recent_edits: history.recent_hunks(config.history_hunks).into_iter().cloned().collect(),
             jump_candidates,
             changed_symbols,
             refactor_signals: history.format_refactor_signals(config.history_hunks),
@@ -472,12 +513,25 @@ impl WorkspaceContext {
         editable_end: usize,
         changed_symbols: &BTreeSet<String>,
         removed_symbols: &BTreeSet<String>,
+        broken_names: &BTreeSet<String>,
+        signature_changed: bool,
         local_symbols: &BTreeSet<String>,
         imports: &BTreeSet<String>,
         config: &ContextConfig,
     ) -> (Vec<ContextSnippet>, Vec<JumpCandidate>) {
         let mut raw_snippets: Vec<ContextSnippet> = Vec::new();
         let mut candidates: Vec<JumpCandidate> = Vec::new();
+
+        // An error counts as the user's own doing when it, or its line, names something they edited.
+        let enclosing_names = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
+        let is_broken_by_edit = |diag: &Diagnostic, line: Option<&String>| {
+            let mentions = |text: &str| {
+                first_matching_symbol(text, changed_symbols).is_some()
+                    || (!changed_symbols.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
+            };
+            diag.severity == DiagnosticSeverity::Error
+                && (mentions(&diag.message) || line.is_some_and(|l| mentions(l)))
+        };
 
         // 1. Same-file jump candidates outside the editable window.
         for diag in &active.diagnostics {
@@ -492,10 +546,11 @@ impl WorkspaceContext {
                         preview,
                     },
                     score,
+                    broken_by_edit: is_broken_by_edit(diag, active.lines.get(diag.range.start.line)),
                 });
             }
         }
-        if !changed_symbols.is_empty() {
+        if !changed_symbols.is_empty() || signature_changed {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
             let mut same_file_query = changed_symbols.clone();
             for sym in &enclosing_symbols {
@@ -522,6 +577,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score: base + proximity_bonus,
+                        broken_by_edit: broken_names.contains(&sym),
                     });
                 }
             }
@@ -571,6 +627,7 @@ impl WorkspaceContext {
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
                     },
                     score,
+                    broken_by_edit: is_broken_by_edit(diag, other.lines.get(line)),
                 });
                 raw_snippets.push(make_window_snippet(
                     &other.uri,
@@ -596,6 +653,7 @@ impl WorkspaceContext {
                             preview: Some(line.trim().to_owned()),
                         },
                         score,
+                        broken_by_edit: broken_names.contains(&sym),
                     });
                 } else if import_boost > 0
                     && let Some(sym) = first_matching_symbol(line, local_symbols)
@@ -617,7 +675,7 @@ impl WorkspaceContext {
         }
 
         // 4. Unopened workspace files on disk via `WorkspaceIndex`!
-        if !changed_symbols.is_empty() && self.index.file_count() > 0 {
+        if (!changed_symbols.is_empty() || signature_changed) && self.index.file_count() > 0 {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
             let mut query_symbols = changed_symbols.clone();
             for sym in &enclosing_symbols {
@@ -645,6 +703,7 @@ impl WorkspaceContext {
                         preview: Some(line_text.trim().to_owned()),
                     },
                     score,
+                    broken_by_edit: broken_names.contains(&sym),
                 });
                 raw_snippets.push(make_window_snippet(
                     &hit.uri,

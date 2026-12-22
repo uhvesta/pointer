@@ -6,19 +6,39 @@
 //! - `PromptFormat::StructuredJson`: Works reliably with any general-purpose chat/instruct
 //!   model (GPT, Claude, Gemini, Qwen-Instruct, Llama, GitHub Copilot SDK) and supports
 //!   same-file edits, same-file cursor jumps, cross-file jumps, and explicit `keep`.
+//! - `PromptFormat::EditSpan`: Any chat model, replying with only the changed lines (see `spans`).
+//! - `PromptFormat::Zeta2_1`: The raw prompt Zed's Zeta 2.1 model was trained on.
 //! - `PromptFormat::Fim`: Classic Fill-in-the-Middle for completion models (Codestral,
 //!   Ollama FIM models, StarCoder).
 
 use serde::Deserialize;
 
 use crate::context::{PredictionContext, split_lines};
+use crate::history::EditHunk;
+use crate::noise::find_noise;
+use crate::spans::{self, SpanReply};
 use crate::speculative::compute_region_edits;
-use crate::types::{CompiledPrompt, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit};
+use crate::types::{
+    CompiledPrompt, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit, TriggerKind,
+};
 
 pub const EDITABLE_REGION_START: &str = "<|editable_region_start|>";
 pub const EDITABLE_REGION_END: &str = "<|editable_region_end|>";
 pub const CURSOR_MARKER: &str = "<|user_cursor_is_here|>";
 pub const KEEP_SENTINEL: &str = "<|keep|>";
+const JUMP_TAG: &str = "<|jump_";
+
+/// Zeta 2.1 is built on Seed-Coder, and uses its control tokens.
+const SEED_SUFFIX: &str = "<[fim-suffix]>";
+const SEED_PREFIX: &str = "<[fim-prefix]>";
+const SEED_MIDDLE: &str = "<[fim-middle]>";
+const SEED_FILE: &str = "<filename>";
+const SEED_END: &str = "<[end▁of▁sentence]>";
+/// Zeta 2.1 was trained on prompts of about 4,096 tokens, so related code gets what is left over.
+const ZETA_RELATED_CHARS: usize = 6_000;
+
+/// Enough for a full block plus a function's worth of new lines.
+const SPAN_MAX_TOKENS: u32 = 640;
 
 /// Compile `ctx` into a backend-ready `CompiledPrompt` in the requested `format`.
 pub fn compile_prompt(ctx: &PredictionContext, format: PromptFormat) -> CompiledPrompt {
@@ -26,6 +46,169 @@ pub fn compile_prompt(ctx: &PredictionContext, format: PromptFormat) -> Compiled
         PromptFormat::EditRegion => compile_edit_region(ctx),
         PromptFormat::StructuredJson => compile_structured_json(ctx),
         PromptFormat::Fim => compile_fim(ctx),
+        PromptFormat::EditSpan => compile_edit_span(ctx),
+        PromptFormat::Zeta2_1 => compile_zeta(ctx),
+    }
+}
+
+const EDIT_SPAN_SYSTEM: &str = "\
+You predict a developer's next edit while they type. You see their recent edits, related code and \
+the file they are in. The editable region is cut into blocks by tags like <|marker_1|>, and \
+<|user_cursor|> shows where they are.
+
+Work out what they are in the middle of doing and make the next small edit for them: finish the \
+line or block they are writing, or carry a change they just made through the rest of the region.
+
+Reply with only the lines that change, between the tags around them:
+<|marker_2|>
+the new lines of that block, complete, with their original indentation
+<|marker_3|>
+
+- Use as few blocks as possible. Copy the unchanged lines inside them exactly.
+- Their latest edit is intentional. Never undo it.
+- Match the surrounding style. Add no comments and nothing they gave no sign of wanting.
+- If no edit is clearly needed, repeat one tag: <|marker_1|><|marker_1|>
+- If the next edit belongs at a place listed under Other Places instead, reply with only its tag, \
+such as <|jump_1|>. After an edit, you may add one jump tag for a needed follow-up.
+- No explanation and no code fences.";
+
+/// The editable region without the empty last "line" that a trailing newline leaves, unless the
+/// cursor is on it.
+fn span_region(ctx: &PredictionContext) -> &[String] {
+    let lines = &ctx.editable_lines;
+    match lines.last() {
+        Some(last) if last.is_empty() && lines.len() > 1 && ctx.cursor_in_editable.line + 1 < lines.len() => {
+            &lines[..lines.len() - 1]
+        }
+        _ => lines,
+    }
+}
+
+fn render_span_region(ctx: &PredictionContext) -> String {
+    let region = span_region(ctx);
+    let cursor = (ctx.cursor_in_editable.line, ctx.cursor_in_editable.column);
+    spans::render(region, &spans::block_bounds(region), cursor)
+}
+
+fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
+    let mut prompt = String::with_capacity(4096);
+    append_stable_cross_file_section(&mut prompt, ctx);
+    append_stable_active_file_context(&mut prompt, ctx);
+    append_volatile_signals(&mut prompt, ctx, JumpList::Tagged);
+    prompt.push_str("\n### Editable Region\n");
+    prompt.push_str(&render_span_region(ctx));
+
+    // The likeliest reply is the cursor's block with a small change.
+    let region = span_region(ctx);
+    let bounds = spans::block_bounds(region);
+    let block = spans::block_of(&bounds, ctx.cursor_in_editable.line);
+    let draft = format!(
+        "{}\n{}\n{}",
+        spans::tag(block),
+        region[bounds[block - 1]..bounds[block]].join("\n"),
+        spans::tag(block + 1)
+    );
+
+    CompiledPrompt {
+        format: PromptFormat::EditSpan,
+        system: EDIT_SPAN_SYSTEM.to_owned(),
+        prompt,
+        suffix: None,
+        speculative_draft: Some(draft),
+        stop: Vec::new(),
+        max_tokens: SPAN_MAX_TOKENS,
+    }
+}
+
+/// Zeta 2.1's layout: what follows the region, then related files, the edit history, and the file
+/// up to and including the region. See `crates/zeta_prompt` in Zed's repository.
+fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
+    let mut prompt = String::with_capacity(8192);
+    prompt.push_str(SEED_SUFFIX);
+    push_with_newline(&mut prompt, &ctx.file_suffix);
+    prompt.push_str(SEED_PREFIX);
+
+    let mut budget = ZETA_RELATED_CHARS;
+    let mut previous = None;
+    for snippet in &ctx.cross_file_snippets {
+        let code = strip_line_numbers(&snippet.content);
+        let Some(left) = budget.checked_sub(code.len()) else { continue };
+        budget = left;
+        if previous == Some(&snippet.uri) {
+            prompt.push_str("...\n");
+        } else {
+            if previous.is_some() {
+                prompt.push('\n');
+            }
+            prompt.push_str(&format!("{SEED_FILE}{}\n", snippet.uri));
+        }
+        push_with_newline(&mut prompt, &code);
+        previous = Some(&snippet.uri);
+    }
+    if previous.is_some() {
+        prompt.push('\n');
+    }
+
+    if !ctx.recent_edits.is_empty() {
+        prompt.push_str(&format!("{SEED_FILE}edit_history\n"));
+        for hunk in &ctx.recent_edits {
+            push_unified_diff(&mut prompt, hunk);
+        }
+        prompt.push('\n');
+    }
+
+    prompt.push_str(&format!("{SEED_FILE}{}\n", ctx.uri));
+    if !ctx.file_prefix.is_empty() {
+        push_with_newline(&mut prompt, &ctx.file_prefix);
+    }
+    prompt.push_str(&render_span_region(ctx));
+    prompt.push_str(SEED_MIDDLE);
+
+    CompiledPrompt {
+        format: PromptFormat::Zeta2_1,
+        system: String::new(),
+        prompt,
+        suffix: None,
+        speculative_draft: None,
+        stop: vec![SEED_END.to_owned()],
+        max_tokens: SPAN_MAX_TOKENS,
+    }
+}
+
+fn push_with_newline(out: &mut String, text: &str) {
+    out.push_str(text);
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// Undo the `"  12 | code"` numbering that snippets carry for chat models.
+fn strip_line_numbers(content: &str) -> String {
+    content
+        .lines()
+        .map(|line| match line.split_once(" | ") {
+            Some((number, code)) if number.trim().parse::<usize>().is_ok() => code,
+            _ => line.strip_suffix(" |").unwrap_or(line),
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+fn push_unified_diff(out: &mut String, hunk: &EditHunk) {
+    let context = hunk.context_before.len() + hunk.context_after.len();
+    let start = hunk.start_line + 1 - hunk.context_before.len();
+    out.push_str(&format!("--- a/{0}\n+++ b/{0}\n", hunk.uri));
+    out.push_str(&format!(
+        "@@ -{start},{} +{start},{} @@\n",
+        context + hunk.old_lines.len(),
+        context + hunk.new_lines.len()
+    ));
+    let sections =
+        [(' ', &hunk.context_before), ('-', &hunk.old_lines), ('+', &hunk.new_lines), (' ', &hunk.context_after)];
+    for (sign, lines) in sections {
+        for line in lines {
+            out.push_str(&format!("{sign}{line}\n"));
+        }
     }
 }
 
@@ -42,7 +225,7 @@ fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
     append_stable_active_file_context(&mut prompt, ctx);
-    append_volatile_signals(&mut prompt, ctx);
+    append_volatile_signals(&mut prompt, ctx, JumpList::Coordinates);
     append_editable_region(&mut prompt, ctx, true);
 
     prompt.push_str("\n### Rewrite `<|editable_region_start|>` .. `<|editable_region_end|>`:\n");
@@ -79,7 +262,7 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
     append_stable_active_file_context(&mut prompt, ctx);
-    append_volatile_signals(&mut prompt, ctx);
+    append_volatile_signals(&mut prompt, ctx, JumpList::Coordinates);
     append_editable_region(&mut prompt, ctx, true);
 
     CompiledPrompt {
@@ -211,7 +394,16 @@ fn append_stable_active_file_context(out: &mut String, ctx: &PredictionContext) 
     }
 }
 
-fn append_volatile_signals(out: &mut String, ctx: &PredictionContext) {
+/// How a prompt lists other places that may need an edit.
+#[derive(Clone, Copy)]
+enum JumpList {
+    /// With line and column numbers, which the model copies into its reply.
+    Coordinates,
+    /// With a short tag for the model to repeat.
+    Tagged,
+}
+
+fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: JumpList) {
     out.push_str("\n### Session Signals\n");
     if !ctx.refactor_signals.is_empty() {
         out.push_str("### Inferred Refactoring Intent\n");
@@ -237,18 +429,30 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext) {
         out.push_str("\n### Recent Edit History (oldest -> newest)\n");
         out.push_str(&ctx.edit_trajectory);
     }
-    if !ctx.jump_candidates.is_empty() {
-        out.push_str("\n### Candidate Next-Edit Locations\n");
-        for cand in &ctx.jump_candidates {
-            out.push_str(&format!(
-                "- {}:{} (0-indexed line {}, col {}) — {}\n",
-                cand.target.uri,
-                cand.target.position.line + 1,
-                cand.target.position.line,
-                cand.target.position.column,
-                cand.target.reason.as_deref().unwrap_or("related location")
-            ));
-        }
+    if ctx.jump_candidates.is_empty() {
+        return;
+    }
+    out.push_str(match jumps {
+        JumpList::Coordinates => "\n### Candidate Next-Edit Locations\n",
+        JumpList::Tagged => "\n### Other Places\n",
+    });
+    for (i, cand) in ctx.jump_candidates.iter().enumerate() {
+        let JumpTarget { uri, position, reason, preview } = &cand.target;
+        let reason = reason.as_deref().unwrap_or("related location");
+        out.push_str(&match jumps {
+            JumpList::Coordinates => format!(
+                "- {uri}:{} (0-indexed line {}, col {}) — {reason}\n",
+                position.line + 1,
+                position.line,
+                position.column,
+            ),
+            JumpList::Tagged => format!(
+                "{JUMP_TAG}{}|> {uri}:{} ({reason}): {}\n",
+                i + 1,
+                position.line + 1,
+                preview.as_deref().unwrap_or("").trim()
+            ),
+        });
     }
 }
 
@@ -354,111 +558,171 @@ fn is_suspicious_truncation(ctx: &PredictionContext, new_lines: &[String]) -> bo
 
 /// Parse a raw backend completion string into a normalized `PredictionAction`.
 pub fn parse_completion(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> PredictionAction {
+    parse_reply(ctx, format, raw, false)
+}
+
+/// Like `parse_completion`, for a reply that may have hit the model's output limit (`truncated`).
+pub fn parse_reply(
+    ctx: &PredictionContext,
+    format: PromptFormat,
+    raw: &str,
+    truncated: bool,
+) -> PredictionAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == KEEP_SENTINEL {
         return PredictionAction::Keep;
     }
 
     match format {
-        PromptFormat::Fim => {
-            if raw.is_empty() {
-                return PredictionAction::Keep;
-            }
-            let deduped = ctx
-                .cursor
-                .line
-                .checked_sub(ctx.editable_start_line)
-                .and_then(|rel| ctx.editable_lines.get(rel))
-                .map_or_else(
-                    || raw.to_owned(),
-                    |line| strip_overlapping_suffix(line, ctx.cursor.column, raw),
-                );
-            if deduped.is_empty() {
-                return PredictionAction::Keep;
-            }
-            PredictionAction::Edit {
-                uri: ctx.uri.clone(),
-                edits: vec![TextEdit::new(Range::empty_at(ctx.cursor), deduped)],
-                next_jump: ctx.jump_candidates.first().map(|c| c.target.clone()),
-            }
-        }
+        PromptFormat::Fim => parse_fim(ctx, raw, truncated),
+        PromptFormat::EditSpan | PromptFormat::Zeta2_1 => parse_spans(ctx, raw),
+        // The missing end of a full-region reply would read as deleted lines.
+        PromptFormat::EditRegion | PromptFormat::StructuredJson if truncated => PredictionAction::Keep,
         PromptFormat::EditRegion => {
-            let cleaned = strip_region_markers(raw);
-            let new_lines = split_lines(&cleaned);
-            if is_suspicious_truncation(ctx, &new_lines) {
-                return PredictionAction::Keep;
-            }
-            let edits = dedup_edit_suffixes(
-                ctx,
-                compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines),
-            );
-            if edits.is_empty() {
-                // No local edit -> if there is a high-confidence jump candidate, offer a jump!
-                if let Some(top) = ctx.jump_candidates.first().filter(|c| c.score >= 100) {
-                    return PredictionAction::Jump { target: top.target.clone() };
-                }
-                return PredictionAction::Keep;
-            }
-            let next_jump = ctx.jump_candidates.first().filter(|c| c.score >= 95).map(|c| c.target.clone());
-            PredictionAction::Edit {
-                uri: ctx.uri.clone(),
-                edits,
-                next_jump,
-            }
+            let new_lines = split_lines(&strip_region_markers(raw));
+            action_from_rewrite(ctx, &new_lines, None)
         }
         PromptFormat::StructuredJson => parse_structured_json(ctx, trimmed),
+    }
+}
+
+fn parse_fim(ctx: &PredictionContext, raw: &str, truncated: bool) -> PredictionAction {
+    // Keep whole lines only when the last one was cut off.
+    let raw = match raw.rfind('\n') {
+        Some(end) if truncated => &raw[..end],
+        _ => raw,
+    };
+    let line = ctx.editable_lines.get(ctx.cursor_in_editable.line).map_or("", String::as_str);
+    let inserted = strip_overlapping_suffix(line, ctx.cursor.column, raw);
+    if inserted.trim().is_empty() {
+        return PredictionAction::Keep;
+    }
+    PredictionAction::Edit {
+        uri: ctx.uri.clone(),
+        edits: vec![TextEdit::new(Range::empty_at(ctx.cursor), inserted)],
+        next_jump: broken_place(ctx),
+    }
+}
+
+fn parse_spans(ctx: &PredictionContext, raw: &str) -> PredictionAction {
+    let chosen = chosen_jump(ctx, raw);
+    let jump_or_keep = |target: Option<JumpTarget>| match target {
+        Some(target) => PredictionAction::Jump { target },
+        None => PredictionAction::Keep,
+    };
+    match spans::parse_reply(raw) {
+        SpanReply::Unusable => jump_or_keep(chosen),
+        SpanReply::NoEdit => jump_or_keep(chosen.or_else(|| idle_jump(ctx))),
+        SpanReply::Replace { first, last, lines } => {
+            let region = span_region(ctx);
+            let bounds = spans::block_bounds(region);
+            let Some(mut rewritten) = spans::apply_replace(region, &bounds, first, last, lines) else {
+                return PredictionAction::Keep;
+            };
+            rewritten.extend_from_slice(&ctx.editable_lines[region.len()..]);
+            action_from_rewrite(ctx, &rewritten, chosen)
+        }
+    }
+}
+
+/// The listed place whose tag the model repeated.
+fn chosen_jump(ctx: &PredictionContext, raw: &str) -> Option<JumpTarget> {
+    let (_, rest) = raw.split_once(JUMP_TAG)?;
+    let number: usize = rest.split_once("|>")?.0.parse().ok()?;
+    Some(ctx.jump_candidates.get(number.checked_sub(1)?)?.target.clone())
+}
+
+/// The best place that the user's own edit left broken.
+fn broken_place(ctx: &PredictionContext) -> Option<JumpTarget> {
+    ctx.jump_candidates.iter().find(|c| c.broken_by_edit).map(|c| c.target.clone())
+}
+
+/// A jump to offer when nothing is needed here. Halfway through a word every other use of the old
+/// name looks broken, so wait until the word is finished.
+fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
+    let line = ctx.editable_lines.get(ctx.cursor_in_editable.line)?;
+    let before = ctx.cursor_in_editable.column.checked_sub(1).and_then(|i| line.chars().nth(i));
+    let mid_word = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    if ctx.trigger == TriggerKind::Automatic && mid_word {
+        return None;
+    }
+    broken_place(ctx)
+}
+
+/// Turn a rewritten region into edits, or into a jump when it changes nothing worth showing.
+/// `chosen` is the place the model itself asked to go to next.
+fn action_from_rewrite(
+    ctx: &PredictionContext,
+    rewritten: &[String],
+    chosen: Option<JumpTarget>,
+) -> PredictionAction {
+    if is_suspicious_truncation(ctx, rewritten) {
+        return PredictionAction::Keep;
+    }
+    let noise = find_noise(ctx.editable_start_line, &ctx.editable_lines, rewritten, ctx.last_edit.as_ref());
+    let mut edits = Vec::new();
+    if noise.is_none() || (ctx.trigger == TriggerKind::Explicit && rewritten != ctx.editable_lines) {
+        let raw_edits = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, rewritten);
+        edits = dedup_edit_suffixes(ctx, raw_edits);
+        for edit in &mut edits {
+            anchor_to_cursor(ctx, edit);
+        }
+    }
+    if !edits.is_empty() {
+        let next_jump = chosen.or_else(|| broken_place(ctx));
+        return PredictionAction::Edit { uri: ctx.uri.clone(), edits, next_jump };
+    }
+    match chosen.or_else(|| idle_jump(ctx)) {
+        Some(target) => PredictionAction::Jump { target },
+        None => PredictionAction::Keep,
+    }
+}
+
+/// Restate "insert whole lines next to the cursor" as "insert at the cursor". The result is the
+/// same, but editors only draw ghost text at the cursor, and only typing at the cursor can use it up.
+fn anchor_to_cursor(ctx: &PredictionContext, edit: &mut TextEdit) {
+    let at = edit.range.start;
+    if !edit.is_pure_insertion() || at.column != 0 || !edit.new_text.ends_with('\n') {
+        return;
+    }
+    let Some(line) = ctx.document.get(ctx.cursor.line) else { return };
+    let text = &edit.new_text[..edit.new_text.len() - 1];
+    if at.line == ctx.cursor.line + 1 && ctx.cursor.column == line.chars().count() {
+        *edit = TextEdit::new(Range::empty_at(ctx.cursor), format!("\n{text}"));
+    } else if at.line == ctx.cursor.line
+        && line.trim().is_empty()
+        && ctx.cursor.column == line.chars().count()
+        && let Some(rest) = text.strip_prefix(line.as_str())
+    {
+        *edit = TextEdit::new(Range::empty_at(ctx.cursor), format!("{rest}\n{line}"));
     }
 }
 
 fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction {
     let json_slice = extract_balanced_json_object(raw).unwrap_or(raw);
     let Ok(parsed) = serde_json::from_str::<StructuredResponse>(json_slice) else {
+        // JSON that does not parse is a broken reply, not code to insert.
+        if raw.starts_with('{') && raw.contains("\"action\"") {
+            return PredictionAction::Keep;
+        }
         // Fallback: if a model returned plain code instead of JSON, treat it as EditRegion.
         return parse_completion(ctx, PromptFormat::EditRegion, raw);
     };
+    let to_target = |uri, line, column, reason| JumpTarget {
+        uri,
+        position: Position::new(line, column),
+        reason,
+        preview: None,
+    };
     match parsed {
         StructuredResponse::Keep => PredictionAction::Keep,
-        StructuredResponse::Jump { uri, line, column, reason } => PredictionAction::Jump {
-            target: JumpTarget {
-                uri,
-                position: Position::new(line, column),
-                reason,
-                preview: None,
-            },
-        },
+        StructuredResponse::Jump { uri, line, column, reason } => {
+            PredictionAction::Jump { target: to_target(uri, line, column, reason) }
+        }
         StructuredResponse::Edit { rewritten_region, next_jump } => {
-            let cleaned = strip_region_markers(&rewritten_region);
-            let new_lines = split_lines(&cleaned);
-            if is_suspicious_truncation(ctx, &new_lines) {
-                return PredictionAction::Keep;
-            }
-            let edits = dedup_edit_suffixes(
-                ctx,
-                compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, &new_lines),
-            );
-            if edits.is_empty() {
-                return match next_jump {
-                    Some(j) => PredictionAction::Jump {
-                        target: JumpTarget {
-                            uri: j.uri,
-                            position: Position::new(j.line, j.column),
-                            reason: j.reason,
-                            preview: None,
-                        },
-                    },
-                    None => PredictionAction::Keep,
-                };
-            }
-            PredictionAction::Edit {
-                uri: ctx.uri.clone(),
-                edits,
-                next_jump: next_jump.map(|j| JumpTarget {
-                    uri: j.uri,
-                    position: Position::new(j.line, j.column),
-                    reason: j.reason,
-                    preview: None,
-                }),
-            }
+            let new_lines = split_lines(&strip_region_markers(&rewritten_region));
+            let next_jump = next_jump.map(|j| to_target(j.uri, j.line, j.column, j.reason));
+            action_from_rewrite(ctx, &new_lines, next_jump)
         }
     }
 }
@@ -547,6 +811,119 @@ mod tests {
             }
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    /// Open `before`, change it to `after` with the cursor at `|`, and build the context for that.
+    fn context_at(before: &str, after: &str, trigger: TriggerKind) -> PredictionContext {
+        let mut ws = WorkspaceContext::default();
+        let mut history = EditHistory::default();
+        let head = &after[..after.find('|').unwrap()];
+        let cursor = Position::new(
+            head.matches('\n').count(),
+            head.rsplit('\n').next().unwrap().chars().count(),
+        );
+        ws.open_document("src/a.rs".into(), "rust".into(), before, 1);
+        ws.update_document("src/a.rs", &after.replace('|', ""), 2, &mut history);
+        ws.build_context("src/a.rs", cursor, trigger, &history, &ContextConfig::default()).unwrap()
+    }
+
+    fn typed(after: &str) -> PredictionContext {
+        context_at("", after, TriggerKind::Automatic)
+    }
+
+    #[test]
+    fn span_reply_becomes_ghost_text_at_the_cursor() {
+        let ctx = typed("fn f() {|\n}\n");
+        let reply = "<|marker_1|>\nfn f() {\n    g();\n    h();\n}\n<|marker_2|>";
+        let PredictionAction::Edit { edits, .. } = parse_completion(&ctx, PromptFormat::EditSpan, reply) else {
+            panic!("expected an edit");
+        };
+        assert_eq!(edits, [TextEdit::new(Range::empty_at(Position::new(0, 8)), "\n    g();\n    h();")]);
+    }
+
+    #[test]
+    fn whole_lines_inserted_at_a_blank_indented_cursor_start_at_the_cursor() {
+        let ctx = typed("fn f() {\n    |\n    end()\n}");
+        let reply = "<|marker_1|>\nfn f() {\n    g();\n    \n    end()\n}\n<|marker_2|>";
+        let PredictionAction::Edit { edits, .. } = parse_completion(&ctx, PromptFormat::EditSpan, reply) else {
+            panic!("expected an edit");
+        };
+        assert_eq!(edits, [TextEdit::new(Range::empty_at(Position::new(1, 4)), "g();\n    ")]);
+    }
+
+    #[test]
+    fn a_reply_cut_off_by_the_output_limit_never_deletes_code() {
+        let ctx = typed("a();\nb();|\nc();\nd();");
+        for format in [PromptFormat::EditRegion, PromptFormat::StructuredJson] {
+            assert_eq!(parse_reply(&ctx, format, "a();\nb(1);\nc();", true), PredictionAction::Keep);
+        }
+        let cut = "<|marker_1|>\na();\nb(1);";
+        assert_eq!(parse_reply(&ctx, PromptFormat::EditSpan, cut, true), PredictionAction::Keep);
+        let PredictionAction::Edit { edits, .. } = parse_reply(&ctx, PromptFormat::Fim, "x();\ny(", true) else {
+            panic!("expected the complete line to survive");
+        };
+        assert_eq!(edits[0].new_text, "x();");
+    }
+
+    #[test]
+    fn undoing_the_users_edit_is_dropped_unless_they_ask() {
+        let undo = "<|marker_1|>\nlet retries = 3;\nrun();\n<|marker_2|>";
+        let parse = |trigger| {
+            let ctx = context_at("let retries = 3;\nrun();", "let retries = 5;|\nrun();", trigger);
+            parse_completion(&ctx, PromptFormat::EditSpan, undo)
+        };
+        assert_eq!(parse(TriggerKind::Automatic), PredictionAction::Keep);
+        assert!(matches!(parse(TriggerKind::Explicit), PredictionAction::Edit { .. }));
+    }
+
+    #[test]
+    fn a_jump_is_offered_only_to_places_the_edit_broke() {
+        let filler = "\nfn filler() {}".repeat(60);
+        let file = |name: &str| format!("fn {name}|() {{}}{filler}\nfn main() {{ load(); }}");
+        let jump = |after: &str, trigger| {
+            let ctx = context_at(&file("load").replace('|', ""), after, trigger);
+            parse_completion(&ctx, PromptFormat::Zeta2_1, "<|marker_1|><|marker_1|>")
+        };
+        // Still in the middle of the new name.
+        assert_eq!(jump(&file("fetch"), TriggerKind::Automatic), PredictionAction::Keep);
+        let renamed = file("fetch").replacen("|()", "()|", 1);
+        let PredictionAction::Jump { target } = jump(&renamed, TriggerKind::Automatic) else {
+            panic!("expected a jump to the caller");
+        };
+        assert_eq!(target.position.line, 61);
+        // Uses of a name that merely appears in the edit are not broken.
+        let mentioned = format!("fn load() {{ load() }}|{filler}\nfn main() {{ load(); }}");
+        assert_eq!(jump(&mentioned, TriggerKind::Automatic), PredictionAction::Keep);
+    }
+
+    #[test]
+    fn a_model_can_pick_a_listed_place() {
+        let filler = "\nfn filler() {}".repeat(60);
+        let ctx = context_at(
+            &format!("fn load(a: u8) {{}}{filler}\nfn main() {{ load(1); }}"),
+            &format!("fn load(a: u8, b: u8|) {{}}{filler}\nfn main() {{ load(1); }}"),
+            TriggerKind::Automatic,
+        );
+        let prompt = compile_prompt(&ctx, PromptFormat::EditSpan).prompt;
+        assert!(prompt.contains("<|jump_1|> src/a.rs:62 (same-file call site of modified `load`): fn main() { load(1); }"), "{prompt}");
+        let PredictionAction::Jump { target } = parse_completion(&ctx, PromptFormat::EditSpan, "<|jump_1|>") else {
+            panic!("expected a jump");
+        };
+        assert_eq!(target.position.line, 61);
+        assert_eq!(parse_completion(&ctx, PromptFormat::EditSpan, "<|jump_9|>"), PredictionAction::Keep);
+    }
+
+    #[test]
+    fn zeta_prompt_follows_the_layout_the_model_was_trained_on() {
+        let ctx = context_at("fn a() {\n}\n", "fn a() {\n    b|\n}\n", TriggerKind::Automatic);
+        let compiled = compile_prompt(&ctx, PromptFormat::Zeta2_1);
+        assert_eq!(
+            compiled.prompt,
+            "<[fim-suffix]>\n<[fim-prefix]><filename>edit_history\n\
+             --- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n fn a() {\n+    b\n }\n\n\
+             <filename>src/a.rs\n<|marker_1|>\nfn a() {\n    b<|user_cursor|>\n}\n<|marker_2|>\n<[fim-middle]>"
+        );
+        assert!(compiled.system.is_empty());
     }
 
     #[test]

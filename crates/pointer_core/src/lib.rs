@@ -4,7 +4,10 @@ pub mod calibration;
 pub mod context;
 pub mod engine;
 pub mod history;
+pub mod noise;
 pub mod prompt;
+pub mod rebase;
+pub mod spans;
 pub mod speculative;
 pub mod types;
 pub mod workspace_index;
@@ -16,10 +19,9 @@ pub use engine::{
     PredictionBackend, PreparedPrediction, TrajectoryRecord, TuningPatch,
 };
 pub use history::{EditHistory, EditHistoryConfig, EditHunk};
-pub use prompt::{compile_prompt, parse_completion, strip_overlapping_suffix};
+pub use prompt::{compile_prompt, parse_completion, parse_reply, strip_overlapping_suffix};
 pub use speculative::{
-    PartialAcceptGranularity, SpeculativeCache, compute_region_edits,
-    rebase_insertion_onto_current, split_partial_accept,
+    PartialAcceptGranularity, SpeculativeCache, compute_region_edits, split_partial_accept,
 };
 pub use types::{
     BackendCompletion, CompiledPrompt, Diagnostic, DiagnosticSeverity, DocumentUri,

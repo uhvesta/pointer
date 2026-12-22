@@ -14,10 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::OnlineCalibrator;
 use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
 use crate::history::{EditHistory, EditHistoryConfig};
-use crate::prompt::{compile_prompt, parse_completion};
-use crate::speculative::{
-    PartialAcceptGranularity, SpeculativeCache, rebase_insertion_onto_current, split_partial_accept,
-};
+use crate::prompt::{compile_prompt, parse_reply};
+use crate::rebase::{Remaining, carry_over};
+use crate::speculative::{Made, PartialAcceptGranularity, SpeculativeCache, split_partial_accept};
 use crate::types::{
     BackendCompletion, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
     Position, Prediction, PredictionAction, PromptFormat, TextEdit, TriggerKind,
@@ -168,7 +167,8 @@ pub struct PointerEngine {
     backend: Arc<dyn PredictionBackend>,
     next_prediction_id: u64,
     request_epoch: u64,
-    pending_trajectory: Option<(String, PendingTrajectory)>,
+    /// Shown predictions still waiting for the user's verdict, newest last.
+    pending_trajectories: VecDeque<(String, PendingTrajectory)>,
     trajectories: Vec<TrajectoryRecord>,
     total_predictions: u64,
     speculative_cache_hits: u64,
@@ -193,7 +193,7 @@ impl PointerEngine {
             backend,
             next_prediction_id: 1,
             request_epoch: 0,
-            pending_trajectory: None,
+            pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
             total_predictions: 0,
             speculative_cache_hits: 0,
@@ -223,7 +223,6 @@ impl PointerEngine {
     pub fn set_backend(&mut self, backend: Arc<dyn PredictionBackend>) {
         self.backend = backend;
         self.cache.clear();
-        self.cache.clear_prefetched();
     }
 
     pub fn backend(&self) -> &Arc<dyn PredictionBackend> {
@@ -325,46 +324,27 @@ impl PointerEngine {
         prediction_id: &str,
         granularity: PartialAcceptGranularity,
     ) -> Option<(TextEdit, Option<Prediction>)> {
-        let active = self.cache.active()?.clone();
-        if active.id != prediction_id {
-            return None;
-        }
-        let PredictionAction::Edit { uri, edits, next_jump } = active.action else {
+        let mut shown = self.cache.shown().filter(|p| p.id == prediction_id)?.clone();
+        let PredictionAction::Edit { uri, edits, next_jump } = &mut shown.action else {
             return None;
         };
         let first = edits.first()?;
-        let (accepted, remaining) = split_partial_accept(first, granularity)?;
-
+        let replaced = self.workspace.document(uri).map_or_else(String::new, |doc| doc.text_in(first.range));
+        let (accepted, remaining) = split_partial_accept(first, granularity, &replaced)?;
         self.calibrator.record_feedback(prediction_id, FeedbackOutcome::PartialAccepted);
 
-        let next_pred = match remaining {
-            Some(rem_edit) => {
-                let mut updated_edits = vec![rem_edit];
-                updated_edits.extend(edits.into_iter().skip(1));
-                let pred = Prediction {
-                    id: active.id,
-                    action: PredictionAction::Edit {
-                        uri,
-                        edits: updated_edits,
-                        next_jump,
-                    },
-                    confidence: active.confidence,
-                    backend: active.backend,
-                    document_version: active.document_version,
-                    latency_ms: 0,
-                    from_cache: true,
-                };
-                self.cache.store(pred.clone());
-                Some(pred)
-            }
-            None => {
-                self.cache.clear();
-                self.cache.set_pending_jump(next_jump);
-                None
-            }
+        let left = if let Some(rest) = remaining {
+            edits[0] = rest;
+            shown.latency_ms = 0;
+            shown.from_cache = true;
+            Some(shown)
+        } else {
+            let next_jump = next_jump.take();
+            self.cache.set_pending_jump(next_jump);
+            None
         };
-
-        Some((accepted, next_pred))
+        self.cache.set_shown(left.clone());
+        Some((accepted, left))
     }
 
     /// Record user feedback on a prediction, emit a `TrajectoryRecord` for fine-tuning,
@@ -372,8 +352,9 @@ impl PointerEngine {
     pub fn record_feedback(&mut self, prediction_id: &str, outcome: FeedbackOutcome) {
         self.calibrator.record_feedback(prediction_id, outcome);
 
-        if let Some((pid, pending)) = self.pending_trajectory.take()
-            && pid == prediction_id
+        let waiting = self.pending_trajectories.iter().position(|(id, _)| id == prediction_id);
+        if outcome != FeedbackOutcome::PartialAccepted
+            && let Some((pid, pending)) = waiting.and_then(|i| self.pending_trajectories.remove(i))
         {
             self.trajectories.push(TrajectoryRecord {
                 prediction_id: pid,
@@ -397,17 +378,20 @@ impl PointerEngine {
 
         match outcome {
             FeedbackOutcome::Accepted => {
-                let next_jump = self.cache.active().and_then(|p| match &p.action {
+                let next_jump = self.cache.shown().and_then(|p| match &p.action {
                     PredictionAction::Edit { next_jump, .. } if p.id == prediction_id => next_jump.clone(),
                     _ => None,
                 });
-                self.cache.clear();
+                self.cache.hide(prediction_id);
+                self.cache.forget(prediction_id);
                 self.cache.set_pending_jump(next_jump);
             }
-            FeedbackOutcome::Rejected | FeedbackOutcome::Ignored => {
-                self.cache.clear();
+            FeedbackOutcome::Rejected => {
+                self.cache.reject(prediction_id);
                 self.cache.set_pending_jump(None);
             }
+            // The user kept typing. The prediction may fit again after a backspace.
+            FeedbackOutcome::Ignored => self.cache.hide(prediction_id),
             FeedbackOutcome::PartialAccepted => {}
         }
     }
@@ -418,7 +402,7 @@ impl PointerEngine {
         if !self.config.enable_prefetch {
             return None;
         }
-        let target = self.cache.active().and_then(|p| match &p.action {
+        let target = self.cache.shown().and_then(|p| match &p.action {
             PredictionAction::Edit { next_jump, .. } => next_jump.clone(),
             PredictionAction::Jump { target } => Some(target.clone()),
             PredictionAction::Keep => None,
@@ -442,7 +426,8 @@ impl PointerEngine {
         prepared: PreparedPrediction,
         completion: BackendCompletion,
     ) -> bool {
-        let action = parse_completion(&prepared.ctx, prepared.format, &completion.text);
+        let action =
+            parse_reply(&prepared.ctx, prepared.format, &completion.text, completion.truncated);
         if matches!(action, PredictionAction::Keep) {
             return false;
         }
@@ -457,7 +442,8 @@ impl PointerEngine {
             latency_ms: 0,
             from_cache: true,
         };
-        self.cache.store_prefetched(target.uri, target.position.line, pred);
+        let PredictionContext { document, cursor, .. } = prepared.ctx;
+        self.cache.store_prefetched(&target, Made { prediction: pred, document, cursor });
         true
     }
 
@@ -495,31 +481,34 @@ impl PointerEngine {
                 latency_ms: 0,
                 from_cache: true,
             };
-            self.cache.store(pred.clone());
+            self.cache.set_shown(Some(pred.clone()));
             return Some(pred);
         }
 
+        if matches!(trigger, TriggerKind::Explicit) {
+            return None;
+        }
+        let document = self.workspace.document(uri);
+
         // 2. Zero-latency prefetched edit hit (after jumping to a predicted target).
         if self.config.enable_prefetch
-            && !matches!(trigger, TriggerKind::Explicit)
-            && let Some(prefetched) = self.cache.take_prefetched(uri, cursor.line)
+            && let Some(prefetched) =
+                self.cache.take_prefetched(uri, document.map(|d| d.lines.as_slice()), cursor, doc_version)
         {
             self.prefetch_hits += 1;
-            let entry = self.per_backend.entry(prefetched.backend.clone()).or_default();
-            entry.cache_hits += 1;
-            self.cache.store(prefetched.clone());
+            self.per_backend.entry(prefetched.backend.clone()).or_default().cache_hits += 1;
+            self.cache.set_shown(Some(prefetched.clone()));
             return Some(prefetched);
         }
 
-        // 3. Zero-latency speculative prefix reuse when the user keeps typing matching chars.
+        // 3. A remembered prediction that agrees with what the user has typed since.
         if self.config.enable_speculative_cache
-            && !matches!(trigger, TriggerKind::Explicit)
-            && let Some(doc) = self.workspace.document(uri)
-            && let Some(hit) = self.cache.try_speculative_hit(&doc.uri, &doc.lines, cursor, doc.version)
+            && let Some(doc) = document
+            && let Some(hit) = self.cache.recall(uri, &doc.lines, cursor, doc_version)
         {
             self.speculative_cache_hits += 1;
-            let entry = self.per_backend.entry(hit.backend.clone()).or_default();
-            entry.cache_hits += 1;
+            self.per_backend.entry(hit.backend.clone()).or_default().cache_hits += 1;
+            self.cache.set_shown(Some(hit.clone()));
             return Some(hit);
         }
 
@@ -561,8 +550,8 @@ impl PointerEngine {
             bstat.avg_latency_ms = bstat.total_latency_ms / bstat.requests;
         }
 
-        let mut action = parse_completion(&prepared.ctx, prepared.format, &completion.text);
-        let mut out_version = prepared.ctx.document_version;
+        let mut action =
+            parse_reply(&prepared.ctx, prepared.format, &completion.text, completion.truncated);
 
         // Validate / clamp jump targets against known workspace files when workspace is populated.
         let has_multi_file_view =
@@ -594,48 +583,10 @@ impl PointerEngine {
             PredictionAction::Keep => PredictionAction::Keep,
         };
 
-        // Post-hoc in-flight rebasing when document advanced while LLM request was running.
-        if let Some(cur_doc) = self.workspace.document(&prepared.ctx.uri)
-            && cur_doc.version > prepared.ctx.document_version
-        {
-            out_version = cur_doc.version;
-            match action {
-                PredictionAction::Edit { ref uri, ref edits, ref next_jump }
-                    if edits.len() == 1 && edits[0].is_pure_insertion() =>
-                {
-                    match rebase_insertion_onto_current(&edits[0], &cur_doc.lines, cur_doc.cursor) {
-                        Some(Some(rebased_edit)) => {
-                            action = PredictionAction::Edit {
-                                uri: uri.clone(),
-                                edits: vec![rebased_edit],
-                                next_jump: next_jump.clone(),
-                            };
-                        }
-                        Some(None) => {
-                            action = match next_jump.clone() {
-                                Some(target) => PredictionAction::Jump { target },
-                                None => PredictionAction::Keep,
-                            };
-                        }
-                        None => {
-                            // User diverged incompatibly while request was in flight -> suppress stale suggestion.
-                            self.cache.clear();
-                            return self.keep_prediction(cur_doc.version, latency_ms);
-                        }
-                    }
-                }
-                PredictionAction::Edit { .. } => {
-                    // Replacement edit: only apply if editable region is still unchanged.
-                    let cur_slice = cur_doc
-                        .lines
-                        .get(prepared.ctx.editable_start_line..prepared.ctx.editable_end_line);
-                    if cur_slice != Some(prepared.ctx.editable_lines.as_slice()) {
-                        self.cache.clear();
-                        return self.keep_prediction(cur_doc.version, latency_ms);
-                    }
-                }
-                PredictionAction::Jump { .. } | PredictionAction::Keep => {}
-            }
+        let version = self.workspace.document(&prepared.ctx.uri).map_or(0, |d| d.version);
+        let is_unwanted = prepared.ctx.trigger != TriggerKind::Explicit && self.cache.was_rejected(&action);
+        if matches!(action, PredictionAction::Keep) || is_unwanted {
+            return self.keep_prediction(version, latency_ms);
         }
 
         let id = self.alloc_id();
@@ -645,45 +596,66 @@ impl PointerEngine {
             &action,
             &completion.backend_name,
         );
-        let gated_action = if self.config.enable_calibration_gate
+        if self.config.enable_calibration_gate
             && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
         {
-            PredictionAction::Keep
-        } else {
-            action
-        };
+            return self.keep_prediction(version, latency_ms);
+        }
 
-        let prediction = Prediction {
+        let mut prediction = Prediction {
             id: id.clone(),
-            action: gated_action.clone(),
+            action: action.clone(),
             confidence,
             backend: completion.backend_name.clone(),
-            document_version: out_version,
+            document_version: prepared.ctx.document_version,
             latency_ms,
             from_cache: false,
         };
+        self.cache.remember(Made {
+            prediction: prediction.clone(),
+            document: Arc::clone(&prepared.ctx.document),
+            cursor: prepared.ctx.cursor,
+        });
 
-        if !matches!(prediction.action, PredictionAction::Keep) {
-            self.pending_trajectory = Some((
-                id,
-                PendingTrajectory {
-                    uri: prepared.ctx.uri,
-                    language_id: prepared.ctx.language_id,
-                    backend: completion.backend_name,
-                    prompt_format: prepared.format,
-                    system_prompt: prepared.prompt.system,
-                    user_prompt: prepared.prompt.prompt,
-                    editable_before: prepared.ctx.editable_lines.join("\n"),
-                    raw_completion: completion.text,
-                    action: gated_action,
-                    latency_ms,
-                    confidence,
-                },
-            ));
-            self.cache.store(prediction.clone());
-        } else {
-            self.cache.clear();
+        // The user may have kept typing while the model was working.
+        if let Some(doc) = self.workspace.document(&prepared.ctx.uri)
+            && doc.version != prepared.ctx.document_version
+        {
+            prediction.document_version = doc.version;
+            if let PredictionAction::Edit { edits, next_jump, .. } = &mut prediction.action {
+                match carry_over(&prepared.ctx.document, edits, &doc.lines, doc.cursor) {
+                    Remaining::Edits(rest) => *edits = rest,
+                    Remaining::Done if next_jump.is_some() => {
+                        let target = next_jump.take().expect("checked above");
+                        prediction.action = PredictionAction::Jump { target };
+                    }
+                    Remaining::Done | Remaining::Stale => {
+                        return self.keep_prediction(version, latency_ms);
+                    }
+                }
+            }
         }
+
+        self.pending_trajectories.push_back((
+            id,
+            PendingTrajectory {
+                uri: prepared.ctx.uri,
+                language_id: prepared.ctx.language_id,
+                backend: completion.backend_name,
+                prompt_format: prepared.format,
+                system_prompt: prepared.prompt.system,
+                user_prompt: prepared.prompt.prompt,
+                editable_before: prepared.ctx.editable_lines.join("\n"),
+                raw_completion: completion.text,
+                action,
+                latency_ms,
+                confidence,
+            },
+        ));
+        if self.pending_trajectories.len() > 16 {
+            self.pending_trajectories.pop_front();
+        }
+        self.cache.set_shown(Some(prediction.clone()));
         prediction
     }
 
@@ -795,5 +767,100 @@ impl PreparedPrediction {
         let started = Instant::now();
         let completion = self.backend.complete_cancellable(&self.prompt, cancel)?;
         Ok((completion, started.elapsed().as_millis() as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers every request with the same text.
+    struct Canned(&'static str);
+
+    impl PredictionBackend for Canned {
+        fn name(&self) -> &str {
+            "canned"
+        }
+        fn prompt_format(&self) -> PromptFormat {
+            PromptFormat::EditSpan
+        }
+        fn complete(&self, _: &CompiledPrompt) -> Result<BackendCompletion> {
+            Ok(BackendCompletion {
+                text: self.0.into(),
+                backend_name: "canned".into(),
+                latency_ms: 300,
+                truncated: false,
+            })
+        }
+    }
+
+    const TOTAL: &str = "<|marker_1|>\nlet total = compute(items);\n<|marker_2|>";
+
+    fn engine(reply: &'static str, text: &str) -> PointerEngine {
+        let mut engine = PointerEngine::new(Arc::new(Canned(reply)), EngineConfig::default());
+        engine.did_open("a.rs".into(), "rust".into(), text, 1);
+        engine
+    }
+
+    fn type_text(engine: &mut PointerEngine, text: &str, version: u64) -> Position {
+        let cursor = Position::new(0, text.chars().count());
+        engine.did_change("a.rs", text, version);
+        engine.did_move_cursor("a.rs", cursor);
+        cursor
+    }
+
+    fn inserted(prediction: &Prediction) -> Option<&str> {
+        match &prediction.action {
+            PredictionAction::Edit { edits, .. } => Some(&edits[0].new_text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_reply_that_arrives_late_is_fitted_to_what_was_typed_meanwhile() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let prepared = engine.prepare_prediction("a.rs", Position::new(0, 13), TriggerKind::Automatic).unwrap();
+        type_text(&mut engine, "let total = comp", 2);
+        let (completion, elapsed) = prepared.execute().unwrap();
+        let prediction = engine.finalize_prediction(prepared, completion, elapsed);
+        assert_eq!(inserted(&prediction), Some("ute(items);"));
+        assert_eq!(prediction.document_version, 2);
+    }
+
+    #[test]
+    fn a_reply_the_user_has_typed_past_comes_back_after_a_backspace() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let prepared = engine.prepare_prediction("a.rs", Position::new(0, 13), TriggerKind::Automatic).unwrap();
+        type_text(&mut engine, "let total = cx", 2);
+        let (completion, elapsed) = prepared.execute().unwrap();
+        let prediction = engine.finalize_prediction(prepared, completion, elapsed);
+        assert_eq!(prediction.action, PredictionAction::Keep);
+
+        let cursor = type_text(&mut engine, "let total = c", 3);
+        let hit = engine.try_fast_predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
+        assert_eq!(inserted(&hit), Some("ompute(items);"));
+    }
+
+    #[test]
+    fn a_dismissed_suggestion_is_not_offered_again_unless_asked_for() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let at = Position::new(0, 13);
+        let first = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        engine.record_feedback(&first.id, FeedbackOutcome::Rejected);
+        let again = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        assert_eq!(again.action, PredictionAction::Keep);
+        let asked = engine.predict("a.rs", at, TriggerKind::Explicit).unwrap();
+        assert_eq!(inserted(&asked), Some("ompute(items);"));
+    }
+
+    #[test]
+    fn feedback_for_an_older_prediction_keeps_the_newer_one() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let old = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Explicit).unwrap();
+        let new = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Explicit).unwrap();
+        engine.record_feedback(&old.id, FeedbackOutcome::Ignored);
+        engine.record_feedback(&new.id, FeedbackOutcome::Accepted);
+        let outcomes: Vec<_> = engine.trajectories().iter().map(|t| t.outcome).collect();
+        assert_eq!(outcomes, [FeedbackOutcome::Ignored, FeedbackOutcome::Accepted]);
     }
 }
