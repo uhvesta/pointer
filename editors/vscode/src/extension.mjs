@@ -276,6 +276,25 @@ export function createPointerExtension(vscode) {
     return pred;
   }
 
+  /** Someone who asks for a suggestion gets an answer, even when there is none. */
+  async function askForSuggestion() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return null;
+    const say = (text) => void vscode.window.setStatusBarMessage(`Pointer: ${text}`, 4000);
+    const { document } = editor;
+    if (!settings.enabled) say("suggestions are off");
+    else if (!isTracked(document)) say("this file is never sent to a model");
+    else if (!isEnabledFor(document)) say(`suggestions are off for ${document.languageId}`);
+    else {
+      const asking = vscode.window.setStatusBarMessage("$(loading~spin) Pointer is thinking…");
+      const pred = await predictAndShow(editor, "explicit").finally(() => asking.dispose());
+      if (pred?.action.kind === "keep") say("no suggestion here");
+      else if (problem) say(problem.split("\n")[0]);
+      return pred;
+    }
+    return null;
+  }
+
   const isShownByUs = () =>
     shown.pred.action.kind === "jump" ||
     !shown.edits.some((e) =>
@@ -715,10 +734,7 @@ export function createPointerExtension(vscode) {
         clearShown({ outcome: "rejected" });
         return vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
       }),
-      command("pointer.trigger", async () => {
-        const editor = vscode.window.activeTextEditor;
-        return editor ? predictAndShow(editor, "explicit") : null;
-      }),
+      command("pointer.trigger", askForSuggestion),
       command("pointer.menu", openMenu),
       command("pointer.setUp", setUp),
       command("pointer.testModel", tryModel),

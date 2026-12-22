@@ -69,6 +69,20 @@ test("typing is an automatic request and the shortcut is an explicit one", async
   assert.deepEqual(triggers, ["automatic", "explicit"]);
 });
 
+test("asking gets an answer even when there is no suggestion", async () => {
+  const files = { "a.rs": "x\n", ".env": "KEY=1\n" };
+  const { host } = await start({ files, settings: { disabledFiles: [".env*"] } });
+  const ask = async (name) => {
+    await host.open(name);
+    await host.vscode.commands.executeCommand("pointer.trigger");
+    return host.said.at(-1);
+  };
+  assert.match(await ask("a.rs"), /no suggestion here/);
+  assert.match(await ask(".env"), /never sent to a model/);
+  await host.vscode.commands.executeCommand("pointer.toggle");
+  assert.match(await ask("a.rs"), /suggestions are off/);
+});
+
 test("files are named relative to the workspace, and columns count characters", async () => {
   const { host, messages } = await start({ files: { "src/a.rs": 'let s = "😀"\n' } });
   await host.open("src/a.rs");

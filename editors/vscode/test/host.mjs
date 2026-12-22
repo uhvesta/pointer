@@ -75,6 +75,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   const picks = [];
   const typed = [];
   const informed = [];
+  const said = [];
   const answer = (messages, message, rest) => {
     messages.push(message);
     const options = typeof rest[0] === "object" ? rest.shift() : {};
@@ -184,6 +185,10 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       createTextEditorDecorationType: () => ({ dispose() {} }),
       showWarningMessage: async (message, ...rest) => answer(warnings, message, rest),
       showInformationMessage: async (message, ...rest) => answer(informed, message, rest),
+      setStatusBarMessage: (text) => {
+        said.push(text);
+        return { dispose() {} };
+      },
       showInputBox: async () => typed.shift(),
       showOpenDialog: async () => undefined,
       withProgress: async (_options, task) => task(),
@@ -249,6 +254,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     editor: () => activeEditor,
     ghost: () => ghost?.insertText ?? null,
     informed,
+    said,
     settings,
     /** Choose the items with these labels, one per list that comes up. */
     pickLabels: (...labels) => picks.push(...labels),

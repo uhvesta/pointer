@@ -141,10 +141,20 @@ function M.statusline()
   return "⚡ " .. active_backend_name
 end
 
+-- Someone who asks for a suggestion gets an answer, even when there is none.
+local function answer(kind, text)
+  if kind == "explicit" then vim.notify("[pointer.nvim] " .. text, vim.log.levels.INFO) end
+end
+
 function M.trigger(kind)
-  if not enabled or not rpc.is_running() then return end
+  if not enabled then return answer(kind, "Suggestions are off. :PointerToggle turns them on.") end
+  if not rpc.is_running() then return answer(kind, "pointerd isn't running. See :checkhealth pointer") end
   local bufnr = vim.api.nvim_get_current_buf()
-  if not is_tracked(bufnr) or vim.tbl_contains(config.disabled_filetypes, vim.bo[bufnr].filetype) then return end
+  if not is_tracked(bufnr) then return answer(kind, "This file is never sent to a model. See `disabled_files`.") end
+  local filetype = vim.bo[bufnr].filetype
+  if vim.tbl_contains(config.disabled_filetypes, filetype) then
+    return answer(kind, "Suggestions are off for " .. filetype .. ".")
+  end
 
   if in_flight_req_id then
     rpc.notify("$/cancelRequest", { id = in_flight_req_id })
@@ -185,7 +195,7 @@ function M.trigger(kind)
     if pred.action.kind == "keep" then
       active_prediction = nil
       ui.clear(bufnr)
-      return
+      return answer(kind, "No suggestion here.")
     end
     active_prediction = pred
     active_bufnr = bufnr
@@ -221,6 +231,9 @@ local function apply_edits_utf8(bufnr, edits)
     return a.range.start.column > b.range.start.column
   end)
   applying_edit = true
+  -- Undo takes back the suggestion alone, not what was typed before and after it.
+  local function new_undo_step() vim.bo[bufnr].undolevels = vim.bo[bufnr].undolevels end
+  new_undo_step()
   local ok, err = pcall(function()
     local next_cursor = nil
     for _, edit in ipairs(sorted) do
@@ -246,6 +259,7 @@ local function apply_edits_utf8(bufnr, edits)
       pcall(vim.api.nvim_win_set_cursor, 0, next_cursor)
     end
   end)
+  new_undo_step()
   applying_edit = false
   if ok then
     buf_versions[bufnr] = (buf_versions[bufnr] or 1) + 1
@@ -287,6 +301,7 @@ function M.accept_or_jump()
   elseif action.kind == "jump" and action.target then
     local target = action.target
     local current_uri = buf_uri(bufnr)
+    vim.cmd("normal! m'") -- so that <C-o> comes back
     if target.uri ~= current_uri then
       vim.cmd.edit(vim.fn.fnameescape(target.uri))
     end
