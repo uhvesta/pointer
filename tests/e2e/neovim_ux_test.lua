@@ -372,6 +372,38 @@ record(
   { line = view_after }
 )
 
+-- === Scenario 15: secrets stay here ===
+local sent = {}
+for _, name in ipairs({ "notify", "request" }) do
+  local original = rpc[name]
+  rpc[name] = function(method, params, ...)
+    table.insert(sent, vim.json.encode({ method, params }))
+    return original(method, params, ...)
+  end
+end
+vim.fn.writefile({ "TOKEN=hunter2" }, work_dir .. "/.env.local")
+vim.cmd.edit(".env.local")
+press("x")
+vim.fn.writefile({ "real text" }, work_dir .. "/notes.txt")
+vim.cmd.edit("notes.txt")
+vim.wait(60)
+local all_sent = table.concat(sent, "\n")
+record("nvim_secret_files_are_never_sent", all_sent:find("real text") ~= nil and not all_sent:find("unter2"), {
+  sent = #sent,
+})
+
+-- === Scenario 16: :checkhealth asks the model, and finds the daemon by itself ===
+vim.cmd("checkhealth pointer")
+local health = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+pointer.setup({ cmd = false })
+record(
+  "nvim_checkhealth_and_daemon_lookup",
+  health:find("In use: copilot%-sdk") ~= nil
+    and health:find("copilot%-sdk answered in %d+ ms") ~= nil
+    and pointer.daemon_command()[1]:find(repo_root, 1, true) == 1,
+  { health = health, command = pointer.daemon_command() }
+)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

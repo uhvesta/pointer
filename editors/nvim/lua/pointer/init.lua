@@ -5,7 +5,8 @@ local ui = require("pointer.ui")
 local M = {}
 
 local config = {
-  cmd = { "pointerd", "--stdio" },
+  -- The daemon to start. By default the one built in the same checkout, or else `pointerd` on your PATH.
+  cmd = nil,
   backend = nil,
   config_path = nil,
   calibrator_path = nil,
@@ -13,6 +14,9 @@ local config = {
   -- they still fit what you typed, show up at once.
   debounce_ms = 30,
   auto_trigger = true,
+  -- File names, as patterns, whose text is never sent to a model.
+  disabled_files = { ".env*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials*" },
+  disabled_filetypes = {},
   respect_pum = true,
   keymaps = {
     accept_or_jump = "<Tab>",
@@ -36,6 +40,7 @@ local applying_edit = false
 local buf_versions = {}
 local last_synced_tick = {}
 local in_flight_req_id = nil
+local last_problem = nil
 
 local function buf_uri(bufnr)
   local name = vim.api.nvim_buf_get_name(bufnr)
@@ -43,6 +48,27 @@ local function buf_uri(bufnr)
     return "untitled://" .. tostring(bufnr)
   end
   return vim.fn.fnamemodify(name, ":.")
+end
+
+-- Real, editable text that may leave the computer.
+local function is_tracked(bufnr)
+  if vim.bo[bufnr].buftype ~= "" then return false end
+  local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":t")
+  for _, pattern in ipairs(config.disabled_files) do
+    if name:lower():match("^" .. vim.pesc(pattern:lower()):gsub("%%%*", ".*") .. "$") then return false end
+  end
+  return true
+end
+
+function M.daemon_command()
+  if config.cmd then return config.cmd end
+  local here = debug.getinfo(1, "S").source:sub(2)
+  local checkout = vim.fn.fnamemodify(here, ":p:h:h:h:h:h")
+  for _, build in ipairs({ "release", "debug" }) do
+    local path = checkout .. "/target/" .. build .. "/pointerd"
+    if vim.fn.executable(path) == 1 then return { path, "--stdio" } end
+  end
+  return { "pointerd", "--stdio" }
 end
 
 local function buf_text(bufnr)
@@ -59,7 +85,7 @@ local function cursor_pos(bufnr)
 end
 
 local function sync_diagnostics(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) then return end
+  if not vim.api.nvim_buf_is_valid(bufnr) or not is_tracked(bufnr) then return end
   local raw = vim.diagnostic.get(bufnr)
   local severity_map = {
     [vim.diagnostic.severity.ERROR] = "error",
@@ -102,6 +128,12 @@ function M.dismiss()
   clear_active("rejected")
 end
 
+function M.toggle()
+  enabled = not enabled
+  clear_active()
+  vim.notify("[pointer.nvim] suggestions are " .. (enabled and "on" or "off"), vim.log.levels.INFO)
+end
+
 function M.statusline()
   if not enabled then
     return "⚡ pointer [off]"
@@ -112,7 +144,7 @@ end
 function M.trigger(kind)
   if not enabled or not rpc.is_running() then return end
   local bufnr = vim.api.nvim_get_current_buf()
-  if vim.bo[bufnr].buftype ~= "" then return end
+  if not is_tracked(bufnr) or vim.tbl_contains(config.disabled_filetypes, vim.bo[bufnr].filetype) then return end
 
   if in_flight_req_id then
     rpc.notify("$/cancelRequest", { id = in_flight_req_id })
@@ -131,7 +163,17 @@ function M.trigger(kind)
     -- A newer request, or a cancel, means that nobody waits for this answer.
     if in_flight_req_id ~= my_id then return end
     in_flight_req_id = nil
-    if err or type(pred) ~= "table" or type(pred.action) ~= "table" then return end
+    if err then
+      -- Say it once, not on every key.
+      local problem = type(err.data) == "table" and err.data.problem or err.message
+      if problem ~= last_problem then
+        last_problem = problem
+        vim.notify("[pointer.nvim] " .. tostring(problem) .. " See :checkhealth pointer", vim.log.levels.WARN)
+      end
+      return
+    end
+    last_problem = nil
+    if type(pred) ~= "table" or type(pred.action) ~= "table" then return end
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
     if bufnr ~= vim.api.nvim_get_current_buf() then return end
     -- Discard stale non-cached responses if the buffer moved ahead without rebasing.
@@ -433,7 +475,7 @@ end
 function M.setup(opts)
   config = vim.tbl_deep_extend("force", config, opts or {})
 
-  rpc.start(config.cmd, function()
+  rpc.start(M.daemon_command(), function()
     rpc.request("pointer/initialize", {
       workspace_root = vim.fn.getcwd(),
       config_path = config.config_path,
@@ -460,7 +502,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       if active_bufnr and active_bufnr ~= ev.buf then
         clear_active("ignored")
       end
@@ -482,7 +524,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       local tick = vim.api.nvim_buf_get_changedtick(ev.buf)
       if last_synced_tick[ev.buf] == tick then return end
       last_synced_tick[ev.buf] = tick
@@ -509,7 +551,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("CursorMoved", {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       local pos = cursor_pos(ev.buf)
       rpc.notify("pointer/didMoveCursor", {
         uri = buf_uri(ev.buf),
@@ -534,7 +576,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("TextYankPost", {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       local contents = vim.v.event and vim.v.event.regcontents or {}
       local text = table.concat(contents, "\n")
       if text ~= "" then
@@ -549,7 +591,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       local top = math.max(0, vim.fn.line("w0") - 1)
       local bot = vim.fn.line("w$")
       rpc.notify("pointer/didView", {
@@ -570,7 +612,7 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = group,
     callback = function(ev)
-      if vim.bo[ev.buf].buftype ~= "" then return end
+      if not is_tracked(ev.buf) then return end
       rpc.notify("pointer/didSave", { uri = buf_uri(ev.buf) })
     end,
   })
@@ -636,6 +678,7 @@ function M.setup(opts)
     desc = "Switch active Pointer backend",
   })
 
+  vim.api.nvim_create_user_command("PointerToggle", M.toggle, { desc = "Turn Pointer's suggestions on or off" })
   vim.api.nvim_create_user_command("PointerTrust", M.trust_project, { desc = "Use this project's own Pointer settings" })
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
   vim.api.nvim_create_user_command("PointerStats", function()

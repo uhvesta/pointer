@@ -16,6 +16,11 @@ function M.start(cmd, on_ready)
     return true
   end
 
+  if vim.fn.executable(cmd[1]) ~= 1 then
+    vim.notify("[pointer.nvim] " .. cmd[1] .. " was not found. See :checkhealth pointer", vim.log.levels.ERROR)
+    return false
+  end
+
   stdout_buf = ""
   job_id = vim.fn.jobstart(cmd, {
     rpc = false,
