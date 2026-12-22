@@ -13,4 +13,4 @@ anyhow.workspace = true
 pointer_core = { path = "../pointer_core" }
 serde.workspace = true
 serde_json.workspace = true
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "platform-verifier"] }
