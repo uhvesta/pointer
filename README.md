@@ -48,7 +48,7 @@ npm run package                             # builds pointerd and puts it in the
 code --install-extension pointer-*.vsix
 ```
 
-GitHub Actions also keeps a ready-made `.vsix` for Linux and for Macs with Apple silicon under each run on `main`.
+GitHub Actions also keeps a ready-made `.vsix` for Linux and Macs under each run on `main`.
 
 Then click **Pointer** in the status bar and choose a model. Pointer asks for an API key if that model needs one, keeps it in your system's password store, and tries the model at once.
 
