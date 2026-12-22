@@ -373,6 +373,19 @@ function M.switch_backend(name)
   end)
 end
 
+-- Follow the open project's `.pointer.json`, as it was when the notice about it was shown.
+function M.trust_project()
+  rpc.request("pointer/trustConfig", { backend = config.backend }, function(err, res)
+    if err then
+      vim.notify("[pointer.nvim] " .. tostring(err.message), vim.log.levels.ERROR)
+      return
+    end
+    active_backend_name = res.active_backend or active_backend_name
+    available_backends = res.available_backends or available_backends
+    vim.notify("[pointer.nvim] active backend: " .. active_backend_name, vim.log.levels.INFO)
+  end)
+end
+
 function M.status()
   rpc.request("pointer/status", {}, function(err, res)
     if err then
@@ -430,6 +443,14 @@ function M.setup(opts)
       if not err and res then
         active_backend_name = res.active_backend or active_backend_name
         available_backends = res.available_backends or {}
+        if type(res.untrusted_config) == "table" then
+          vim.notify(
+            "[pointer.nvim] This project has its own settings, which are not in use. They can:\n  "
+              .. table.concat(res.untrusted_config.effects, "\n  ")
+              .. "\nTo use them, run :PointerTrust",
+            vim.log.levels.WARN
+          )
+        end
       end
     end)
   end)
@@ -615,6 +636,7 @@ function M.setup(opts)
     desc = "Switch active Pointer backend",
   })
 
+  vim.api.nvim_create_user_command("PointerTrust", M.trust_project, { desc = "Use this project's own Pointer settings" })
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
   vim.api.nvim_create_user_command("PointerStats", function()
     M.stats()

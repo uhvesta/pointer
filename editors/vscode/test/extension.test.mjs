@@ -21,8 +21,9 @@ const at = (line, column) => ({ line, column });
 const edit = (start, end, new_text) => ({ range: { start, end }, new_text });
 const editAction = (uri, edits, next_jump) => ({ kind: "edit", uri, edits, next_jump });
 
-async function start({ files, actions = [], settings = {} }) {
+async function start({ files, actions = [], settings = {}, press = [] }) {
   const host = createHost({ root: ROOT, settings: { daemonPath: daemon, ...settings } });
+  host.pressNext(...press);
   for (const [name, text] of Object.entries(files)) host.addDocument(name, "rust", text);
   process.env.FAKE_PREDICTIONS = JSON.stringify(actions);
   const extension = createPointerExtension(host.vscode);
@@ -191,6 +192,19 @@ test("part of a suggestion is not put into text that has changed since", async (
   assert.equal(document.text, "x!");
   await host.vscode.commands.executeCommand("pointer.acceptWord");
   assert.equal(document.text, "x!");
+});
+
+test("a project's own settings are used only after the user has seen what they do", async () => {
+  process.env.FAKE_UNTRUSTED = JSON.stringify({ path: "/p/.pointer.json", effects: ["run evil.sh"] });
+  cleanups.push(() => delete process.env.FAKE_UNTRUSTED);
+  const presses = [[], ["See What They Do"], ["See What They Do", "Use Them"]];
+  for (const [i, press] of presses.entries()) {
+    const { host, handle, messages } = await start({ files: {}, press });
+    const agreed = await messages("pointer/trustConfig");
+    assert.equal(agreed.length, i === 2 ? 1 : 0);
+    assert.equal(host.warnings.some((text) => text.includes("run evil.sh")), i > 0);
+    assert.match(handle.getStatusBarText(), i === 2 ? /project/ : /fake/);
+  }
 });
 
 test("a missing daemon is reported in the status bar instead of throwing", async () => {

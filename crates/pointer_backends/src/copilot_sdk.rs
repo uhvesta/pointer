@@ -7,6 +7,7 @@
 //! lets the Copilot SDK maintain a live authenticated session.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -26,7 +27,7 @@ pub struct CopilotSdkConfig {
     /// Runtime executable, e.g. `"node"` or `"bun"`.
     #[serde(default = "default_runtime")]
     pub runtime: String,
-    /// Path to the bridge script (default: `"tools/copilot-bridge/index.mjs"`).
+    /// Path to the bridge script (default: the one in the repository that `pointerd` was built in).
     #[serde(default = "default_bridge_script")]
     pub bridge_script: String,
     /// Model ID to request through the Copilot SDK (e.g. `"gpt-4.1"`, `"claude-sonnet-4"`).
@@ -40,8 +41,15 @@ fn default_runtime() -> String {
     "node".to_owned()
 }
 
-fn default_bridge_script() -> String {
-    "tools/copilot-bridge/index.mjs".to_owned()
+/// Pointer's own bridge. Never one from the folder that happens to be open, since that may be
+/// anybody's code.
+pub(crate) fn default_bridge_script() -> String {
+    const BRIDGE: &str = "tools/copilot-bridge/index.mjs";
+    let near_program = std::env::current_exe().ok().and_then(|program| {
+        program.ancestors().skip(1).take(4).map(|folder| folder.join(BRIDGE)).find(|path| path.exists())
+    });
+    let path = near_program.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(BRIDGE));
+    path.to_string_lossy().into_owned()
 }
 
 fn default_copilot_model() -> String {

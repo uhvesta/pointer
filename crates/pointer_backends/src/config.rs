@@ -2,7 +2,7 @@
 //!
 //! Loads user-configured backends from:
 //! 1. `$POINTER_CONFIG` (if set)
-//! 2. `./.pointer.json` (workspace override)
+//! 2. `./.pointer.json` (workspace override, once the user has agreed to it, see `trust`)
 //! 3. `~/.config/pointer/config.json` (user default)
 //! 4. Built-in presets (Zeta, Ollama, llama.cpp, Claude, OpenAI, Gemini, Copilot SDK, mock)
 
@@ -17,13 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{AnthropicBackend, AnthropicConfig};
 use crate::command::{CommandBackend, CommandBackendConfig};
-use crate::copilot_sdk::{CopilotSdkBackend, CopilotSdkConfig};
+use crate::copilot_sdk::{CopilotSdkBackend, CopilotSdkConfig, default_bridge_script};
 use crate::dual_stage::DualStageBackend;
 use crate::gemini::{GeminiBackend, GeminiConfig};
 use crate::mock::MockBackend;
 use crate::ollama::{OllamaBackend, OllamaConfig};
 use crate::openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
 use crate::resilient::{FallbackBackend, RouterBackend};
+use crate::trust::ProjectConfig;
 
 fn default_failure_threshold() -> u32 {
     3
@@ -231,7 +232,7 @@ impl Default for PointerConfig {
                 BackendSpec::CopilotSdk(CopilotSdkConfig {
                     name: "copilot-sdk".to_owned(),
                     runtime: "node".to_owned(),
-                    bridge_script: "tools/copilot-bridge/index.mjs".to_owned(),
+                    bridge_script: default_bridge_script(),
                     model: "gpt-4.1".to_owned(),
                     prompt_format: PromptFormat::EditSpan,
                 }),
@@ -249,18 +250,38 @@ impl PointerConfig {
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read Pointer config at {}", path.display()))?;
-        serde_json::from_str(&raw)
+        Self::parse(&raw, path)
+    }
+
+    /// `path` is where `text` came from.
+    pub(crate) fn parse(text: &str, path: &Path) -> Result<Self> {
+        serde_json::from_str(text)
             .with_context(|| format!("invalid JSON in Pointer config at {}", path.display()))
+    }
+
+    fn load_trusted(root: &Path) -> Result<Option<Self>> {
+        match ProjectConfig::read(root)? {
+            Some(project) if !project.is_trusted() => Err(anyhow!(
+                "left out {}, because you have not agreed to it. It would:\n  {}\nTo use it, run `pointerd --trust` there.",
+                project.path.display(),
+                project.effects().join("\n  ")
+            )),
+            project => Ok(project.map(|project| project.config)),
+        }
     }
 
     pub fn load_default(workspace_root: Option<&Path>) -> Self {
         let from_env = std::env::var_os("POINTER_CONFIG").map(PathBuf::from);
-        let in_workspace = workspace_root.map(|root| root.join(".pointer.json")).filter(|path| path.exists());
         let for_user = std::env::var_os("HOME")
             .map(|home| PathBuf::from(home).join(".config/pointer/config.json"))
             .filter(|path| path.exists());
-        for path in [from_env, in_workspace, for_user].into_iter().flatten() {
-            match Self::load_from_path(&path) {
+        let candidates = [
+            from_env.map(|path| Self::load_from_path(&path)),
+            workspace_root.and_then(|root| Self::load_trusted(root).transpose()),
+            for_user.map(|path| Self::load_from_path(&path)),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            match candidate {
                 Ok(config) => return config,
                 // Going on with another config in silence would look like this one being ignored.
                 Err(error) => eprintln!("pointer: {error:#}"),

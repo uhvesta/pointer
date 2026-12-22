@@ -11,6 +11,7 @@ pub mod mock;
 pub mod ollama;
 pub mod openai_compat;
 pub mod resilient;
+pub mod trust;
 
 pub use anthropic::{AnthropicBackend, AnthropicConfig};
 pub use command::{CommandBackend, CommandBackendConfig};
@@ -22,3 +23,4 @@ pub use mock::MockBackend;
 pub use ollama::{OllamaBackend, OllamaConfig};
 pub use openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
 pub use resilient::{FallbackBackend, RouterBackend};
+pub use trust::ProjectConfig;

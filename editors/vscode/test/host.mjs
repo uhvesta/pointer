@@ -71,6 +71,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let activeEditor = null;
   let ghost = null;
   let quickPick = null;
+  const pressed = [];
 
   function addDocument(name, languageId, text, scheme = "file") {
     const uri = new Uri(scheme, path.isAbsolute(name) ? name : path.join(root, name));
@@ -165,7 +166,12 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
       createStatusBarItem: () => ({ text: "", show() {}, dispose() {} }),
       createTextEditorDecorationType: () => ({ dispose() {} }),
-      showWarningMessage: (message) => warnings.push(message),
+      async showWarningMessage(message, ...rest) {
+        warnings.push(message);
+        const options = typeof rest[0] === "object" ? rest.shift() : {};
+        if (options.detail) warnings.push(options.detail);
+        return rest.includes(pressed[0]) ? pressed.shift() : undefined;
+      },
       showQuickPick: async (items) => quickPick ?? items[0],
       async showTextDocument(document) {
         if (activeEditor?.document !== document) activeEditor = createEditor(document);
@@ -220,6 +226,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     events,
     editor: () => activeEditor,
     ghost: () => ghost?.insertText ?? null,
+    pressNext: (...buttons) => pressed.push(...buttons),
     pickNext: (value) => (quickPick = value),
     async open(name) {
       const document = documents.get(String(Uri.file(path.join(root, name))));

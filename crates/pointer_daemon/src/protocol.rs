@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use pointer_backends::{BackendRegistry, PointerConfig};
+use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_core::{
     Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position, Prediction,
     TriggerKind, TuningPatch,
@@ -78,6 +78,8 @@ pub struct DaemonState {
     pub registry: BackendRegistry,
     pub calibrator_path: Option<PathBuf>,
     pub feedback_since_save: usize,
+    /// The open project's own settings, while the user has not agreed to them.
+    pub untrusted: Option<ProjectConfig>,
     pub shutdown: bool,
 }
 
@@ -91,7 +93,37 @@ impl DaemonState {
             registry,
             calibrator_path: None,
             feedback_since_save: 0,
+            untrusted: None,
             shutdown: false,
+        })
+    }
+
+    fn use_config(&mut self, config: PointerConfig) -> Result<()> {
+        self.registry = BackendRegistry::from_config(&config)?;
+        self.engine.set_backend(self.registry.active());
+        self.config = config;
+        Ok(())
+    }
+
+    /// Switch to the backend that the editor's settings name, if they name one.
+    fn use_backend_in(&mut self, params: &Value) -> Result<()> {
+        if let Some(name) = params["backend"].as_str() {
+            let backend = self.registry.switch(name)?;
+            self.engine.set_backend(backend);
+        }
+        Ok(())
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "active_backend": self.registry.active_name(),
+            "available_backends": self.registry.list(),
+            "indexed_files": self.engine.status().indexed_files,
+            // The editor shows this and asks. After a yes it calls `pointer/trustConfig`.
+            "untrusted_config": self.untrusted.as_ref().map(|project| {
+                json!({ "path": project.path, "effects": project.effects() })
+            }),
         })
     }
 
@@ -315,19 +347,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
     match method {
         "pointer/initialize" => {
             if let Some(config_path) = params["config_path"].as_str() {
-                let cfg = PointerConfig::load_from_path(Path::new(config_path))?;
-                let reg = BackendRegistry::from_config(&cfg)?;
-                guard.engine.set_backend(reg.active());
-                guard.registry = reg;
-                guard.config = cfg;
+                guard.use_config(PointerConfig::load_from_path(Path::new(config_path))?)?;
             } else if let Some(root) = params["workspace_root"].as_str() {
-                let local_cfg = Path::new(root).join(".pointer.json");
-                if local_cfg.exists() {
-                    let cfg = PointerConfig::load_from_path(&local_cfg)?;
-                    let reg = BackendRegistry::from_config(&cfg)?;
-                    guard.engine.set_backend(reg.active());
-                    guard.registry = reg;
-                    guard.config = cfg;
+                guard.untrusted = None;
+                match ProjectConfig::read(Path::new(root))? {
+                    Some(project) if project.is_trusted() => guard.use_config(project.config)?,
+                    project => guard.untrusted = project,
                 }
             }
             if let Some(root) = params["workspace_root"].as_str() {
@@ -338,16 +363,20 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 let _ = guard.engine.load_calibrator(&path);
                 guard.calibrator_path = Some(path);
             }
-            if let Some(backend_name) = params["backend"].as_str() {
-                let b = guard.registry.switch(backend_name)?;
-                guard.engine.set_backend(b);
+            if let Err(error) = guard.use_backend_in(&params)
+                && guard.untrusted.is_none()
+            {
+                return Err(error);
             }
-            Ok(json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "active_backend": guard.registry.active_name(),
-                "available_backends": guard.registry.list(),
-                "indexed_files": guard.engine.status().indexed_files,
-            }))
+            Ok(guard.summary())
+        }
+        "pointer/trustConfig" => {
+            // Exactly what the user was asked about, even if the file has changed since.
+            let project = guard.untrusted.take().ok_or_else(|| anyhow::anyhow!("there is nothing to agree to"))?;
+            project.trust()?;
+            guard.use_config(project.config)?;
+            guard.use_backend_in(&params)?;
+            Ok(guard.summary())
         }
         "pointer/didOpen" => {
             let uri = req_str(&params, "uri")?;

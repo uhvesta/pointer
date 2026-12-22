@@ -16,7 +16,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (id === undefined) return;
   const parts = JSON.parse(process.env.FAKE_PARTS ?? "[]");
   const results = {
-    "pointer/initialize": () => ({ active_backend: "fake", available_backends: ["fake"] }),
+    "pointer/initialize": () => ({
+      active_backend: "fake",
+      available_backends: ["fake"],
+      untrusted_config: JSON.parse(process.env.FAKE_UNTRUSTED ?? "null"),
+    }),
+    "pointer/trustConfig": () => ({ active_backend: "project", available_backends: ["project"] }),
     "pointer/predict": () => ({
       id: `p${served + 1}`,
       action: actions[served++] ?? { kind: "keep" },

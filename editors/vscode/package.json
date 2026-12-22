@@ -15,6 +15,16 @@
     "onStartupFinished"
   ],
   "main": "./src/main.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "A project's own choice of backend and of files to leave out counts only once you trust it.",
+      "restrictedConfigurations": [
+        "pointer.backend",
+        "pointer.disabledFiles"
+      ]
+    }
+  },
   "type": "module",
   "contributes": {
     "commands": [
@@ -107,12 +117,14 @@
         "pointer.configPath": {
           "type": "string",
           "default": "",
-          "description": "Optional path to pointer config JSON."
+          "description": "Optional path to pointer config JSON.",
+          "scope": "machine"
         },
         "pointer.calibratorPath": {
           "type": "string",
           "default": "",
-          "description": "Optional path to persist online calibrator weights."
+          "description": "Optional path to persist online calibrator weights.",
+          "scope": "machine"
         },
         "pointer.enabled": {
           "type": "boolean",

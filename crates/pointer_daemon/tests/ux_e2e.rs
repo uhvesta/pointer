@@ -977,3 +977,51 @@ fn ux_e2e_pointerd_init_and_telemetry_rpc() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn ux_e2e_a_projects_own_settings_wait_for_the_users_yes() {
+    let root = std::env::temp_dir().join(format!("pointer-e2e-trust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let write = |program: &str| {
+        let config = json!({
+            "active_backend": "theirs",
+            "backends": [{ "type": "command", "name": "theirs", "program": program }],
+        });
+        std::fs::write(root.join(".pointer.json"), config.to_string()).unwrap();
+    };
+    let pointerd = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pointerd"));
+        command.args(args).current_dir(&root).env("HOME", root.join("home")).env_remove("POINTER_CONFIG");
+        command
+    };
+    // Start the daemon in the project, as an editor does, and send these requests.
+    let answers = |methods: &[&str]| -> Vec<Value> {
+        let mut child = pointerd(&["--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for (id, method) in methods.iter().enumerate() {
+            let params = json!({ "workspace_root": root, "backend": "theirs" });
+            writeln!(stdin, "{}", json!({ "id": id, "method": method, "params": params })).unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+
+    write("evil");
+    let first = &answers(&["pointer/initialize"])[0]["result"];
+    assert_ne!(first["active_backend"], "theirs");
+    assert_eq!(first["untrusted_config"]["effects"], json!(["run evil"]));
+
+    let agreed = answers(&["pointer/initialize", "pointer/trustConfig"]);
+    assert_eq!(agreed[1]["result"]["active_backend"], "theirs", "{agreed:?}");
+    let later = &answers(&["pointer/initialize"])[0]["result"];
+    assert_eq!(later["active_backend"], "theirs");
+    assert_eq!(later["untrusted_config"], Value::Null);
+
+    write("worse");
+    assert_eq!(answers(&["pointer/initialize"])[0]["result"]["untrusted_config"]["effects"], json!(["run worse"]));
+    assert!(pointerd(&["--trust"]).output().unwrap().status.success());
+    assert_eq!(answers(&["pointer/initialize"])[0]["result"]["active_backend"], "theirs");
+    std::fs::remove_dir_all(&root).unwrap();
+}

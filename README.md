@@ -66,6 +66,8 @@ vllm serve zed-industries/zeta-2.1 --max-model-len 8192   # 8B parameters, so ab
 
 Then run `pointerd --init`. It writes a `.pointer.json` that uses whatever it found, a local model first, and falls back to the next when one is down. Or copy `pointer.example.json` to `~/.config/pointer/config.json` (or `.pointer.json` in your repo root) and set `active_backend` to any backend in it.
 
+A `.pointer.json` can name programs to run and servers to send your code and keys to, so one that you didn't write with `--init` is used only after you agree to it: press the button in VS Code, or run `:PointerTrust` in Neovim or `pointerd --trust` in the project. If the file changes, pointer asks again.
+
 `prompt_format` decides what the model is asked for:
 
 | Format | For | The model writes |

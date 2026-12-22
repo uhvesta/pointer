@@ -437,6 +437,25 @@ export function createPointerExtension(vscode) {
     backendName = init.active_backend;
     setProblem(null);
     for (const document of vscode.workspace.textDocuments) openDocument(document);
+    if (init.untrusted_config) void offerProjectConfig(init.untrusted_config);
+  }
+
+  /** A project can bring settings that run programs, so the user sees what they do and decides. */
+  async function offerProjectConfig({ path: file, effects }) {
+    const look = "See What They Do";
+    const use = "Use Them";
+    const question = "This project has its own Pointer settings, which are not in use.";
+    if ((await vscode.window.showWarningMessage(question, look)) !== look) return;
+    const detail = `${file}\n\nThey can:\n${effects.map((effect) => `• ${effect}`).join("\n")}`;
+    const title = "Use this project's Pointer settings?";
+    if ((await vscode.window.showWarningMessage(title, { modal: true, detail }, use)) !== use) return;
+    try {
+      const init = await client.request("pointer/trustConfig", { backend: settings.backend });
+      backendName = init.active_backend;
+      renderStatus();
+    } catch (err) {
+      setProblem(err.message);
+    }
   }
 
   async function handleExit(reason) {
