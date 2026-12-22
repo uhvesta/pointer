@@ -68,10 +68,12 @@ async function takeFreshSession(model, system) {
   return session;
 }
 
-function destroySessionAsync(session) {
-  if (session && typeof session.destroy === "function") {
-    session.destroy().catch(() => {});
-  }
+/** Close a session and remove what the SDK saved of it, which holds the user's code. */
+async function destroySession(session) {
+  if (!session) return;
+  const client = await getClient();
+  await session.disconnect().catch(() => {});
+  await client.deleteSession(session.sessionId).catch(() => {});
 }
 
 async function handleRequest(req) {
@@ -93,7 +95,7 @@ async function handleRequest(req) {
     if (reqId !== undefined) {
       activeRequests.delete(reqId);
     }
-    destroySessionAsync(session);
+    void destroySession(session);
   }
 }
 
@@ -134,15 +136,8 @@ rl.on("line", async (line) => {
 });
 
 rl.on("close", async () => {
-  for (const session of activeRequests.values()) {
-    destroySessionAsync(session);
-  }
-  activeRequests.clear();
-  for (const promise of warmPool.values()) {
-    const session = await promise.catch(() => null);
-    destroySessionAsync(session);
-  }
-  warmPool.clear();
+  const warmed = await Promise.all(warmPool.values());
+  await Promise.all([...activeRequests.values(), ...warmed].map(destroySession));
   if (clientPromise) {
     const client = await clientPromise.catch(() => null);
     if (client && typeof client.stop === "function") {
