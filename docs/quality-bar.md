@@ -50,11 +50,11 @@ real savings will be lower.
 
 | Stand-in model | | Right suggestion in time, typing on | From stopping to type to the suggestion | Output tokens per line |
 | --- | --- | --- | --- | --- |
-| 160 ms to first token, 250 tokens/s | before | 0% | 991 ms | 153 |
+| 160 ms to first token, 250 tokens/s | before | 0% | 989 ms | 153 |
 | (about Cursor's 260 ms in all) | after | 100% | already there | 48 |
-| 500 ms, 150 tokens/s | before | not run | 1,920 ms | 144 |
-| (slow network) | after | 97% | 49 ms | 37 |
-| 100 ms, 60 tokens/s | before | not run | 3,155 ms | 180 |
+| 500 ms, 150 tokens/s | before | not run | 1,921 ms | 144 |
+| (slow network) | after | 97% | 231 ms, on the few lines it missed | 37 |
+| 100 ms, 60 tokens/s | before | not run | 3,142 ms | 180 |
 | (small local GPU) | after | 100% | already there | 55 |
 
 "From stopping" is the median wait of a user who types 12 characters of a line and then pauses.
