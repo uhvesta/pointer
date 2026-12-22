@@ -16,10 +16,15 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::breakage::{Breakage, find_breakages};
-use crate::history::{EditHistory, EditHunk, extract_identifiers};
+use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
 use crate::noise::LastEdit;
+use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::workspace_index::WorkspaceIndex;
+
+/// Files whose text should not leave the computer. The editors have the same list as a setting.
+const SECRET_FILES: [&str; 9] =
+    [".env*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials*"];
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -57,17 +62,7 @@ impl DocumentState {
 
     /// The text inside `range`, or nothing if it lies outside the document.
     pub fn text_in(&self, range: Range) -> String {
-        let Some(lines) = self.lines.get(range.start.line..=range.end.line) else {
-            return String::new();
-        };
-        let mut out: Vec<String> = lines.to_vec();
-        if let Some(last) = out.last_mut() {
-            *last = last.chars().take(range.end.column).collect();
-        }
-        if let Some(first) = out.first_mut() {
-            *first = first.chars().skip(range.start.column).collect();
-        }
-        out.join("\n")
+        text_between(&self.lines, range)
     }
 }
 
@@ -157,6 +152,10 @@ pub struct PredictionContext {
     pub last_edit: Option<LastEdit>,
     /// Stable cross-file snippets, deterministically sorted by `(uri, start_line)` for KV-cache hits.
     pub cross_file_snippets: Vec<ContextSnippet>,
+    /// Declarations of what the code around the cursor uses, wherever they are.
+    pub definitions: Vec<ContextSnippet>,
+    /// How the code would have read with suggestions that the user turned down around here.
+    pub turned_down: Vec<String>,
     /// Read-only lines above the editable region (`[prefix_start, editable_start)`).
     pub prefix_start_line: usize,
     pub file_prefix: String,
@@ -201,6 +200,10 @@ impl WorkspaceContext {
     /// Scan a workspace root on disk so unopened callers and types are available for cross-file intent.
     pub fn index_workspace(&mut self, root: &Path) {
         self.index.index_directory(root);
+        // What is open may be newer than what is on disk.
+        for (uri, document) in &self.documents {
+            self.index.index_file_content(uri.clone(), &document.text());
+        }
         self.refresh_git_diff();
     }
 
@@ -221,8 +224,12 @@ impl WorkspaceContext {
             self.git_diff_context = None;
             return;
         };
+        // This runs in whatever project is open, so follow none of its settings that run programs,
+        // and leave out files that tend to hold secrets.
         let output = std::process::Command::new("git")
-            .args(["-C", &root.to_string_lossy(), "diff", "--unified=2", "--no-color"])
+            .args(["-c", "core.fsmonitor=false", "-C", &root.to_string_lossy()])
+            .args(["diff", "--unified=2", "--no-color", "--no-ext-diff", "--no-textconv", "--", "."])
+            .args(SECRET_FILES.map(|pattern| format!(":(exclude,icase,glob)**/{pattern}")))
             .output();
         match output {
             Ok(out) if out.status.success() => {
@@ -285,6 +292,7 @@ impl WorkspaceContext {
         let new_lines = split_lines(text);
         if let Some(doc) = self.documents.get_mut(uri) {
             history.record_edit(uri, &doc.lines, &new_lines);
+            move_diagnostics(&mut doc.diagnostics, &doc.lines, &new_lines);
             doc.lines = Arc::new(new_lines);
             doc.version = version;
             doc.last_touched = self.touch_clock;
@@ -466,6 +474,9 @@ impl WorkspaceContext {
             config,
         );
 
+        let visible = prefix_start..suffix_end;
+        let definitions = self.definitions_near(doc, clamped_cursor, visible, &cross_file_snippets, &imports);
+
         let mut diagnostics = Vec::new();
         for d in &doc.diagnostics {
             diagnostics.push((doc.uri.clone(), d.clone()));
@@ -504,6 +515,8 @@ impl WorkspaceContext {
                 new_lines: h.new_lines.clone(),
             }),
             cross_file_snippets,
+            definitions,
+            turned_down: Vec::new(),
             prefix_start_line: prefix_start,
             file_prefix,
             editable_start_line: editable_start,
@@ -520,6 +533,55 @@ impl WorkspaceContext {
             recent_yank,
             git_diff_context: self.git_diff_context.clone(),
         })
+    }
+
+    /// Find what the names around the cursor stand for. `visible` lines of the file, and what is in
+    /// `shown`, are in the prompt already.
+    fn definitions_near(
+        &self,
+        active: &DocumentState,
+        cursor: Position,
+        visible: std::ops::Range<usize>,
+        shown: &[ContextSnippet],
+        imports: &BTreeSet<String>,
+    ) -> Vec<ContextSnippet> {
+        let mut found: Vec<ContextSnippet> = Vec::new();
+        let mut budget = MAX_DEFINITION_CHARS;
+        for name in names_near(&active.lines, cursor) {
+            if found.len() >= MAX_DEFINITIONS {
+                break;
+            }
+            // A name that many places declare, like `new`, says nothing without its type.
+            let extension = |uri: &str| uri.rsplit('.').next().unwrap_or_default().to_owned();
+            let is_near = |uri: &str| uri == active.uri || uri_matches_imports(uri, imports);
+            let hits = self.index.declarations_of(&name);
+            let same_language: Vec<_> =
+                hits.iter().filter(|h| related(&extension(&h.uri), &extension(&active.uri))).collect();
+            let near: Vec<_> = same_language.iter().copied().filter(|h| is_near(&h.uri)).collect();
+            let candidates = if near.is_empty() { same_language } else { near };
+            if candidates.len() > 2 {
+                continue;
+            }
+            for hit in candidates {
+                let open = self.documents.get(&hit.uri).map(|d| &*d.lines);
+                let Some(lines) = open.or_else(|| self.index.file(&hit.uri).map(|f| &f.lines)) else { continue };
+                if hit.uri == active.uri && visible.contains(&hit.line) {
+                    continue;
+                }
+                let (start, end) = declaration_bounds(lines, hit.line);
+                let covers = |s: &ContextSnippet| s.uri == hit.uri && s.start_line <= hit.line && end <= s.end_line;
+                if shown.iter().chain(&found).any(covers) {
+                    continue;
+                }
+                let reason = format!("defines `{name}`");
+                let snippet = make_snippet(&hit.uri, lines, start..end, reason, 0);
+                if let Some(left) = budget.checked_sub(snippet.content.len()) {
+                    budget = left;
+                    found.push(snippet);
+                }
+            }
+        }
+        found
     }
 
     #[allow(clippy::too_many_arguments, reason = "internal context gathering helper with explicit signals")]
@@ -987,6 +1049,93 @@ pub(crate) fn parse_declaration_name(trimmed: &str) -> Option<String> {
     None
 }
 
+const MAX_DEFINITIONS: usize = 6;
+const MAX_DEFINITION_CHARS: usize = 2_500;
+
+/// The names in the code around `cursor`, those most likely to matter for the next edit first.
+fn names_near(lines: &[String], cursor: Position) -> Vec<String> {
+    let mut nearby: Vec<String> = Vec::new();
+    if let Some(line) = lines.get(cursor.line) {
+        // What is being typed right now comes first, then the line from right to left.
+        nearby.push(line.chars().take(cursor.column).collect());
+        nearby.push(line.chars().skip(cursor.column).collect());
+    }
+    nearby.extend(enclosing_declaration(lines, cursor.line).cloned());
+    for distance in 1..=12 {
+        nearby.extend(cursor.line.checked_sub(distance).and_then(|i| lines.get(i)).cloned());
+        nearby.extend(lines.get(cursor.line + distance).filter(|_| distance <= 3).cloned());
+    }
+    let mut names: Vec<String> = Vec::new();
+    for text in nearby {
+        let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').rev();
+        for word in words.filter(|w| w.len() >= 3 && !w.starts_with(|c: char| c.is_ascii_digit())) {
+            if !names.iter().any(|known| known == word) {
+                names.push(word.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Whether code in files with these extensions can use each other's names.
+fn related(a: &str, b: &str) -> bool {
+    const FAMILIES: [&[&str]; 3] = [
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+        &["c", "h", "cc", "cpp", "cxx", "hpp"],
+        &["java", "kt"],
+    ];
+    a == b || FAMILIES.iter().any(|family| family.contains(&a) && family.contains(&b))
+}
+
+/// The lines worth showing of what is declared on line `at`: a type with its fields, but only the
+/// signature of a function, and the comment above either.
+fn declaration_bounds(lines: &[String], at: usize) -> (usize, usize) {
+    const LONGEST: usize = 16;
+    let is_comment = |line: &String| ["///", "//", "#", "*", "/**", "--"].iter().any(|c| line.trim().starts_with(c));
+    let start = at - lines[..at].iter().rev().take(3).take_while(|l| is_comment(l)).count();
+    let head = lines[at].trim();
+    let has_word = |word: &str| head.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+    let is_function = ["fn", "function", "def", "func", "const", "static"].iter().any(|w| has_word(w));
+    let indent = |line: &String| line.len() - line.trim_start().len();
+    let limit = (at + LONGEST).min(lines.len());
+    let mut depth = 0_i32;
+    for (i, line) in lines[at..limit].iter().enumerate() {
+        depth += line.matches(['(', '[']).count() as i32 - line.matches([')', ']']).count() as i32;
+        if is_function && depth <= 0 {
+            return (start, at + i + 1);
+        }
+        let is_closed = i > 0 && !line.trim().is_empty() && indent(line) <= indent(&lines[at]);
+        if !is_function && depth <= 0 && (is_closed || (i == 0 && !line.trim_end().ends_with(['{', ':', '=', '(']))) {
+            let is_bracket = line.trim_start().starts_with(['}', ')', ']']) || i == 0;
+            return (start, at + i + usize::from(is_bracket));
+        }
+    }
+    (start, limit)
+}
+
+/// Keep errors on the code they are about until the language server reports again.
+fn move_diagnostics(diagnostics: &mut [Diagnostic], before: &[String], after: &[String]) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    let Some(change) = compute_localized_hunk("", before, after, 0, 0) else { return };
+    let old_end = change.start_line + change.old_lines.len();
+    let last_line = after.len().saturating_sub(1);
+    let moved = |line: usize| {
+        if line < change.start_line {
+            line
+        } else if line >= old_end {
+            line + change.new_lines.len() - change.old_lines.len()
+        } else {
+            line.min((change.start_line + change.new_lines.len()).saturating_sub(1)).max(change.start_line)
+        }
+    };
+    for Diagnostic { range, .. } in diagnostics {
+        range.start.line = moved(range.start.line).min(last_line);
+        range.end.line = moved(range.end.line).min(last_line).max(range.start.line);
+    }
+}
+
 fn make_window_snippet(
     uri: &str,
     lines: &[String],
@@ -995,8 +1144,17 @@ fn make_window_snippet(
     reason: String,
     score: u32,
 ) -> ContextSnippet {
-    let start = center.saturating_sub(radius);
     let end = (center + radius + 1).min(lines.len());
+    make_snippet(uri, lines, center.saturating_sub(radius)..end, reason, score)
+}
+
+fn make_snippet(
+    uri: &str,
+    lines: &[String],
+    std::ops::Range { start, end }: std::ops::Range<usize>,
+    reason: String,
+    score: u32,
+) -> ContextSnippet {
     let mut content = String::new();
     for (offset, line) in lines[start..end].iter().enumerate() {
         let ln = start + offset + 1;
@@ -1197,5 +1355,47 @@ mod tests {
 
         assert!(ctx.cross_file_snippets.iter().any(|s| s.uri == "src/docs.rs" && s.reason == "recently viewed viewport"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_error_stays_on_its_code_while_the_user_types_above_it() {
+        let lines = |text: &str| split_lines(text);
+        let error = |line| Diagnostic {
+            range: Range::new(Position::new(line, 0), Position::new(line, 3)),
+            severity: DiagnosticSeverity::Error,
+            message: "wrong".into(),
+            code: None,
+        };
+        let mut errors = [error(0), error(1), error(3)];
+        move_diagnostics(&mut errors, &lines("a\nb\nc\nd"), &lines("a\nb1\nb2\nb3\nc\nd"));
+        assert_eq!(errors.map(|e| e.range.start.line), [0, 1, 5]);
+        let mut errors = [error(1), error(3)];
+        move_diagnostics(&mut errors, &lines("a\nb\nc\nd"), &lines("a\nd"));
+        assert_eq!(errors.map(|e| e.range.start.line), [1, 1]);
+    }
+
+    #[test]
+    fn the_git_diff_leaves_out_files_that_hold_secrets() {
+        let root = std::env::temp_dir().join(format!("pointer-diff-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            assert!(std::process::Command::new("git").arg("-C").arg(&root).args(identity).args(args).output().unwrap().status.success());
+        };
+        let write = |text: &str| {
+            for file in [".env", "app/.env.local", "app/main.py"] {
+                std::fs::write(root.join(file), text).unwrap();
+            }
+        };
+        write("old = 1\n");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        write("secret = 2\n");
+        let mut workspace = WorkspaceContext::default();
+        workspace.index_workspace(&root);
+        let diff = workspace.git_diff_context.unwrap();
+        assert!(diff.contains("app/main.py") && !diff.contains(".env"), "{diff}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

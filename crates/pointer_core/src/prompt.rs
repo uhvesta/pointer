@@ -13,7 +13,7 @@
 
 use serde::Deserialize;
 
-use crate::context::{PredictionContext, split_lines};
+use crate::context::{ContextSnippet, PredictionContext, split_lines};
 use crate::history::EditHunk;
 use crate::noise::find_noise;
 use crate::spans::{self, SpanReply};
@@ -65,7 +65,9 @@ the new lines of that block, complete, with their original indentation
 <|marker_3|>
 
 - Use as few blocks as possible. Copy the unchanged lines inside them exactly.
-- Their latest edit is intentional. Never undo it.
+- Their latest edit is intentional. Never undo it, and never put back what they just removed.
+- When they have just written a comment or a name that says what comes next, write that.
+- Use the names, fields and parameters given under Definitions. Don't make any up.
 - Match the surrounding style. Add no comments and nothing they gave no sign of wanting.
 - If no edit is clearly needed, repeat one tag: <|marker_1|><|marker_1|>
 - If the next edit belongs at a place listed under Other Places instead, reply with only its tag, \
@@ -101,6 +103,9 @@ fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
     append_stable_cross_file_section(&mut prompt, ctx);
     append_stable_active_file_context(&mut prompt, ctx);
     append_volatile_signals(&mut prompt, ctx, JumpList::Tagged);
+    if ctx.trigger == TriggerKind::Explicit {
+        prompt.push_str("\nThey have just asked for a suggestion, so make your best guess.\n");
+    }
     prompt.push_str("\n### Editable Region\n");
     prompt.push_str(&render_span_region(ctx, PromptFormat::EditSpan));
 
@@ -137,7 +142,7 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
 
     let mut budget = ZETA_RELATED_CHARS;
     let mut previous = None;
-    for snippet in &ctx.cross_file_snippets {
+    for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
         let code = strip_line_numbers(&snippet.content);
         let Some(left) = budget.checked_sub(code.len()) else { continue };
         budget = left;
@@ -288,33 +293,22 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
 
 fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
     let mut prefix = String::with_capacity(4096);
-    // Prefix-cache-friendly comments with cross-file context & recent diffs.
-    if !ctx.cross_file_snippets.is_empty() {
-        prefix.push_str("// Cross-file context:\n");
-        for snip in &ctx.cross_file_snippets {
-            prefix.push_str(&format!("// {} ({})\n", snip.uri, snip.reason));
-            for line in snip.content.lines() {
-                prefix.push_str("// ");
-                prefix.push_str(line);
-                prefix.push('\n');
-            }
+    // Whatever else the model should know goes in comments, stable parts first for the prefix cache.
+    let comment = line_comment(&ctx.language_id);
+    let mut note = |heading: &str, text: &str| {
+        prefix.push_str(&format!("{comment} {heading}\n"));
+        for line in text.lines() {
+            prefix.push_str(&format!("{comment} {line}\n"));
         }
+    };
+    for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
+        note(&format!("{} ({})", snippet.uri, snippet.reason), &strip_line_numbers(&snippet.content));
     }
     if !ctx.refactor_signals.is_empty() {
-        prefix.push_str("// Refactoring intent:\n");
-        for line in ctx.refactor_signals.lines() {
-            prefix.push_str("// ");
-            prefix.push_str(line);
-            prefix.push('\n');
-        }
+        note("Refactoring intent:", &ctx.refactor_signals);
     }
     if !ctx.edit_trajectory.is_empty() {
-        prefix.push_str("// Recent edits:\n");
-        for line in ctx.edit_trajectory.lines() {
-            prefix.push_str("// ");
-            prefix.push_str(line);
-            prefix.push('\n');
-        }
+        note("Recent edits:", &ctx.edit_trajectory);
     }
     if !ctx.file_prefix.is_empty() {
         prefix.push_str(&ctx.file_prefix);
@@ -357,6 +351,14 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
         stop: vec!["\n\n\n".to_owned()],
         max_tokens: 256,
         alternates: Vec::new(),
+    }
+}
+
+fn line_comment(language: &str) -> &'static str {
+    match language {
+        "python" | "ruby" | "shellscript" | "yaml" | "toml" | "makefile" | "dockerfile" | "perl" | "r" | "elixir" => "#",
+        "lua" | "sql" | "haskell" => "--",
+        _ => "//",
     }
 }
 
@@ -415,6 +417,12 @@ enum JumpList {
 }
 
 fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: JumpList) {
+    if !ctx.definitions.is_empty() {
+        out.push_str("\n### Definitions\n");
+        for ContextSnippet { uri, start_line, content, .. } in &ctx.definitions {
+            out.push_str(&format!("{uri}:{}\n{}", start_line + 1, strip_line_numbers(content)));
+        }
+    }
     out.push_str("\n### Session Signals\n");
     if !ctx.refactor_signals.is_empty() {
         out.push_str("### Inferred Refactoring Intent\n");
@@ -439,6 +447,12 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
     if !ctx.edit_trajectory.is_empty() {
         out.push_str("\n### Recent Edit History (oldest -> newest)\n");
         out.push_str(&ctx.edit_trajectory);
+    }
+    if !ctx.turned_down.is_empty() {
+        out.push_str("\n### Turned Down\nThey dismissed these here, so they mean something else:\n");
+        for code in &ctx.turned_down {
+            out.push_str(&format!("```\n{code}\n```\n"));
+        }
     }
     if ctx.jump_candidates.is_empty() {
         return;

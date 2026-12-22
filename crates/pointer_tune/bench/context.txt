@@ -1,0 +1,221 @@
+# What a good suggestion depends on, for `pointer-tune bench --context`. It checks that the prompt
+# holds it, which needs no model. Laid out like cases.txt, with two more kinds of section:
+#
+# --- disk path                   a file of the project that is not open
+# --- needs                       lines that have to be in the prompt, spaces around them aside
+
+=== type-of-a-parameter | src/invoice.ts
+--- disk src/customer.ts
+export interface Customer {
+  id: string;
+  billingEmail: string;
+  taxNumber?: string;
+}
+--- now
+import { Customer } from "./customer";
+
+export function recipient(customer: Customer): string {
+  return customer.‸
+}
+--- needs
+billingEmail: string;
+taxNumber?: string;
+
+=== signature-of-the-function-being-called | src/signup.py
+--- disk src/mailer.py
+import smtplib
+
+def send_welcome(address, *, language="en", retries=3):
+    """Send the first message."""
+    connect().send(address, language, retries)
+--- now
+from mailer import send_welcome
+
+def sign_up(form):
+    account = create(form)
+    send_welcome(‸
+--- needs
+def send_welcome(address, *, language="en", retries=3):
+
+=== variants-of-the-matched-enum | src/render.rs
+--- disk src/shape.rs
+/// Everything that can be drawn.
+pub enum Shape {
+    Circle { radius: f64 },
+    Square { side: f64 },
+    Ring { inner: f64, outer: f64 },
+}
+--- now
+use crate::shape::Shape;
+
+pub fn area(shape: &Shape) -> f64 {
+    match shape {
+        ‸
+    }
+}
+--- needs
+Circle { radius: f64 },
+Ring { inner: f64, outer: f64 },
+
+=== fields-of-a-go-struct | server.go
+--- disk config.go
+package server
+
+// Config is read once at startup.
+type Config struct {
+	Address string
+	Timeout time.Duration
+	MaxConns int
+}
+--- now
+package server
+
+func New(config *Config) *Server {
+	return &Server{addr: config.‸}
+}
+--- needs
+Address string
+Timeout time.Duration
+
+=== constant-from-another-file | src/upload.ts
+--- disk src/limits.ts
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_FILES = 12;
+--- now
+import { MAX_UPLOAD_BYTES } from "./limits";
+
+export function check(file: File) {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(‸
+  }
+}
+--- needs
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+=== method-with-the-same-name-elsewhere | src/checkout.ts
+--- disk src/cart.ts
+export class Cart {
+  applyDiscount(code: string, percent: number): void {
+    this.discounts.push({ code, percent });
+  }
+}
+--- disk src/discount.ts
+export function applyDiscount(cart: Cart, discount: Discount): Cart {
+  return { ...cart, discount };
+}
+--- now
+import { applyDiscount } from "./discount";
+
+export function checkout(cart: Cart) {
+  const discounted = applyDiscount(‸
+}
+--- needs
+export function applyDiscount(cart: Cart, discount: Discount): Cart
+
+=== class-behind-the-instance | app/report.py
+--- disk app/ledger.py
+class Ledger:
+    """All entries of one year."""
+
+    def __init__(self, year, currency="EUR"):
+        self.year = year
+        self.currency = currency
+        self.entries = []
+--- now
+from app.ledger import Ledger
+
+def yearly(ledger: Ledger):
+    title = f"{ledger.year}"
+    for entry in ledger.‸
+--- needs
+self.entries = []
+
+=== struct-far-up-in-the-same-file | src/queue.rs
+--- now
+pub struct Job {
+    pub id: u64,
+    pub payload: Vec<u8>,
+    pub attempts: u32,
+}
+
+{140}
+
+fn retry(job: &mut Job) {
+    job.‸
+}
+--- needs
+pub attempts: u32,
+
+=== earlier-edits-in-another-file | src/b.ts
+--- file src/a.ts
+export function load(path: string) {}
+--- before
+import { load } from "./a";
+load("x");
+--- now
+import { load } from "./a";
+load("x"‸);
+save("y");
+--- needs
+save("y");
+
+=== what-the-comment-asks-for | src/users.ts
+--- disk src/user.ts
+export type User = {
+  name: string;
+  lastSeen: Date;
+};
+--- before
+import { User } from "./user";
+
+export function recent(users: User[]) {
+}
+--- now
+import { User } from "./user";
+
+export function recent(users: User[]) {
+  // newest first, by when they were last seen
+  return ‸
+}
+--- needs
+lastSeen: Date;
+// newest first, by when they were last seen
+
+=== java-helper-in-an-open-file | src/Main.java
+--- file src/Dates.java
+public class Dates {
+    public static String shortDate(Instant when, ZoneId zone) {
+        return FORMAT.format(when.atZone(zone));
+    }
+}
+--- now
+public class Main {
+    void show(Event event) {
+        label.setText(Dates.shortDate(‸
+    }
+}
+--- needs
+public static String shortDate(Instant when, ZoneId zone)
+
+=== interface-to-implement | store/memory.go
+--- disk store/store.go
+package store
+
+type Store interface {
+	Get(key string) ([]byte, error)
+	Put(key string, value []byte) error
+	Delete(key string) error
+}
+--- now
+package store
+
+// Memory is a Store that forgets everything when the program ends.
+type Memory struct{ items map[string][]byte }
+
+func (m *Memory) Get(key string) ([]byte, error) {
+	return m.items[key], nil
+}
+
+func (m *Memory) ‸
+--- needs
+Put(key string, value []byte) error

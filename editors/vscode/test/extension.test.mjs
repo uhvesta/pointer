@@ -17,17 +17,29 @@ afterEach(async () => {
   for (const stop of cleanups.splice(0)) await stop();
 });
 
+async function waitFor(condition) {
+  for (let i = 0; i < 200 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(condition());
+}
+
 const at = (line, column) => ({ line, column });
 const edit = (start, end, new_text) => ({ range: { start, end }, new_text });
 const editAction = (uri, edits, next_jump) => ({ kind: "edit", uri, edits, next_jump });
 
-async function start({ files, actions = [], settings = {}, press = [] }) {
+/** What VS Code keeps for an extension: here for one window. */
+const keep = () => {
+  const kept = new Map();
+  const set = async (key, value) => void kept.set(key, value);
+  return { kept, get: (key) => kept.get(key), store: set, update: set };
+};
+
+async function start({ files, actions = [], settings = {}, press = [], secrets = keep(), globalState = keep() }) {
   const host = createHost({ root: ROOT, settings: { daemonPath: daemon, ...settings } });
   host.pressNext(...press);
   for (const [name, text] of Object.entries(files)) host.addDocument(name, "rust", text);
   process.env.FAKE_PREDICTIONS = JSON.stringify(actions);
   const extension = createPointerExtension(host.vscode);
-  const handle = await extension.activate({ subscriptions: [] });
+  const handle = await extension.activate({ subscriptions: [], secrets, globalState });
   cleanups.push(() => extension.deactivate());
   const messages = async (method) =>
     (await handle.client.request("test/messages")).filter((m) => m.method === method).map((m) => m.params);
@@ -207,9 +219,48 @@ test("a project's own settings are used only after the user has seen what they d
   }
 });
 
+test("choosing a model asks for its key, keeps it out of the settings, and shows that it works", async () => {
+  const secrets = keep();
+  const { host, handle } = await start({ files: {}, secrets });
+  host.pickLabels("Claude Haiku", "Claude Haiku");
+  host.typeNext("bad", "good");
+  host.pressNext("Change Key");
+  await host.vscode.commands.executeCommand("pointer.setUp");
+  await waitFor(() => host.informed.length > 0);
+  assert.match(host.warnings.join(), /refused the API key/);
+  assert.match(host.informed[0], /Claude Haiku 5.5 works and answered in 321 ms/);
+  assert.match(handle.getStatusBarText(), /Claude Haiku 5.5/);
+  assert.equal(secrets.kept.get("pointer.ANTHROPIC_API_KEY"), "good");
+  assert.deepEqual(host.settings.backend, "claude-haiku");
+  assert.ok(!JSON.stringify(host.settings).includes("good"));
+});
+
+test("without a model it offers to choose one, once", async () => {
+  process.env.FAKE_NOT_READY = "yes";
+  cleanups.push(() => delete process.env.FAKE_NOT_READY);
+  const globalState = keep();
+  for (const times of [1, 0]) {
+    const { host, handle } = await start({ files: {}, globalState });
+    await waitFor(() => /choose a model/.test(handle.getStatusBarText()));
+    assert.equal(host.informed.length, times);
+  }
+});
+
+test("the menu turns suggestions off for one language", async () => {
+  const { host, handle, messages } = await start({ files: { "a.rs": "" }, settings: { disabledLanguages: [] } });
+  await host.open("a.rs");
+  host.pickLabels("Turn off for rust");
+  await host.vscode.commands.executeCommand("pointer.menu");
+  assert.deepEqual(host.settings.disabledLanguages, ["rust"]);
+  assert.match(handle.getStatusBarText(), /circle-slash/);
+  await host.type("x");
+  assert.deepEqual(await messages("pointer/predict"), []);
+});
+
 test("a missing daemon is reported in the status bar instead of throwing", async () => {
-  const { handle } = await start({ files: {}, settings: { daemonPath: "/nope/pointerd" } });
+  const { host, handle } = await start({ files: {}, settings: { daemonPath: "/nope/pointerd" } });
   assert.match(handle.getStatusBarText(), /warning/);
+  assert.match(host.warnings.join(), /it wasn't found/);
 });
 
 test("the daemon is restarted after a crash and the open files are sent again", async () => {

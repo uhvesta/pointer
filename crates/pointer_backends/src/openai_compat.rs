@@ -152,7 +152,7 @@ impl OpenAiCompatBackend {
     fn send(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
         let started = Instant::now();
         let (path, body) = self.request(prompt);
-        let auth = api_key(self.config.api_key.as_deref(), self.config.api_key_env.as_deref())
+        let auth = api_key(&self.config.base_url, self.config.api_key.as_deref(), self.config.api_key_env.as_deref())?
             .map(|key| format!("Bearer {key}"));
         let headers: Vec<(&str, &str)> = auth.iter().map(|value| ("Authorization", value.as_str())).collect();
         let url = join_url(&self.config.base_url, path);

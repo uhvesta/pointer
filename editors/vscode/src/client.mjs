@@ -52,7 +52,10 @@ export class PointerClient {
     const waiter = this.pending.get(msg.id);
     if (!waiter) return;
     this.pending.delete(msg.id);
-    if (msg.error) waiter.reject(new Error(msg.error.message || "pointerd RPC error"));
+    if (msg.error) {
+      const error = new Error(msg.error.message || "pointerd RPC error");
+      waiter.reject(Object.assign(error, { problem: msg.error.data?.problem }));
+    }
     else waiter.resolve(msg.result);
   }
 

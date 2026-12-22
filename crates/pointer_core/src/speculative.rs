@@ -421,6 +421,12 @@ impl SpeculativeCache {
         !keys.is_empty() && keys.iter().all(|key| self.rejected.contains(key))
     }
 
+    /// The user asked for `action` again after rejecting it.
+    pub fn forgive(&mut self, action: &PredictionAction, text: &[String]) {
+        let keys = rejection_keys(action, text);
+        self.rejected.retain(|key| !keys.contains(key));
+    }
+
     /// Find a remembered prediction that still fits the text and cursor.
     pub fn recall(&self, uri: &str, lines: &[String], cursor: Position, version: u64) -> Option<Prediction> {
         self.made
@@ -467,6 +473,15 @@ impl SpeculativeCache {
     }
 }
 
+/// How the lines that `edit` touches would read with it.
+pub(crate) fn lines_after(edit: &TextEdit, text: &[String]) -> String {
+    let Range { start, end } = edit.range;
+    let old = text.get(start.line..=end.line).unwrap_or_default();
+    let local = |p: Position| Position::new(p.line - start.line, p.column);
+    let moved = TextEdit::new(Range::new(local(start), local(end)), edit.new_text.as_str());
+    apply_all(old, &[moved]).join("\n")
+}
+
 /// What makes two suggestions the same to the person looking at them, for each edit: how the lines
 /// would read afterwards, which stays the same as they type along, and any text that would go.
 fn rejection_keys(action: &PredictionAction, text: &[String]) -> Vec<String> {
@@ -474,11 +489,8 @@ fn rejection_keys(action: &PredictionAction, text: &[String]) -> Vec<String> {
         PredictionAction::Edit { uri, edits, .. } => edits
             .iter()
             .map(|edit| {
-                let Range { start, end } = edit.range;
-                let old = text.get(start.line..=end.line).unwrap_or_default();
-                let local = |p: Position| Position::new(p.line - start.line, p.column);
-                let moved = TextEdit::new(Range::new(local(start), local(end)), edit.new_text.as_str());
-                let after = apply_all(old, &[moved]).join("\n");
+                let old = text.get(edit.range.start.line..=edit.range.end.line).unwrap_or_default();
+                let after = lines_after(edit, text);
                 let gone = if edit.new_text.trim().is_empty() { old.join("\n") } else { String::new() };
                 format!("edit {uri}\0{}\0{gone}", after.trim())
             })

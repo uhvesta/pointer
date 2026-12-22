@@ -63,6 +63,21 @@ Two things made the difference. Each key used to cancel the request made for the
 nothing arrived until the typing stopped. And the model used to write out all of the 30 to 50
 lines around the cursor again; now it writes only the line that changes.
 
+## What the model gets to see
+
+A model can't use a type or function that isn't in its prompt. `pointer-tune bench --context` builds
+the prompt for 12 edits whose right answer depends on code elsewhere, on something turned down, or on
+something just deleted, and looks for it there. No model takes part.
+
+| | Prompts that hold it |
+| --- | --- |
+| before (`04a5db0`) | 3 of 12 |
+| after, in each of `edit_span`, `zeta2_1` and `fim` | 12 of 12 |
+
+The cases were written for this work, so 12 of 12 says that these gaps are closed, not that none are
+left. Whether a model then gives the right answer is row 3 above. The cases are in
+`crates/pointer_tune/bench/context.txt`.
+
 ## Running the model benchmark
 
 ```sh

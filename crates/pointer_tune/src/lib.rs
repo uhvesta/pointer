@@ -5,7 +5,7 @@ pub mod dataset;
 pub mod eval;
 pub mod recipes;
 
-pub use bench::{BenchReport, CaseResult, Outcome, format_bench, run_bench};
+pub use bench::{BenchReport, CaseResult, Outcome, format_bench, format_context, missing_context, run_bench};
 pub use dataset::{
     ExportFormat, ExportStats, append_trajectory, cursor_online_rl_reward, edit_similarity,
     export_dataset, load_trajectories, nes_dapo_reward,

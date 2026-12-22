@@ -8,16 +8,18 @@ import readline from "node:readline";
 const actions = JSON.parse(process.env.FAKE_PREDICTIONS ?? "[]");
 const seen = [];
 let served = 0;
+let active = "fake";
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
+  if (method === "pointer/initialize") active = params.backend ?? "fake";
   if (method === "test/crash") process.exit(3);
   seen.push({ method, params });
   if (id === undefined) return;
   const parts = JSON.parse(process.env.FAKE_PARTS ?? "[]");
   const results = {
     "pointer/initialize": () => ({
-      active_backend: "fake",
+      active_backend: active,
       available_backends: ["fake"],
       untrusted_config: JSON.parse(process.env.FAKE_UNTRUSTED ?? "null"),
     }),
@@ -28,6 +30,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       backend: "fake",
     }),
     "pointer/partialAccept": () => ({ accepted_edit: parts[0] ?? null, remaining_prediction: null }),
+    "pointer/status": () => ({ available_backends: ["claude-haiku", "zeta", "mock", "mine"] }),
+    "pointer/doctor": () => ({ backends: [{ active: true, ready: process.env.FAKE_NOT_READY !== "yes" }] }),
+    "pointer/telemetry": () => ({ accepted_count: 3, rejected_count: 1, p50_latency_ms: 210 }),
+    "pointer/test": () =>
+      process.env.ANTHROPIC_API_KEY === "good"
+        ? { ok: true, latency_ms: 321 }
+        : { ok: false, problem: "The model's provider refused the API key.", detail: "answered 401" },
     "test/messages": () => seen,
   };
   const result = results[method]?.() ?? { ok: true };

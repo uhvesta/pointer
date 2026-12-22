@@ -1,15 +1,15 @@
 //! `pointerd`: Editor-agnostic Next Edit Prediction daemon.
 //!
 //! Usage:
-//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --init | --trust]
+//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --test | --init | --trust]
 
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use pointer_backends::{PointerConfig, ProjectConfig};
-use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor};
+use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
+use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor, test_backend};
 use pointer_daemon::protocol::{DaemonState, serve_connection};
 
 fn main() -> Result<()> {
@@ -20,6 +20,7 @@ fn main() -> Result<()> {
     let mut doctor_mode = false;
     let mut init_mode = false;
     let mut trust_mode = false;
+    let mut test_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -30,9 +31,10 @@ fn main() -> Result<()> {
             "--doctor" => doctor_mode = true,
             "--init" => init_mode = true,
             "--trust" => trust_mode = true,
+            "--test" => test_mode = true,
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --init | --trust]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --test | --init | --trust]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -71,6 +73,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let has_chosen_config = config_path.is_some();
     let mut cfg = match config_path {
         Some(path) => PointerConfig::load_from_path(&path)?,
         None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
@@ -85,7 +88,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let state = Arc::new(Mutex::new(DaemonState::from_config(&cfg)?));
+    if test_mode {
+        let result = test_backend(&BackendRegistry::from_config(&cfg)?.active());
+        if let Some(problem) = result.problem {
+            anyhow::bail!("{}: {problem}\n{}", result.backend, result.detail.unwrap_or_default());
+        }
+        println!("{} works. It answered in {} ms.", result.backend, result.latency_ms);
+        return Ok(());
+    }
+
+    let state = DaemonState { has_chosen_config, ..DaemonState::from_config(&cfg)? };
+    let state = Arc::new(Mutex::new(state));
 
     if let Some(sock) = socket_path {
         serve_unix_socket(&sock, state)

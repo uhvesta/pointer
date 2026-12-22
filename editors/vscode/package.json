@@ -4,6 +4,12 @@
   "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Claude, Ollama, OpenAI, llama.cpp).",
   "version": "0.1.0",
   "publisher": "uhvesta",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/uhvesta/pointer.git",
+    "directory": "editors/vscode"
+  },
   "engines": {
     "vscode": "^1.100.0"
   },
@@ -28,6 +34,18 @@
   "type": "module",
   "contributes": {
     "commands": [
+      {
+        "command": "pointer.setUp",
+        "title": "Pointer: Choose a Model"
+      },
+      {
+        "command": "pointer.testModel",
+        "title": "Pointer: Test the Model"
+      },
+      {
+        "command": "pointer.menu",
+        "title": "Pointer: Options"
+      },
       {
         "command": "pointer.trigger",
         "title": "Pointer: Trigger Next Edit Prediction"
@@ -105,8 +123,8 @@
       "properties": {
         "pointer.daemonPath": {
           "type": "string",
-          "default": "pointerd",
-          "description": "Path to the pointerd binary.",
+          "default": "",
+          "description": "Path to the pointerd binary. Empty looks next to the extension first, then on your PATH.",
           "scope": "machine"
         },
         "pointer.backend": {
@@ -166,6 +184,7 @@
     }
   },
   "scripts": {
+    "package": "node package.mjs",
     "test": "node --test --test-timeout=10000 test/extension.test.mjs"
   }
 }

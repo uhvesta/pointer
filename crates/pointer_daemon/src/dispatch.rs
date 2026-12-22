@@ -305,7 +305,7 @@ impl<W: Write> Dispatcher<W> {
     fn answer(&self, request: Request, prediction: Result<Prediction>) {
         let response = match prediction.and_then(|p| Ok(serde_json::to_value(p)?)) {
             Ok(value) => RpcResponse::ok(request.id, value),
-            Err(error) => RpcResponse::err(request.id, -32000, format!("{error:#}")),
+            Err(error) => RpcResponse::model_error(request.id, &error),
         };
         write_shared(&self.writer, &response, request.framing);
     }

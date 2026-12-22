@@ -60,7 +60,7 @@ function replaceRange(text, { start, end }, newText) {
 
 export function createHost({ root, settings = {}, visibleLines = 40 }) {
   const events = Object.fromEntries(
-    ["open", "close", "change", "save", "config", "select", "visible", "diagnostics"].map((n) => [n, new Emitter()])
+    ["open", "close", "change", "save", "config", "select", "visible", "active", "diagnostics"].map((n) => [n, new Emitter()])
   );
   const documents = new Map();
   const diagnostics = new Map();
@@ -72,6 +72,15 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let ghost = null;
   let quickPick = null;
   const pressed = [];
+  const picks = [];
+  const typed = [];
+  const informed = [];
+  const answer = (messages, message, rest) => {
+    messages.push(message);
+    const options = typeof rest[0] === "object" ? rest.shift() : {};
+    if (options.detail) messages.push(options.detail);
+    return rest.includes(pressed[0]) ? pressed.shift() : undefined;
+  };
 
   function addDocument(name, languageId, text, scheme = "file") {
     const uri = new Uri(scheme, path.isAbsolute(name) ? name : path.join(root, name));
@@ -142,7 +151,13 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       get textDocuments() {
         return [...documents.values()];
       },
-      getConfiguration: () => ({ get: (key) => settings[key] }),
+      getConfiguration: () => ({
+        get: (key) => settings[key],
+        async update(key, value) {
+          settings[key] = value;
+          events.config.fire({ affectsConfiguration: () => true });
+        },
+      }),
       onDidOpenTextDocument: events.open.event,
       onDidCloseTextDocument: events.close.event,
       onDidChangeTextDocument: events.change.event,
@@ -161,20 +176,27 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       get visibleTextEditors() {
         return activeEditor ? [activeEditor] : [];
       },
+      onDidChangeActiveTextEditor: events.active.event,
       onDidChangeTextEditorSelection: events.select.event,
       onDidChangeTextEditorVisibleRanges: events.visible.event,
       createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
       createStatusBarItem: () => ({ text: "", show() {}, dispose() {} }),
       createTextEditorDecorationType: () => ({ dispose() {} }),
-      async showWarningMessage(message, ...rest) {
-        warnings.push(message);
-        const options = typeof rest[0] === "object" ? rest.shift() : {};
-        if (options.detail) warnings.push(options.detail);
-        return rest.includes(pressed[0]) ? pressed.shift() : undefined;
+      showWarningMessage: async (message, ...rest) => answer(warnings, message, rest),
+      showInformationMessage: async (message, ...rest) => answer(informed, message, rest),
+      showInputBox: async () => typed.shift(),
+      showOpenDialog: async () => undefined,
+      withProgress: async (_options, task) => task(),
+      showQuickPick: async (items) => {
+        const wanted = picks.shift();
+        if (wanted) return items.find((item) => item.label.includes(wanted));
+        return quickPick ?? items[0];
       },
-      showQuickPick: async (items) => quickPick ?? items[0],
       async showTextDocument(document) {
-        if (activeEditor?.document !== document) activeEditor = createEditor(document);
+        if (activeEditor?.document !== document) {
+          activeEditor = createEditor(document);
+          events.active.fire(activeEditor);
+        }
         return activeEditor;
       },
     },
@@ -226,6 +248,11 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     events,
     editor: () => activeEditor,
     ghost: () => ghost?.insertText ?? null,
+    informed,
+    settings,
+    /** Choose the items with these labels, one per list that comes up. */
+    pickLabels: (...labels) => picks.push(...labels),
+    typeNext: (...texts) => typed.push(...texts),
     pressNext: (...buttons) => pressed.push(...buttons),
     pickNext: (value) => (quickPick = value),
     async open(name) {

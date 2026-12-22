@@ -15,9 +15,10 @@ use crate::calibration::OnlineCalibrator;
 use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
 use crate::history::{EditHistory, EditHistoryConfig};
 use crate::prompt::{compile_prompt, parse_reply};
-use crate::rebase::{apply_all, carry_position, moved_by};
+use crate::rebase::{apply_all, carry_position, moved_by, text_between};
 use crate::speculative::{
-    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, restated, split_partial_accept,
+    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated,
+    split_partial_accept,
 };
 use crate::types::{
     BackendCompletion, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
@@ -167,6 +168,54 @@ struct PendingTrajectory {
     partly_accepted: bool,
 }
 
+struct TurnedDown {
+    uri: DocumentUri,
+    /// How the lines would have read.
+    code: String,
+    line: usize,
+    /// How many edits the user had made by then.
+    after_edits: u64,
+}
+
+/// Forget what was turned down after this many more edits: by then it may be just the thing.
+const EDITS_UNTIL_FORGIVEN: u64 = 60;
+const REMEMBERED_TURNED_DOWN: usize = 4;
+
+struct Removed {
+    uri: DocumentUri,
+    at: Position,
+    text: String,
+}
+
+/// Removing less than this is fixing a typo, and the rest of the word is welcome then.
+const MIN_REMOVED_CHARS: usize = 3;
+
+impl Removed {
+    /// Text taken out in one piece between two versions, joined to what was taken out just before.
+    fn between(uri: &str, before: &[String], after: &[String], earlier: Option<Self>) -> Option<Self> {
+        let edits = compute_region_edits(0, before, after, true);
+        let [TextEdit { range, new_text }] = edits.as_slice() else { return None };
+        if !new_text.is_empty() || range.is_empty() {
+            return None;
+        }
+        let text = text_between(before, *range);
+        let text = match earlier.filter(|e| e.uri == uri) {
+            Some(earlier) if range.end == earlier.at => text + &earlier.text,
+            Some(earlier) if range.start == earlier.at => earlier.text + &text,
+            _ => text,
+        };
+        Some(Self { uri: uri.to_owned(), at: range.start, text })
+    }
+
+    /// Whether `action` would only put it back.
+    fn is_put_back_by(&self, action: &PredictionAction) -> bool {
+        let PredictionAction::Edit { uri, edits, .. } = action else { return false };
+        *uri == self.uri
+            && self.text.trim().chars().count() >= MIN_REMOVED_CHARS
+            && edits.iter().any(|e| e.range.start == self.at && e.new_text.starts_with(self.text.trim_end()))
+    }
+}
+
 /// The main Pointer Next Edit Prediction engine.
 pub struct PointerEngine {
     config: EngineConfig,
@@ -179,6 +228,10 @@ pub struct PointerEngine {
     request_epoch: u64,
     /// The line and text version where the user last dismissed a suggestion.
     dismissed_at: Option<(DocumentUri, u64, usize)>,
+    /// What the user turned down lately, newest last.
+    turned_down: VecDeque<TurnedDown>,
+    /// Text the user has just removed, for as long as they do nothing else.
+    removed: Option<Removed>,
     /// Predictions without a verdict from the user so far, newest last. Some were never on screen,
     /// but any of them may still come out of the cache.
     pending_trajectories: VecDeque<(String, PendingTrajectory)>,
@@ -207,6 +260,8 @@ impl PointerEngine {
             next_prediction_id: 1,
             request_epoch: 0,
             dismissed_at: None,
+            turned_down: VecDeque::new(),
+            removed: None,
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
             total_predictions: 0,
@@ -298,7 +353,9 @@ impl PointerEngine {
 
     pub fn did_change(&mut self, uri: &str, text: &str, version: u64) {
         self.request_epoch += 1;
+        let before = self.text_of(uri);
         self.workspace.update_document(uri, text, version, &mut self.history);
+        self.removed = Removed::between(uri, &before, &self.text_of(uri), self.removed.take());
     }
 
     pub fn did_close(&mut self, uri: &str) {
@@ -326,8 +383,19 @@ impl PointerEngine {
     }
 
     pub fn build_context(&self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<PredictionContext> {
-        self.workspace
-            .build_context(uri, cursor, trigger, &self.history, &self.config.context)
+        let mut ctx = self.workspace.build_context(uri, cursor, trigger, &self.history, &self.config.context)?;
+        let region = ctx.editable_start_line..ctx.editable_end_line;
+        let is_near = |t: &&TurnedDown| {
+            t.uri == uri && region.contains(&t.line) && self.request_epoch - t.after_edits <= EDITS_UNTIL_FORGIVEN
+        };
+        ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
+        Some(ctx)
+    }
+
+    /// Whether to keep `action` from a user who did not ask for it.
+    fn is_unwanted(&self, action: &PredictionAction, text: &[String]) -> bool {
+        self.cache.was_rejected(action, text)
+            || self.removed.as_ref().is_some_and(|removed| removed.is_put_back_by(action))
     }
 
     /// Accept the next word or next line of the currently active inline prediction.
@@ -430,6 +498,22 @@ impl PointerEngine {
                 self.cache.set_pending_jump(next_jump);
             }
             FeedbackOutcome::Rejected => {
+                if let Some((Prediction { action: PredictionAction::Edit { uri, edits, .. }, .. }, text)) =
+                    self.cache.shown_as(prediction_id)
+                    && let Some(edit) = edits.first()
+                {
+                    let code = lines_after(edit, text);
+                    self.turned_down.retain(|t| t.code != code);
+                    self.turned_down.push_back(TurnedDown {
+                        uri: uri.clone(),
+                        code,
+                        line: edit.range.start.line,
+                        after_edits: self.request_epoch,
+                    });
+                    if self.turned_down.len() > REMEMBERED_TURNED_DOWN {
+                        self.turned_down.pop_front();
+                    }
+                }
                 self.dismissed_at = asked_in.and_then(|uri| self.place(&uri));
                 self.cache.reject(prediction_id);
                 self.cache.set_pending_jump(None);
@@ -583,6 +667,7 @@ impl PointerEngine {
         if self.config.enable_speculative_cache
             && let Some(doc) = document
             && let Some(hit) = self.cache.recall(uri, &doc.lines, cursor, doc_version)
+            && !self.is_unwanted(&hit.action, &doc.lines)
         {
             self.speculative_cache_hits += 1;
             self.per_backend.entry(hit.backend.clone()).or_default().cache_hits += 1;
@@ -696,7 +781,12 @@ impl PointerEngine {
         };
 
         let version = self.workspace.document(&prepared.ctx.uri).map_or(0, |d| d.version);
-        let is_unwanted = prepared.ctx.trigger != TriggerKind::Explicit && self.cache.was_rejected(&action, &prepared.ctx.document);
+        let is_unwanted = if prepared.ctx.trigger == TriggerKind::Explicit {
+            self.cache.forgive(&action, &prepared.ctx.document);
+            false
+        } else {
+            self.is_unwanted(&action, &prepared.ctx.document)
+        };
         if matches!(action, PredictionAction::Keep) || is_unwanted {
             return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
@@ -1095,5 +1185,51 @@ mod tests {
         let jump = engine.predict("a.rs", at, TriggerKind::AfterAccept).unwrap();
         let PredictionAction::Jump { target } = jump.action else { panic!("{jump:?}") };
         assert_eq!(target.position.line, caller);
+    }
+
+    #[test]
+    fn text_the_user_has_just_removed_does_not_come_straight_back() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let suggest = |engine: &mut PointerEngine, text: &str, version, trigger| {
+            let cursor = type_text(engine, text, version);
+            inserted(&engine.predict("a.rs", cursor, trigger).unwrap()).map(str::to_owned)
+        };
+        let automatic = TriggerKind::Automatic;
+        assert_eq!(suggest(&mut engine, "let total = compute(", 2, automatic).as_deref(), Some("items);"));
+        // One key too many is a typo. Going on is a change of mind.
+        assert_eq!(suggest(&mut engine, "let total = compute", 3, automatic).as_deref(), Some("(items);"));
+        assert!(suggest(&mut engine, "let total = comput", 4, automatic).is_some());
+        assert_eq!(suggest(&mut engine, "let total = compu", 5, automatic), None);
+        assert_eq!(suggest(&mut engine, "let total = ", 6, automatic), None);
+        assert!(suggest(&mut engine, "let total = ", 7, TriggerKind::Explicit).is_some());
+        assert_eq!(suggest(&mut engine, "let total = c", 8, automatic).as_deref(), Some("ompute(items);"));
+    }
+
+    #[test]
+    fn a_dismissed_suggestion_that_was_asked_for_again_survives_typing_into_it() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let shown = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Automatic).unwrap();
+        engine.record_feedback(&shown.id, FeedbackOutcome::Rejected);
+        let again = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Explicit).unwrap();
+        assert_eq!(inserted(&again), Some("ompute(items);"));
+        let cursor = type_text(&mut engine, "let total = comp", 2);
+        let rest = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
+        assert!(rest.from_cache);
+        assert_eq!(inserted(&rest), Some("ute(items);"));
+    }
+
+    #[test]
+    fn the_model_hears_what_was_turned_down_here_for_a_while() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let at = Position::new(0, 13);
+        let shown = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        engine.record_feedback(&shown.id, FeedbackOutcome::Rejected);
+        let prompt = |engine: &PointerEngine| engine.prepare_prediction("a.rs", at, TriggerKind::Automatic).unwrap().prompt.prompt;
+        assert!(prompt(&engine).contains("Turned Down"));
+        assert!(prompt(&engine).contains("let total = compute(items);"));
+        for version in 2..70 {
+            engine.did_change("a.rs", &format!("let total = c{version}"), version);
+        }
+        assert!(!prompt(&engine).contains("Turned Down"));
     }
 }

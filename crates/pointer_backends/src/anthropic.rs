@@ -121,7 +121,7 @@ impl AnthropicBackend {
     fn send(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
         require_chat_format(&self.config.name, prompt)?;
         let started = Instant::now();
-        let key = api_key(self.config.api_key.as_deref(), self.config.api_key_env.as_deref());
+        let key = api_key(&self.config.base_url, self.config.api_key.as_deref(), self.config.api_key_env.as_deref())?;
         let mut headers = vec![("anthropic-version", "2023-06-01")];
         headers.extend(key.iter().map(|key| ("x-api-key", key.as_str())));
         let url = join_url(&self.config.base_url, "messages");

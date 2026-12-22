@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
+use pointer_core::PromptFormat;
 use pointer_tune::{
-    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset, format_bench,
+    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset, format_bench, format_context, missing_context,
     format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench,
 };
 
@@ -88,7 +89,7 @@ fn main() -> Result<()> {
         "bench" => {
             let mut config_path: Option<PathBuf> = None;
             let mut names: Vec<String> = Vec::new();
-            let (mut repeat, mut as_json, mut show) = (1, false, false);
+            let (mut repeat, mut as_json, mut show, mut only_context) = (1, false, false, false);
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--config" => config_path = args.next().map(PathBuf::from),
@@ -98,8 +99,15 @@ fn main() -> Result<()> {
                     "--repeat" => repeat = args.next().unwrap_or_default().parse()?,
                     "--json" => as_json = true,
                     "--show" => show = true,
+                    "--context" => only_context = true,
                     other => anyhow::bail!("unknown bench flag: {other}"),
                 }
+            }
+            if only_context {
+                for format in [PromptFormat::EditSpan, PromptFormat::Zeta2_1, PromptFormat::Fim] {
+                    print!("{}", format_context(format, &missing_context(format)?));
+                }
+                return Ok(());
             }
             let cfg = match config_path {
                 Some(p) => PointerConfig::load_from_path(&p)?,

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { PointerClient } from "./client.mjs";
+import { askForKey, chooseModel, findDaemon, keyOfModel, modelLabel, storedKeys } from "./setup.mjs";
 import {
   describeEdit,
   isGhostText,
@@ -38,6 +39,8 @@ export function createPointerExtension(vscode) {
   let settings = {};
   let statusBarItem = null;
   let backendName = "";
+  let isReady = true;
+  let context = null;
   let problem = null;
   let decorations = null;
   let restarts = 0;
@@ -122,18 +125,23 @@ export function createPointerExtension(vscode) {
     if (!statusBarItem) return;
     const action = shown?.pred.action;
     const jump = action?.kind === "jump" ? action.target : null;
-    statusBarItem.tooltip = problem ?? jump?.reason ?? "Pointer next edit prediction";
-    if (problem) statusBarItem.text = "$(warning) Pointer";
-    else if (!settings.enabled) statusBarItem.text = "$(circle-slash) Pointer";
+    const model = modelLabel(backendName);
+    statusBarItem.tooltip = `${problem ?? jump?.reason ?? `Suggestions from ${model}`}\nClick for options`;
+    const language = vscode.window.activeTextEditor?.document.languageId;
+    const isOff = !settings.enabled || settings.disabledLanguages.includes(language);
+    if (isOff) statusBarItem.text = "$(circle-slash) Pointer";
+    else if (!isReady) statusBarItem.text = "$(warning) Pointer: choose a model";
+    else if (problem) statusBarItem.text = "$(warning) Pointer";
     else if (jump) statusBarItem.text = `$(arrow-right) Tab -> ${jump.uri}:${jump.position.line + 1}`;
     else if (action?.next_jump) {
       const { uri, position } = action.next_jump;
-      statusBarItem.text = `$(sparkle) Pointer (${backendName}) · next: ${uri}:${position.line + 1}`;
-    } else statusBarItem.text = `$(sparkle) Pointer (${backendName})`;
+      statusBarItem.text = `$(sparkle) Pointer (${model}) · next: ${uri}:${position.line + 1}`;
+    } else statusBarItem.text = `$(sparkle) Pointer (${model})`;
     statusBarItem.show();
   }
 
   function setProblem(message) {
+    if (problem === message) return;
     problem = message;
     renderStatus();
   }
@@ -236,10 +244,14 @@ export function createPointerExtension(vscode) {
         { uri: keyOf(document.uri), position: toDaemonPosition(document, position), trigger },
         token
       );
-      if (problem) setProblem(null);
+      if (!isReady) {
+        isReady = true;
+        renderStatus();
+      }
+      setProblem(null);
       return pred;
     } catch (err) {
-      if (client.running) setProblem(err.message);
+      if (client.running) setProblem(err.problem ? `${err.problem}\n${err.message}` : err.message);
       return null;
     }
   }
@@ -415,7 +427,7 @@ export function createPointerExtension(vscode) {
   function readSettings() {
     const cfg = vscode.workspace.getConfiguration("pointer");
     settings = {
-      daemonPath: cfg.get("daemonPath") || "pointerd",
+      daemonPath: cfg.get("daemonPath") || findDaemon(),
       backend: cfg.get("backend") || undefined,
       configPath: cfg.get("configPath") || undefined,
       calibratorPath: cfg.get("calibratorPath") || undefined,
@@ -427,6 +439,8 @@ export function createPointerExtension(vscode) {
   }
 
   async function connect() {
+    client.command = settings.daemonPath;
+    client.options.env = { ...process.env, ...(await storedKeys(context.secrets)) };
     client.start();
     const init = await client.request("pointer/initialize", {
       workspace_root: root,
@@ -436,8 +450,124 @@ export function createPointerExtension(vscode) {
     });
     backendName = init.active_backend;
     setProblem(null);
+    renderStatus();
     for (const document of vscode.workspace.textDocuments) openDocument(document);
     if (init.untrusted_config) void offerProjectConfig(init.untrusted_config);
+    else void checkModel();
+  }
+
+  /** Before the first suggestion fails, see whether there is a model at all. */
+  async function checkModel() {
+    const report = await client.request("pointer/doctor", {}).catch(() => null);
+    const active = report?.backends?.find((backend) => backend.active);
+    if (!active) return;
+    isReady = active.ready;
+    renderStatus();
+    const asked = "pointer.offeredSetUp";
+    if (isReady || context.globalState?.get(asked)) return;
+    await context.globalState?.update(asked, true);
+    const choose = "Choose a Model";
+    const question = "Pointer needs a model before it can suggest anything.";
+    if ((await vscode.window.showInformationMessage(question, choose)) === choose) await setUp();
+  }
+
+  /** Pick a model, start using it, and show that it works. */
+  async function setUp() {
+    if (!client.running) return offerDaemon("it isn't running");
+    const { available_backends: available } = await client.request("pointer/status", {});
+    const backend = await chooseModel(vscode, { available, active: backendName, secrets: context.secrets });
+    return backend ? useModel(backend) : null;
+  }
+
+  async function useModel(backend) {
+    await vscode.workspace.getConfiguration("pointer").update("backend", backend, true);
+    settings.backend = backend;
+    // The daemon reads its keys when it starts.
+    await client.stop();
+    await connect();
+    return tryModel();
+  }
+
+  async function tryModel() {
+    const label = modelLabel(backendName);
+    const result = await vscode.window.withProgress(
+      { location: 15 /* Notification */, title: `Pointer: trying ${label}…` },
+      () => client.request("pointer/test", {})
+    );
+    isReady = result.ok;
+    setProblem(result.ok ? null : `${result.problem}\n${result.detail ?? ""}`.trim());
+    renderStatus();
+    if (result.ok) {
+      const how = "Suggestions appear as you type. Tab accepts, Escape dismisses.";
+      void vscode.window.showInformationMessage(`${label} works and answered in ${result.latency_ms} ms. ${how}`);
+      return result;
+    }
+    const needsKey = keyOfModel(backendName);
+    const buttons = ["Try Again", ...(needsKey ? ["Change Key"] : []), "Choose Another Model"];
+    void vscode.window.showWarningMessage(`${label}: ${result.problem}`, ...buttons).then(async (button) => {
+      if (button === "Try Again") await tryModel();
+      else if (button === "Choose Another Model") await setUp();
+      else if (button === "Change Key" && (await askForKey(vscode, needsKey, context.secrets))) {
+        await useModel(backendName);
+      }
+    });
+    return result;
+  }
+
+  /** The daemon can't be started: help find it. */
+  async function offerDaemon(reason) {
+    const find = "Find pointerd…";
+    const question = `Pointer's own program, pointerd, can't be used: ${reason}. Build it with \`cargo build --release\`, or show me where it is.`;
+    if ((await vscode.window.showWarningMessage(question, find)) !== find) return null;
+    const [file] = (await vscode.window.showOpenDialog({ title: "Where is pointerd?", openLabel: "Use This" })) ?? [];
+    if (!file) return null;
+    await vscode.workspace.getConfiguration("pointer").update("daemonPath", file.fsPath, true);
+    settings.daemonPath = file.fsPath;
+    restarts = 0;
+    return connect().catch((err) => setProblem(err.message));
+  }
+
+  /** Everything a click on the status bar offers. */
+  async function openMenu() {
+    const language = vscode.window.activeTextEditor?.document.languageId;
+    const isLanguageOff = settings.disabledLanguages.includes(language);
+    const config = vscode.workspace.getConfiguration("pointer");
+    const languages = isLanguageOff
+      ? settings.disabledLanguages.filter((id) => id !== language)
+      : [...settings.disabledLanguages, language];
+    const items = [
+      { label: `$(sparkle) Change model`, description: modelLabel(backendName), run: setUp },
+      { label: "$(play) Test the model", description: problem?.split("\n")[0], run: tryModel },
+      { label: settings.enabled ? "$(circle-slash) Turn off" : "$(check) Turn on", run: toggle },
+      language && {
+        label: `$(${isLanguageOff ? "check" : "circle-slash"}) Turn ${isLanguageOff ? "on" : "off"} for ${language}`,
+        run: () => config.update("disabledLanguages", languages, true),
+      },
+      { label: "$(graph) How it's doing", run: showStats },
+      { label: "$(gear) Settings", run: () => vscode.commands.executeCommand("workbench.action.openSettings", "pointer.") },
+    ].filter(Boolean);
+    const picked = await vscode.window.showQuickPick(items, { title: "Pointer" });
+    return picked?.run();
+  }
+
+  async function toggle() {
+    settings.enabled = !settings.enabled;
+    clearShown();
+    await vscode.workspace.getConfiguration("pointer").update("enabled", settings.enabled, true);
+  }
+
+  async function showStats() {
+    const stats = await client.request("pointer/telemetry", {});
+    const judged = stats.accepted_count + stats.rejected_count;
+    const lines = judged
+      ? [
+          `Accepted ${stats.accepted_count} of the ${judged} suggestions you accepted or dismissed.`,
+          `Half of the model's answers took under ${stats.p50_latency_ms} ms, and 95% under ${stats.p95_latency_ms} ms.`,
+          `${stats.speculative_cache_hits + stats.prefetch_hits} suggestions were there at once.`,
+        ]
+      : ["No suggestions accepted or dismissed yet."];
+    void vscode.window.showInformationMessage(lines.join(" "));
+    return stats;
   }
 
   /** A project can bring settings that run programs, so the user sees what they do and decides. */
@@ -462,8 +592,8 @@ export function createPointerExtension(vscode) {
     clearShown();
     setProblem(`${reason}. Check the "pointer.daemonPath" setting.`);
     const wait = RESTART_DELAYS_MS[restarts++];
-    if (wait === undefined) {
-      vscode.window.showWarningMessage(`Pointer stopped: ${reason}. Check "pointer.daemonPath".`);
+    if (wait === undefined || /ENOENT|EACCES/.test(reason)) {
+      await offerDaemon(/ENOENT/.test(reason) ? "it wasn't found" : reason);
       return;
     }
     await delay(wait);
@@ -490,7 +620,8 @@ export function createPointerExtension(vscode) {
     }, CURSOR_REST_MS);
   }
 
-  async function activate(context) {
+  async function activate(extensionContext) {
+    context = extensionContext;
     readSettings();
     root = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
     const output = vscode.window.createOutputChannel("Pointer");
@@ -507,6 +638,8 @@ export function createPointerExtension(vscode) {
       }),
     };
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    statusBarItem.name = "Pointer";
+    statusBarItem.command = "pointer.menu";
 
     client = new PointerClient(settings.daemonPath, ["--stdio"], {
       cwd: root,
@@ -559,6 +692,7 @@ export function createPointerExtension(vscode) {
         if (!settings.enabled) clearShown();
         renderStatus();
       }),
+      vscode.window.onDidChangeActiveTextEditor(renderStatus),
       vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => {
         if (tracked(textEditor)) cursorMoved(textEditor);
       }),
@@ -585,10 +719,10 @@ export function createPointerExtension(vscode) {
         const editor = vscode.window.activeTextEditor;
         return editor ? predictAndShow(editor, "explicit") : null;
       }),
-      command("pointer.toggle", () => {
-        settings.enabled = !settings.enabled;
-        clearShown();
-      }),
+      command("pointer.menu", openMenu),
+      command("pointer.setUp", setUp),
+      command("pointer.testModel", tryModel),
+      command("pointer.toggle", toggle),
       command("pointer.switchBackend", async (name) => {
         let target = name;
         if (!target) {
@@ -607,7 +741,7 @@ export function createPointerExtension(vscode) {
       rpc("pointer.configure", "pointer/configure", (patch) => patch ?? {}),
       report("pointer.doctor", "pointer/doctor"),
       report("pointer.status", "pointer/status"),
-      report("pointer.stats", "pointer/telemetry"),
+      command("pointer.stats", showStats),
       rpc("pointer.exportTrajectories", "pointer/exportTrajectories", (out) => ({ path: out })),
       command("pointer.didYank", (uri, text) => client.notify("pointer/didYank", { uri, text }))
     );

@@ -3,12 +3,17 @@
  *
  * VS Code itself is a stand-in (`editors/vscode/test/host.mjs`) that keeps the rules which decide
  * whether a suggestion can be drawn. What the extension does by itself is tested in
- * `editors/vscode/test`.
+ * `editors/vscode/test`. With `POINTER_EXTENSION` set to an unpacked .vsix, that one is tested, with
+ * the `pointerd` inside it.
  */
 
 import assert from "node:assert/strict";
-import { createPointerExtension } from "../../editors/vscode/src/extension.mjs";
 import { createHost } from "../../editors/vscode/test/host.mjs";
+
+const packaged = process.env.POINTER_EXTENSION;
+const { createPointerExtension } = await import(
+  packaged ? `file://${packaged}/src/extension.mjs` : "../../editors/vscode/src/extension.mjs"
+);
 
 const FILES = {
   "src/types.rs": "pub struct ButtonProps {\n    pub label: String,\n}\n",
@@ -28,7 +33,7 @@ const MISSING_FIELD = {
 };
 
 export async function runVscodeUxSuite({ daemonPath, configPath, root }) {
-  const host = createHost({ root, settings: { daemonPath, configPath, backend: "copilot-sdk" } });
+  const host = createHost({ root, settings: { daemonPath: packaged ? "" : daemonPath, configPath, backend: "copilot-sdk" } });
   for (const [name, text] of Object.entries(FILES)) host.addDocument(name, "rust", text);
   const user = host.addDocument(
     "src/user.ts",
