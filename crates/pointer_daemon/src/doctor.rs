@@ -199,6 +199,8 @@ pub fn explain(error: &str) -> &'static str {
         "The model's provider says there were too many requests, or that the account is out of credit."
     } else if has(&["answered 404"]) {
         "The server doesn't know this model. It may have been retired, or not be downloaded yet."
+    } else if has(&["certificate"]) {
+        "This computer doesn't trust the certificate that came back. A company network may need its own installed."
     } else if has(&["refused", "Connection", "connection"]) {
         "The model's server isn't running, or can't be reached."
     } else if has(&["timeout", "timed out", "did not answer within"]) {

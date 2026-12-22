@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use pointer_core::{BackendCompletion, CompiledPrompt, PromptFormat};
 use serde_json::Value;
+use ureq::tls::{RootCerts, TlsConfig};
 
 /// An error reply can be a whole HTML page.
 const MAX_ERROR_CHARS: usize = 300;
@@ -22,6 +23,8 @@ impl Http {
             .timeout_global(Some(Duration::from_millis(timeout_ms.max(500))))
             // Read the reply ourselves, because it says what was wrong with the request.
             .http_status_as_error(false)
+            // Trust what the computer trusts. Many company networks have a certificate of their own.
+            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build()
             .into();
         Self { agent }
