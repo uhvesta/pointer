@@ -781,7 +781,12 @@ impl PointerEngine {
         };
 
         let version = self.workspace.document(&prepared.ctx.uri).map_or(0, |d| d.version);
-        let is_unwanted = prepared.ctx.trigger != TriggerKind::Explicit && self.is_unwanted(&action, &prepared.ctx.document);
+        let is_unwanted = if prepared.ctx.trigger == TriggerKind::Explicit {
+            self.cache.forgive(&action, &prepared.ctx.document);
+            false
+        } else {
+            self.is_unwanted(&action, &prepared.ctx.document)
+        };
         if matches!(action, PredictionAction::Keep) || is_unwanted {
             return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
@@ -1198,6 +1203,19 @@ mod tests {
         assert_eq!(suggest(&mut engine, "let total = ", 6, automatic), None);
         assert!(suggest(&mut engine, "let total = ", 7, TriggerKind::Explicit).is_some());
         assert_eq!(suggest(&mut engine, "let total = c", 8, automatic).as_deref(), Some("ompute(items);"));
+    }
+
+    #[test]
+    fn a_dismissed_suggestion_that_was_asked_for_again_survives_typing_into_it() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let shown = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Automatic).unwrap();
+        engine.record_feedback(&shown.id, FeedbackOutcome::Rejected);
+        let again = engine.predict("a.rs", Position::new(0, 13), TriggerKind::Explicit).unwrap();
+        assert_eq!(inserted(&again), Some("ompute(items);"));
+        let cursor = type_text(&mut engine, "let total = comp", 2);
+        let rest = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
+        assert!(rest.from_cache);
+        assert_eq!(inserted(&rest), Some("ute(items);"));
     }
 
     #[test]

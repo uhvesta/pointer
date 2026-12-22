@@ -421,6 +421,12 @@ impl SpeculativeCache {
         !keys.is_empty() && keys.iter().all(|key| self.rejected.contains(key))
     }
 
+    /// The user asked for `action` again after rejecting it.
+    pub fn forgive(&mut self, action: &PredictionAction, text: &[String]) {
+        let keys = rejection_keys(action, text);
+        self.rejected.retain(|key| !keys.contains(key));
+    }
+
     /// Find a remembered prediction that still fits the text and cursor.
     pub fn recall(&self, uri: &str, lines: &[String], cursor: Position, version: u64) -> Option<Prediction> {
         self.made
