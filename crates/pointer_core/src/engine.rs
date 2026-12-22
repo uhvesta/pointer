@@ -200,13 +200,26 @@ struct Removed {
     text: String,
 }
 
+/// Someone who removes more lines than this is not turning down a suggestion.
+const LONGEST_REMOVAL: usize = 100;
+
 /// Removing less than this is fixing a typo, and the rest of the word is welcome then.
 const MIN_REMOVED_CHARS: usize = 3;
 
 impl Removed {
     /// Text taken out in one piece between two versions, joined to what was taken out just before.
     fn between(uri: &str, before: &[String], after: &[String], earlier: Option<Self>) -> Option<Self> {
-        let edits = compute_region_edits(0, before, after, true);
+        // Only the lines that changed, and one on each side: comparing a whole file takes too long to
+        // do on every key.
+        let same_above = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let same_below = before[same_above..].iter().rev().zip(after[same_above..].iter().rev());
+        let same_below = same_below.take_while(|(a, b)| a == b).count().saturating_sub(1);
+        let top = same_above.saturating_sub(1);
+        let (old, new) = (&before[top..before.len() - same_below], &after[top..after.len() - same_below]);
+        if old.len() > LONGEST_REMOVAL || new.len() > LONGEST_REMOVAL {
+            return None;
+        }
+        let edits = compute_region_edits(top, old, new, true);
         let [TextEdit { range, new_text }] = edits.as_slice() else { return None };
         if !new_text.is_empty() || range.is_empty() {
             return None;
@@ -1274,6 +1287,20 @@ mod tests {
         let rest = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
         assert!(rest.from_cache);
         assert_eq!(inserted(&rest), Some("ute(items);"));
+    }
+
+    #[test]
+    fn a_key_in_a_long_file_does_not_cost_a_look_at_every_pair_of_lines() {
+        let line = |i: usize| format!("let value_{i} = compute_{}(value_{i}, other);", i % 97);
+        let mut lines: Vec<String> = (0..5_000).map(line).collect();
+        let mut engine = engine("", &lines.join("\n"));
+        let started = std::time::Instant::now();
+        for key in 1..40 {
+            lines[2_500] = "let total = compute_everything_there_is(items);"[..key].to_owned();
+            engine.did_change("a.rs", &lines.join("\n"), key as u64 + 1);
+        }
+        // Under a second even without optimizations. Comparing every pair took about 14 with them.
+        assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
     }
 
     #[test]
