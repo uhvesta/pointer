@@ -80,6 +80,14 @@ impl EditHunk {
         old_syms.difference(&new_syms).cloned().collect()
     }
 
+    /// Names this hunk used to declare and no longer does. Other uses of them are now broken.
+    pub fn removed_declarations(&self) -> BTreeSet<String> {
+        self.removed_symbols()
+            .into_iter()
+            .filter(|name| self.old_lines.iter().any(|line| declares(line, name)))
+            .collect()
+    }
+
     /// Extract identifiers added by this hunk.
     pub fn added_symbols(&self) -> BTreeSet<String> {
         let old_syms = extract_identifiers(&self.old_lines);
@@ -230,6 +238,11 @@ impl EditHistory {
             symbols.extend(hunk.removed_symbols());
         }
         symbols
+    }
+
+    /// Names whose declaration was removed or renamed across the last `limit` hunks.
+    pub fn recent_removed_declarations(&self, limit: usize) -> BTreeSet<String> {
+        self.recent_hunks(limit).into_iter().flat_map(EditHunk::removed_declarations).collect()
     }
 
     /// Summarize deterministic refactoring intent (renames, added/removed symbols) across recent hunks.
@@ -438,6 +451,28 @@ fn push_if_identifier(out: &mut BTreeSet<String>, token: &mut String) {
     }
 }
 
+/// Whether `line` looks like it declares `name`, judged by the words around it so that it works
+/// for any language: `let name`, `def name`, `name: Type`, `name = value`.
+fn declares(line: &str, name: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    line.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&line[..at], line[at + name.len()..].trim_start());
+        if before.ends_with(is_word) || line[at + name.len()..].starts_with(is_word) {
+            return false;
+        }
+        let previous = before.trim_end().rsplit(|c| !is_word(c)).next().unwrap_or("");
+        let has_keyword = before.ends_with(char::is_whitespace)
+            && matches!(
+                previous,
+                "let" | "mut" | "const" | "static" | "var" | "val" | "fn" | "def" | "func" | "fun"
+                    | "function" | "class" | "struct" | "enum" | "type" | "trait" | "interface" | "mod"
+            );
+        has_keyword
+            || (after.starts_with(':') && !after.starts_with("::"))
+            || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"))
+    })
+}
+
 fn is_common_keyword(tok: &str) -> bool {
     matches!(
         tok,
@@ -505,6 +540,19 @@ mod tests {
         history.record_edit("a.rs", &v0, &v1);
         history.record_edit("a.rs", &v1, &v0);
         assert!(history.recent_hunks(5).is_empty());
+    }
+
+    #[test]
+    fn only_removed_declarations_count_as_broken() {
+        let removed = |old: &str, new: &str| {
+            let mut history = EditHistory::default();
+            history.record_edit("a.rs", &lines(old), &lines(new));
+            history.recent_removed_declarations(5).into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(removed("fn load_user() {", "fn fetch_user() {"), ["load_user"]);
+        assert_eq!(removed("  user_id: u32,", "  account: u32,"), ["user_id"]);
+        assert!(removed("  log(total);\n  done();", "  done();").is_empty());
+        assert!(removed("  Color::Red", "  Color::Blue").is_empty());
     }
 
     #[test]
