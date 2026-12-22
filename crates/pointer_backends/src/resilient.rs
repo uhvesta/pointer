@@ -14,6 +14,25 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use pointer_core::{BackendCompletion, CompiledPrompt, PredictionBackend, PromptFormat};
 
+/// Pass a request on to `backend`, in the format it wants, and note which format it answered in.
+pub(crate) fn ask(
+    backend: &Arc<dyn PredictionBackend>,
+    prompt: &CompiledPrompt,
+    cancel: &AtomicBool,
+) -> Result<BackendCompletion> {
+    if backend.formats().len() > 1 {
+        return backend.complete_cancellable(prompt, cancel);
+    }
+    let format = backend.prompt_format();
+    let mut completion = backend.complete_cancellable(prompt.in_format(format), cancel)?;
+    completion.format.get_or_insert(format);
+    Ok(completion)
+}
+
+fn all_formats<'a>(backends: impl IntoIterator<Item = &'a Arc<dyn PredictionBackend>>) -> Vec<PromptFormat> {
+    backends.into_iter().flat_map(|backend| backend.formats()).collect()
+}
+
 #[derive(Clone, Debug, Default)]
 struct CircuitState {
     consecutive_failures: u32,
@@ -46,7 +65,7 @@ impl FallbackBackend {
         }
     }
 
-    fn execute(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
+    fn execute(&self, prompt: &CompiledPrompt, cancel: &AtomicBool) -> Result<BackendCompletion> {
         if self.backends.is_empty() {
             return Err(anyhow!("FallbackBackend `{}` has no configured backends", self.name));
         }
@@ -68,15 +87,11 @@ impl FallbackBackend {
 
         let mut last_err = None;
         for idx in candidates {
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("prediction cancelled"));
             }
             let backend = &self.backends[idx];
-            let res = match cancel {
-                Some(flag) => backend.complete_cancellable(prompt, flag),
-                None => backend.complete(prompt),
-            };
-            match res {
+            match ask(backend, prompt, cancel) {
                 Ok(mut comp) => {
                     if let Ok(mut guard) = self.circuits.lock() {
                         guard[idx].consecutive_failures = 0;
@@ -86,7 +101,7 @@ impl FallbackBackend {
                     return Ok(comp);
                 }
                 Err(err) => {
-                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    if cancel.load(Ordering::SeqCst) {
                         return Err(err);
                     }
                     if let Ok(mut guard) = self.circuits.lock() {
@@ -115,8 +130,12 @@ impl PredictionBackend for FallbackBackend {
             .map_or(PromptFormat::StructuredJson, |b| b.prompt_format())
     }
 
+    fn formats(&self) -> Vec<PromptFormat> {
+        all_formats(&self.backends)
+    }
+
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
-        self.execute(prompt, None)
+        self.execute(prompt, &AtomicBool::new(false))
     }
 
     fn complete_cancellable(
@@ -124,7 +143,7 @@ impl PredictionBackend for FallbackBackend {
         prompt: &CompiledPrompt,
         cancel: &AtomicBool,
     ) -> Result<BackendCompletion> {
-        self.execute(prompt, Some(cancel))
+        self.execute(prompt, cancel)
     }
 }
 
@@ -152,32 +171,30 @@ impl RouterBackend {
     }
 
     pub fn is_complex(&self, prompt: &CompiledPrompt) -> bool {
+        // A raw prompt for a small model has none of these headings.
+        let prompt = prompt.in_format(self.deep.prompt_format());
         prompt.prompt.len() >= self.complexity_chars
             || prompt.prompt.contains("### Active Diagnostics")
             || prompt.prompt.contains("### Inferred Refactoring Intent")
             || prompt.prompt.contains("### Related Cross-File Context")
     }
 
-    fn execute(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
+    fn execute(&self, prompt: &CompiledPrompt, cancel: &AtomicBool) -> Result<BackendCompletion> {
         let (primary, secondary) = if self.is_complex(prompt) {
             (&self.deep, &self.fast)
         } else {
             (&self.fast, &self.deep)
         };
-        let call = |b: &Arc<dyn PredictionBackend>| match cancel {
-            Some(flag) => b.complete_cancellable(prompt, flag),
-            None => b.complete(prompt),
-        };
-        match call(primary) {
+        match ask(primary, prompt, cancel) {
             Ok(mut comp) => {
                 comp.backend_name = format!("{}[{}]", self.name, comp.backend_name);
                 Ok(comp)
             }
             Err(err) => {
-                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                if cancel.load(Ordering::SeqCst) {
                     return Err(err);
                 }
-                let mut comp = call(secondary)?;
+                let mut comp = ask(secondary, prompt, cancel)?;
                 comp.backend_name = format!("{}[{}]", self.name, comp.backend_name);
                 Ok(comp)
             }
@@ -194,8 +211,12 @@ impl PredictionBackend for RouterBackend {
         self.fast.prompt_format()
     }
 
+    fn formats(&self) -> Vec<PromptFormat> {
+        all_formats([&self.fast, &self.deep])
+    }
+
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
-        self.execute(prompt, None)
+        self.execute(prompt, &AtomicBool::new(false))
     }
 
     fn complete_cancellable(
@@ -203,7 +224,7 @@ impl PredictionBackend for RouterBackend {
         prompt: &CompiledPrompt,
         cancel: &AtomicBool,
     ) -> Result<BackendCompletion> {
-        self.execute(prompt, Some(cancel))
+        self.execute(prompt, cancel)
     }
 }
 
@@ -233,15 +254,7 @@ mod tests {
     }
 
     fn sample_prompt(text: &str) -> CompiledPrompt {
-        CompiledPrompt {
-            format: PromptFormat::StructuredJson,
-            system: String::new(),
-            prompt: text.to_owned(),
-            suffix: None,
-            speculative_draft: None,
-            stop: Vec::new(),
-            max_tokens: 128,
-        }
+        CompiledPrompt::new(PromptFormat::StructuredJson, text, 128)
     }
 
     #[test]
@@ -292,5 +305,37 @@ mod tests {
 
         let complex = sample_prompt("### Active Diagnostics\n- src/a.rs:1:1 [Error] missing field");
         assert_eq!(router.complete(&complex).unwrap().backend_name, "smart[deep]");
+    }
+
+    /// Repeats the prompt it was given.
+    struct Echo(PromptFormat);
+
+    impl PredictionBackend for Echo {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn prompt_format(&self) -> PromptFormat {
+            self.0
+        }
+
+        fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
+            Ok(BackendCompletion::new(prompt.prompt.as_str(), "echo", 1))
+        }
+    }
+
+    #[test]
+    fn a_local_model_can_fall_back_to_a_hosted_one_that_wants_another_format() {
+        let local = Arc::new(FailingBackend { name: "zeta".into(), calls: Mutex::new(0) });
+        let chain: Vec<Arc<dyn PredictionBackend>> = vec![local, Arc::new(Echo(PromptFormat::EditSpan))];
+        let fallback = FallbackBackend::new("auto", chain, 2, Duration::from_secs(1));
+        let mut prompt = CompiledPrompt::new(PromptFormat::StructuredJson, "for the local model", 9);
+        for format in fallback.formats() {
+            if format != prompt.format {
+                prompt.alternates.push(CompiledPrompt::new(format, "for the hosted model", 9));
+            }
+        }
+        let done = fallback.complete(&prompt).unwrap();
+        assert_eq!((done.text.as_str(), done.format), ("for the hosted model", Some(PromptFormat::EditSpan)));
     }
 }

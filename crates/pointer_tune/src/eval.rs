@@ -511,13 +511,8 @@ pub fn replay_trajectories(
 
     for rec in records {
         let prompt = pointer_core::CompiledPrompt {
-            format: backend.prompt_format(),
             system: rec.system_prompt.clone(),
-            prompt: rec.user_prompt.clone(),
-            suffix: None,
-            speculative_draft: None,
-            stop: Vec::new(),
-            max_tokens: 512,
+            ..pointer_core::CompiledPrompt::new(backend.prompt_format(), rec.user_prompt.as_str(), 512)
         };
         let comp = backend.complete(&prompt)?;
         total_ms += comp.latency_ms;

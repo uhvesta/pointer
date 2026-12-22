@@ -7,15 +7,18 @@
 //! lets the Copilot SDK maintain a live authenticated session.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use pointer_core::{BackendCompletion, CompiledPrompt, PredictionBackend, PromptFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::http::require_chat_format;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CopilotSdkConfig {
@@ -49,10 +52,48 @@ fn default_format() -> PromptFormat {
     PromptFormat::StructuredJson
 }
 
+type Answer = Result<String, String>;
+
+/// Requests that wait for an answer, oldest first.
+type Waiting = Arc<Mutex<Vec<(u64, Sender<Answer>)>>>;
+
 struct BridgeProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    waiting: Waiting,
+}
+
+impl BridgeProcess {
+    fn start(config: &CopilotSdkConfig) -> Result<Self> {
+        let mut child = Command::new(&config.runtime)
+            .arg(&config.bridge_script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| {
+                format!("failed to spawn Copilot SDK bridge: {} {}", config.runtime, config.bridge_script)
+            })?;
+        let stdin = child.stdin.take().context("bridge stdin unavailable")?;
+        let stdout = child.stdout.take().context("bridge stdout unavailable")?;
+        let waiting = Waiting::default();
+        let deliver_to = Arc::clone(&waiting);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
+                deliver(&line, &deliver_to);
+            }
+            // The bridge is gone. Dropping the senders wakes everyone who waits.
+            if let Ok(mut waiting) = deliver_to.lock() {
+                waiting.clear();
+            }
+        });
+        Ok(Self { child, stdin, waiting })
+    }
+
+    fn write(&mut self, message: &Value) -> Result<()> {
+        writeln!(self.stdin, "{message}").context("failed writing to the Copilot SDK bridge")?;
+        self.stdin.flush().context("failed writing to the Copilot SDK bridge")
+    }
 }
 
 impl Drop for BridgeProcess {
@@ -62,46 +103,49 @@ impl Drop for BridgeProcess {
     }
 }
 
+fn deliver(line: &str, waiting: &Waiting) {
+    let answer = match serde_json::from_str::<Value>(line) {
+        Ok(message) if message["cancelled"] == true => return,
+        Ok(message) => message,
+        Err(error) => json!({ "error": format!("invalid JSON from Copilot SDK bridge: {error}") }),
+    };
+    let Ok(mut waiting) = waiting.lock() else { return };
+    // A bridge that leaves out the id answers in order.
+    let at = match answer["id"].as_u64() {
+        Some(id) => waiting.iter().position(|(waiter, _)| *waiter == id),
+        None => (!waiting.is_empty()).then_some(0),
+    };
+    let Some(at) = at else { return };
+    let (_, sender) = waiting.remove(at);
+    let _ = sender.send(match (answer["text"].as_str(), answer["error"].as_str()) {
+        (_, Some(error)) => Err(error.to_owned()),
+        (Some(text), _) => Ok(text.to_owned()),
+        _ => Err("missing `text` in the bridge's answer".to_owned()),
+    });
+}
+
 pub struct CopilotSdkBackend {
     config: CopilotSdkConfig,
     process: Mutex<Option<BridgeProcess>>,
+    next_id: AtomicU64,
 }
 
 impl CopilotSdkBackend {
     pub fn new(config: CopilotSdkConfig) -> Self {
-        Self {
-            config,
-            process: Mutex::new(None),
-        }
+        Self { config, process: Mutex::new(None), next_id: AtomicU64::new(1) }
     }
 
-    fn ensure_process<'a>(&self, guard: &'a mut Option<BridgeProcess>) -> Result<&'a mut BridgeProcess> {
-        let needs_spawn = match guard.as_mut() {
-            Some(proc) => proc.child.try_wait()?.is_some(),
-            None => true,
+    /// Run `f` with the running bridge, starting it when needed.
+    fn with_bridge<T>(&self, f: impl FnOnce(&mut BridgeProcess) -> Result<T>) -> Result<T> {
+        let mut slot = self.process.lock().map_err(|_| anyhow!("bridge mutex poisoned"))?;
+        let running = match slot.as_mut() {
+            Some(bridge) => bridge.child.try_wait()?.is_none(),
+            None => false,
         };
-        if needs_spawn {
-            let mut child = Command::new(&self.config.runtime)
-                .arg(&self.config.bridge_script)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "failed to spawn Copilot SDK bridge: {} {}",
-                        self.config.runtime, self.config.bridge_script
-                    )
-                })?;
-            let stdin = child.stdin.take().ok_or_else(|| anyhow!("bridge stdin unavailable"))?;
-            let stdout = child.stdout.take().ok_or_else(|| anyhow!("bridge stdout unavailable"))?;
-            *guard = Some(BridgeProcess {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-            });
+        if !running {
+            *slot = Some(BridgeProcess::start(&self.config)?);
         }
-        guard.as_mut().ok_or_else(|| anyhow!("bridge process missing"))
+        f(slot.as_mut().context("bridge process missing")?)
     }
 }
 
@@ -115,56 +159,41 @@ impl PredictionBackend for CopilotSdkBackend {
     }
 
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
-        let started = Instant::now();
-        let mut guard = self.process.lock().map_err(|_| anyhow!("bridge mutex poisoned"))?;
-        let proc = self.ensure_process(&mut guard)?;
-
-        let req = json!({
-            "model": self.config.model,
-            "system": prompt.system,
-            "prompt": prompt.prompt,
-            "max_tokens": prompt.max_tokens,
-            "stop": prompt.stop,
-        });
-        let line = serde_json::to_string(&req)?;
-        writeln!(proc.stdin, "{line}").context("failed writing request to Copilot SDK bridge")?;
-        proc.stdin.flush()?;
-
-        let mut response_line = String::new();
-        let read = proc
-            .stdout
-            .read_line(&mut response_line)
-            .context("failed reading response from Copilot SDK bridge")?;
-        if read == 0 {
-            *guard = None;
-            return Err(anyhow!("Copilot SDK bridge closed stdout unexpectedly"));
-        }
-
-        let resp: Value = serde_json::from_str(&response_line)
-            .with_context(|| format!("invalid JSON from Copilot SDK bridge: {response_line}"))?;
-        if let Some(err) = resp["error"].as_str() {
-            return Err(anyhow!("Copilot SDK error: {err}"));
-        }
-        let text = resp["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing `text` field in Copilot SDK bridge response"))?
-            .to_owned();
-
-        Ok(BackendCompletion {
-            text,
-            backend_name: self.config.name.clone(),
-            latency_ms: started.elapsed().as_millis() as u64,
-        })
+        self.complete_cancellable(prompt, &AtomicBool::new(false))
     }
 
-    fn complete_cancellable(
-        &self,
-        prompt: &CompiledPrompt,
-        cancel: &AtomicBool,
-    ) -> Result<BackendCompletion> {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("prediction cancelled"));
+    fn complete_cancellable(&self, prompt: &CompiledPrompt, cancel: &AtomicBool) -> Result<BackendCompletion> {
+        require_chat_format(&self.config.name, prompt)?;
+        let started = Instant::now();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let answer = self.with_bridge(|bridge| {
+            let (tx, rx) = channel();
+            bridge.waiting.lock().map_err(|_| anyhow!("bridge mutex poisoned"))?.push((id, tx));
+            bridge.write(&json!({
+                "id": id,
+                "model": self.config.model,
+                "system": prompt.system,
+                "prompt": prompt.prompt,
+                "max_tokens": prompt.max_tokens,
+                "stop": prompt.stop,
+            }))?;
+            Ok(rx)
+        })?;
+        loop {
+            match answer.recv_timeout(Duration::from_millis(5)) {
+                Ok(Ok(text)) => {
+                    return Ok(BackendCompletion::new(text, &self.config.name, started.elapsed().as_millis() as u64));
+                }
+                Ok(Err(error)) => return Err(anyhow!("Copilot SDK error: {error}")),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("Copilot SDK bridge closed stdout unexpectedly"));
+                }
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::SeqCst) => {
+                    let _ = self.with_bridge(|bridge| bridge.write(&json!({ "cancel": id })));
+                    return Err(anyhow!("prediction cancelled"));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
-        self.complete(prompt)
     }
 }

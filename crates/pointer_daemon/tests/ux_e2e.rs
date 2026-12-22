@@ -106,6 +106,7 @@ fn build_realistic_config(neon_base_url: String) -> PointerConfig {
                 temperature: 0.0,
                 reasoning_effort: Some("minimal".to_owned()),
                 prompt_cache_key: Some("pointer-e2e".to_owned()),
+                fim_template: None,
             }),
         ],
     }
@@ -869,6 +870,7 @@ fn ux_e2e_fallback_circuit_breaker_and_router_backend() {
                 temperature: 0.0,
                 reasoning_effort: None,
                 prompt_cache_key: None,
+                fim_template: None,
             }),
             BackendSpec::Mock {
                 name: "fast-backup".to_owned(),

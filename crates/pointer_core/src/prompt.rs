@@ -117,6 +117,7 @@ fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
         speculative_draft: Some(draft),
         stop: Vec::new(),
         max_tokens: SPAN_MAX_TOKENS,
+        alternates: Vec::new(),
     }
 }
 
@@ -172,6 +173,7 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
         speculative_draft: None,
         stop: vec![SEED_END.to_owned()],
         max_tokens: SPAN_MAX_TOKENS,
+        alternates: Vec::new(),
     }
 }
 
@@ -242,6 +244,7 @@ fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
         speculative_draft: Some(speculative_draft),
         stop: vec![EDITABLE_REGION_END.to_owned()],
         max_tokens: 512,
+        alternates: Vec::new(),
     }
 }
 
@@ -273,6 +276,7 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
         speculative_draft: None,
         stop: Vec::new(),
         max_tokens: 768,
+        alternates: Vec::new(),
     }
 }
 
@@ -346,6 +350,7 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
         speculative_draft: None,
         stop: vec!["\n\n\n".to_owned()],
         max_tokens: 256,
+        alternates: Vec::new(),
     }
 }
 

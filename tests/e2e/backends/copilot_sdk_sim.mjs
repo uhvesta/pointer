@@ -284,9 +284,10 @@ rl.on("line", async (line) => {
   if (!trimmed) return;
   try {
     const req = JSON.parse(trimmed);
+    if (req.cancel !== undefined) return;
     if (LATENCY_MS > 0) await sleep(LATENCY_MS);
     const prediction = inferPrediction(req.prompt || "");
-    process.stdout.write(`${JSON.stringify({ text: JSON.stringify(prediction) })}\n`);
+    process.stdout.write(`${JSON.stringify({ id: req.id, text: JSON.stringify(prediction) })}\n`);
   } catch (err) {
     process.stdout.write(`${JSON.stringify({ error: String(err) })}\n`);
   }

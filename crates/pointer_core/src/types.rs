@@ -183,6 +183,29 @@ pub struct CompiledPrompt {
     pub stop: Vec<String>,
     /// Maximum output tokens to request.
     pub max_tokens: u32,
+    /// The same request in the other formats that the backend asked for (`PredictionBackend::formats`).
+    #[serde(skip)]
+    pub alternates: Vec<CompiledPrompt>,
+}
+
+impl CompiledPrompt {
+    pub fn new(format: PromptFormat, prompt: impl Into<String>, max_tokens: u32) -> Self {
+        Self {
+            format,
+            system: String::new(),
+            prompt: prompt.into(),
+            suffix: None,
+            speculative_draft: None,
+            stop: Vec::new(),
+            max_tokens,
+            alternates: Vec::new(),
+        }
+    }
+
+    /// This request written in `format`, or as it is when it wasn't compiled for that format.
+    pub fn in_format(&self, format: PromptFormat) -> &Self {
+        self.alternates.iter().find(|p| p.format == format).filter(|_| self.format != format).unwrap_or(self)
+    }
 }
 
 /// Raw text completion returned by a backend before diff extraction & calibration.
@@ -194,4 +217,13 @@ pub struct BackendCompletion {
     /// The model hit its output limit, so `text` may stop mid-edit.
     #[serde(default)]
     pub truncated: bool,
+    /// The format of `text`, when it isn't the one that the backend names in `prompt_format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<PromptFormat>,
+}
+
+impl BackendCompletion {
+    pub fn new(text: impl Into<String>, backend_name: impl Into<String>, latency_ms: u64) -> Self {
+        Self { text: text.into(), backend_name: backend_name.into(), latency_ms, truncated: false, format: None }
+    }
 }

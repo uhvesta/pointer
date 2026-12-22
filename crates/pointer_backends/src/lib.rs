@@ -6,6 +6,7 @@ pub mod config;
 pub mod copilot_sdk;
 pub mod dual_stage;
 pub mod gemini;
+mod http;
 pub mod mock;
 pub mod ollama;
 pub mod openai_compat;
@@ -13,7 +14,7 @@ pub mod resilient;
 
 pub use anthropic::{AnthropicBackend, AnthropicConfig};
 pub use command::{CommandBackend, CommandBackendConfig};
-pub use config::{BackendRegistry, BackendSpec, PointerConfig};
+pub use config::{BackendRegistry, BackendSpec, PointerConfig, retirement_notice};
 pub use copilot_sdk::{CopilotSdkBackend, CopilotSdkConfig};
 pub use dual_stage::DualStageBackend;
 pub use gemini::{GeminiBackend, GeminiConfig};

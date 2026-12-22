@@ -31,6 +31,12 @@ pub trait PredictionBackend: Send + Sync {
     /// Preferred prompt format for this backend.
     fn prompt_format(&self) -> PromptFormat;
 
+    /// Every format this backend may want a prompt in. More than one only for backends that pass
+    /// the request on to others.
+    fn formats(&self) -> Vec<PromptFormat> {
+        vec![self.prompt_format()]
+    }
+
     /// Execute a completion request against the backend.
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion>;
 
@@ -408,8 +414,7 @@ impl PointerEngine {
             PredictionAction::Keep => None,
         })?;
         let ctx = self.build_context(&target.uri, target.position, TriggerKind::Automatic)?;
-        let format = self.backend.prompt_format();
-        let prompt = compile_prompt(&ctx, format);
+        let (format, prompt) = self.compile(&ctx);
         let prepared = PreparedPrediction {
             ctx,
             format,
@@ -426,8 +431,7 @@ impl PointerEngine {
         prepared: PreparedPrediction,
         completion: BackendCompletion,
     ) -> bool {
-        let action =
-            parse_reply(&prepared.ctx, prepared.format, &completion.text, completion.truncated);
+        let action = prepared.parse(&completion);
         if matches!(action, PredictionAction::Keep) {
             return false;
         }
@@ -515,12 +519,22 @@ impl PointerEngine {
         None
     }
 
+    fn compile(&self, ctx: &PredictionContext) -> (PromptFormat, CompiledPrompt) {
+        let format = self.backend.prompt_format();
+        let mut prompt = compile_prompt(ctx, format);
+        for other in self.backend.formats() {
+            if other != format && prompt.alternates.iter().all(|p| p.format != other) {
+                prompt.alternates.push(compile_prompt(ctx, other));
+            }
+        }
+        (format, prompt)
+    }
+
     /// Stage 2 (lock-held, <0.5ms): snapshot context and compile prompt so the backend
     /// HTTP/SDK call can run completely **without holding any mutex**.
     pub fn prepare_prediction(&self, uri: &str, cursor: Position, trigger: TriggerKind) -> Option<PreparedPrediction> {
         let ctx = self.build_context(uri, cursor, trigger)?;
-        let format = self.backend.prompt_format();
-        let prompt = compile_prompt(&ctx, format);
+        let (format, prompt) = self.compile(&ctx);
         Some(PreparedPrediction {
             ctx,
             format,
@@ -550,8 +564,7 @@ impl PointerEngine {
             bstat.avg_latency_ms = bstat.total_latency_ms / bstat.requests;
         }
 
-        let mut action =
-            parse_reply(&prepared.ctx, prepared.format, &completion.text, completion.truncated);
+        let mut action = prepared.parse(&completion);
 
         // Validate / clamp jump targets against known workspace files when workspace is populated.
         let has_multi_file_view =
@@ -586,7 +599,7 @@ impl PointerEngine {
         let version = self.workspace.document(&prepared.ctx.uri).map_or(0, |d| d.version);
         let is_unwanted = prepared.ctx.trigger != TriggerKind::Explicit && self.cache.was_rejected(&action);
         if matches!(action, PredictionAction::Keep) || is_unwanted {
-            return self.keep_prediction(version, latency_ms);
+            return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
 
         let id = self.alloc_id();
@@ -599,7 +612,7 @@ impl PointerEngine {
         if self.config.enable_calibration_gate
             && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
         {
-            return self.keep_prediction(version, latency_ms);
+            return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
 
         let mut prediction = Prediction {
@@ -630,21 +643,23 @@ impl PointerEngine {
                         prediction.action = PredictionAction::Jump { target };
                     }
                     Remaining::Done | Remaining::Stale => {
-                        return self.keep_prediction(version, latency_ms);
+                        return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
                     }
                 }
             }
         }
 
+        let format = completion.format.unwrap_or(prepared.format);
+        let prompt = prepared.prompt.in_format(format);
         self.pending_trajectories.push_back((
             id,
             PendingTrajectory {
                 uri: prepared.ctx.uri,
                 language_id: prepared.ctx.language_id,
                 backend: completion.backend_name,
-                prompt_format: prepared.format,
-                system_prompt: prepared.prompt.system,
-                user_prompt: prepared.prompt.prompt,
+                prompt_format: format,
+                system_prompt: prompt.system.clone(),
+                user_prompt: prompt.prompt.clone(),
                 editable_before: prepared.ctx.editable_lines.join("\n"),
                 raw_completion: completion.text,
                 action,
@@ -768,6 +783,11 @@ impl PreparedPrediction {
         let completion = self.backend.complete_cancellable(&self.prompt, cancel)?;
         Ok((completion, started.elapsed().as_millis() as u64))
     }
+
+    fn parse(&self, completion: &BackendCompletion) -> PredictionAction {
+        let format = completion.format.unwrap_or(self.format);
+        parse_reply(&self.ctx, format, &completion.text, completion.truncated)
+    }
 }
 
 #[cfg(test)]
@@ -785,12 +805,7 @@ mod tests {
             PromptFormat::EditSpan
         }
         fn complete(&self, _: &CompiledPrompt) -> Result<BackendCompletion> {
-            Ok(BackendCompletion {
-                text: self.0.into(),
-                backend_name: "canned".into(),
-                latency_ms: 300,
-                truncated: false,
-            })
+            Ok(BackendCompletion::new(self.0, "canned", 300))
         }
     }
 

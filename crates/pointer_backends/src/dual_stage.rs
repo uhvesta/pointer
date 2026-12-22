@@ -7,11 +7,22 @@
 //! 3. If `edit_here`, delegates to the high-precision edit generator.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::Result;
 use pointer_core::{BackendCompletion, CompiledPrompt, PredictionBackend, PromptFormat};
 use serde_json::Value;
+
+use crate::resilient::ask;
+
+const LOCALIZER_SYSTEM: &str = concat!(
+    "You are a fast Next Edit Localizer. Decide if the developer's next action is:\n",
+    "- {\"action\":\"keep\"} (no clear edit needed)\n",
+    "- {\"action\":\"jump\",\"uri\":\"...\",\"line\":0,\"column\":0,\"reason\":\"...\"}\n",
+    "- {\"action\":\"edit_here\"} (edit inside the current editable region)\n",
+    "Respond with JSON only."
+);
 
 pub struct DualStageBackend {
     name: String,
@@ -42,46 +53,46 @@ impl PredictionBackend for DualStageBackend {
         self.editor.prompt_format()
     }
 
+    fn formats(&self) -> Vec<PromptFormat> {
+        let mut formats = self.editor.formats();
+        formats.push(PromptFormat::StructuredJson);
+        formats
+    }
+
     fn complete(&self, prompt: &CompiledPrompt) -> Result<BackendCompletion> {
+        self.complete_cancellable(prompt, &AtomicBool::new(false))
+    }
+
+    fn complete_cancellable(&self, prompt: &CompiledPrompt, cancel: &AtomicBool) -> Result<BackendCompletion> {
         let started = Instant::now();
 
         // Stage 1: Fast localizer decides whether to abstain (`keep`), jump, or edit here.
-        let loc_prompt = CompiledPrompt {
-            format: PromptFormat::StructuredJson,
-            system: concat!(
-                "You are a fast Next Edit Localizer. Decide if the developer's next action is:\n",
-                "- {\"action\":\"keep\"} (no clear edit needed)\n",
-                "- {\"action\":\"jump\",\"uri\":\"...\",\"line\":0,\"column\":0,\"reason\":\"...\"}\n",
-                "- {\"action\":\"edit_here\"} (edit inside the current editable region)\n",
-                "Respond with JSON only."
+        let question = CompiledPrompt {
+            system: LOCALIZER_SYSTEM.to_owned(),
+            ..CompiledPrompt::new(
+                PromptFormat::StructuredJson,
+                prompt.in_format(PromptFormat::StructuredJson).prompt.as_str(),
+                96,
             )
-            .to_owned(),
-            prompt: prompt.prompt.clone(),
-            suffix: None,
-            speculative_draft: None,
-            stop: Vec::new(),
-            max_tokens: 96,
         };
-
-        if let Ok(loc_res) = self.localizer.complete(&loc_prompt)
-            && let Ok(val) = serde_json::from_str::<Value>(loc_res.text.trim())
+        if let Ok(answer) = self.localizer.complete_cancellable(&question, cancel)
+            && let Ok(value) = serde_json::from_str::<Value>(answer.text.trim())
+            && matches!(value["action"].as_str(), Some("keep" | "jump"))
         {
-            match val["action"].as_str() {
-                Some("keep") | Some("jump") => {
-                    return Ok(BackendCompletion {
-                        text: loc_res.text,
-                        backend_name: format!("{}[{}]", self.name, self.localizer.name()),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                    });
-                }
-                _ => {}
-            }
+            return Ok(BackendCompletion {
+                format: Some(PromptFormat::StructuredJson),
+                ..BackendCompletion::new(
+                    answer.text,
+                    format!("{}[{}]", self.name, self.localizer.name()),
+                    started.elapsed().as_millis() as u64,
+                )
+            });
         }
 
         // Stage 2: High-precision edit generator.
-        let mut edit_res = self.editor.complete(prompt)?;
-        edit_res.backend_name = format!("{}[{}]", self.name, self.editor.name());
-        edit_res.latency_ms = started.elapsed().as_millis() as u64;
-        Ok(edit_res)
+        let mut edit = ask(&self.editor, prompt, cancel)?;
+        edit.backend_name = format!("{}[{}]", self.name, self.editor.name());
+        edit.latency_ms = started.elapsed().as_millis() as u64;
+        Ok(edit)
     }
 }
