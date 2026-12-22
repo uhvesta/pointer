@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Standard runners are free for public repositories.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --workspace --locked
+
+  editors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-ubuntu-latest-${{ hashFiles('Cargo.lock') }}
+      - run: sudo apt-get update && sudo apt-get install --yes neovim
+      - name: VS Code extension
+        run: npm test
+        working-directory: editors/vscode
+      - name: Copilot bridge
+        run: npm test
+        working-directory: tools/copilot-bridge
+      - name: Neovim and VS Code against the real daemon
+        run: |
+          cargo build --workspace --locked
+          node tests/e2e/run_all.mjs
