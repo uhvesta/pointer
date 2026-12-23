@@ -27,7 +27,7 @@ export class PointerClient {
   start() {
     if (this.child) return;
     this.stopping = false;
-    const child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], ...this.options });
+    const child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, ...this.options });
     this.child = child;
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });

@@ -37,6 +37,8 @@ struct Case {
     /// Files of the project that are not open.
     on_disk: Vec<(String, String)>,
     /// What the prompt has to hold.
+    /// What a language server would say: a name, and where it or its type is declared.
+    declared: Vec<(String, String, usize)>,
     needs: Vec<String>,
     before: Option<String>,
     now: String,
@@ -94,7 +96,7 @@ fn parse_cases(text: &str) -> Result<Vec<Case>> {
 
 fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
     let (mut before, mut now, mut others, mut wanted, mut want) = (None, None, Vec::new(), Vec::new(), None);
-    let (mut on_disk, mut needs) = (Vec::new(), Vec::new());
+    let (mut on_disk, mut declared, mut needs) = (Vec::new(), Vec::new(), Vec::new());
     for section in format!("\n{body}").split("\n--- ").skip(1) {
         let (heading, content) = section.split_once('\n').unwrap_or((section, ""));
         let content = format!("{}\n", content.trim_end_matches('\n'));
@@ -103,6 +105,11 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
             ("now", _) => now = Some(content),
             ("file", other) => others.push((other.to_owned(), content)),
             ("disk", path) => on_disk.push((path.to_owned(), content)),
+            ("declared", place) => {
+                let (name, place) = place.split_once(' ').context("declared needs a name and path:line")?;
+                let (path, line) = place.rsplit_once(':').context("declared needs path:line")?;
+                declared.push((name.to_owned(), path.to_owned(), line.parse::<usize>()? - 1));
+            }
             ("needs", _) => needs = content.lines().map(|line| line.trim().to_owned()).collect(),
             ("want", _) => wanted.push(content),
             ("quiet", _) => want = Some(Want::Quiet),
@@ -128,6 +135,7 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
         path: path.to_owned(),
         others,
         on_disk,
+        declared,
         needs,
         before,
         now: format!("{head}{tail}"),
@@ -218,6 +226,11 @@ pub fn missing_context(format: PromptFormat) -> Result<Vec<(String, Vec<String>)
         }
         let mut engine = set_up(&backend, &case);
         engine.index_workspace(&project);
+        let asked = engine.workspace_mut().unresolved(&case.path, case.cursor);
+        for (name, path, line) in case.declared.iter().filter(|(name, ..)| asked.iter().any(|a| a.name == *name)) {
+            let lines = engine.workspace().lines_of(path).context("declared in an unknown file")?.to_vec();
+            engine.workspace_mut().resolve(&case.path, name, path, &lines, *line);
+        }
         let prepared = engine.prepare_prediction(&case.path, case.cursor, TriggerKind::Automatic);
         let prompt = prepared.context("no prompt")?.prompt;
         let held = prompt.prompt.replace("<|user_cursor|>", "") + prompt.suffix.as_deref().unwrap_or_default();

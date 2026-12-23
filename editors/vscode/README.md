@@ -16,7 +16,7 @@ Suggests your next edit as you type, with the model you choose.
 | `Alt+→` | Take the next word |
 | `Alt+↓` | Take the next line |
 | `Esc` | Turn the suggestion down |
-| `Alt+\` | Ask for a suggestion |
+| `Alt+\` | Ask for a suggestion, or for a different one |
 
 ## Change or stop it
 

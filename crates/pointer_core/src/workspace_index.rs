@@ -13,32 +13,9 @@ use std::path::{Path, PathBuf};
 use crate::context::{parse_declaration_name, split_lines};
 use crate::history::extract_identifiers;
 
-const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_HITS_PER_SYMBOL: usize = 128;
 /// When more lines than this change at once, the whole file is indexed again.
 const MAX_LINES_AT_ONCE: usize = 40;
-const MAX_INDEXED_FILES: usize = 2_000;
-
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    "dist",
-    "build",
-    "out",
-    ".next",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "vendor",
-    "upstream",
-    ".cache",
-];
-
-const SOURCE_EXTS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "c", "h", "cc", "cpp", "hpp",
-    "java", "kt", "swift", "rb", "lua", "zig", "cs", "php",
-];
 
 /// A single indexed file on disk.
 #[derive(Clone, Debug)]
@@ -70,47 +47,9 @@ pub struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
-    /// Scan and index source files under `root`.
-    pub fn index_directory(&mut self, root: &Path) {
-        self.root = Some(root.to_path_buf());
-        self.files.clear();
-        self.file_symbols.clear();
-        self.inverted.clear();
-        self.declarations.clear();
-
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            if self.files.len() >= MAX_INDEXED_FILES {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if !name_str.starts_with('.') && !SKIP_DIRS.contains(&name_str.as_ref()) {
-                        stack.push(path);
-                    }
-                } else if meta.is_file()
-                    && meta.len() <= MAX_FILE_BYTES
-                    && is_source_file(&path)
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    self.index_file_content(rel, &text);
-                }
-            }
-        }
+    /// Start over for the project at `root`.
+    pub fn clear(&mut self, root: &Path) {
+        *self = Self { root: Some(root.to_path_buf()), ..Self::default() };
     }
 
     /// Add or refresh a single file in the index. Most keys change one line, and then only that line
@@ -349,12 +288,6 @@ fn method_name(line: &str) -> Option<String> {
     let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let is_code = before.chars().all(is_plain) && words.iter().all(|w| !NOT_NAMES.contains(w));
     (is_name && !name.is_empty() && is_code).then(|| name.to_owned())
-}
-
-fn is_source_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Extract compact top-level / member declaration signatures across common languages.

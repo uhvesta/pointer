@@ -6,6 +6,7 @@ pub mod context;
 pub mod engine;
 pub mod history;
 pub mod noise;
+pub mod project;
 pub mod prompt;
 pub mod rebase;
 pub mod spans;
@@ -14,12 +15,13 @@ pub mod types;
 pub mod workspace_index;
 
 pub use calibration::OnlineCalibrator;
-pub use context::{ContextConfig, ContextSnippet, DocumentState, JumpCandidate, PredictionContext, WorkspaceContext};
+pub use context::{ContextConfig, ContextSnippet, DocumentState, JumpCandidate, PredictionContext, Unresolved, WorkspaceContext};
 pub use engine::{
     BackendTelemetry, EngineConfig, EngineStatus, EngineTelemetry, PointerEngine,
     PredictionBackend, PreparedPrediction, TrajectoryRecord, TuningPatch,
 };
 pub use history::{EditHistory, EditHistoryConfig, EditHunk};
+pub use project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_declaring_file};
 pub use prompt::{compile_prompt, parse_completion, parse_reply, strip_overlapping_suffix};
 pub use speculative::{
     PartialAcceptGranularity, SpeculativeCache, compute_region_edits, split_partial_accept,

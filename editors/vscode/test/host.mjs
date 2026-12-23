@@ -72,6 +72,11 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let ghost = null;
   let quickPick = null;
   const pressed = [];
+  const answers = new Map();
+  const answerFor = (kind) => async (uri, position) => {
+    const { text } = documents.get(String(uri)).lineAt(position.line);
+    return answers.get(text.slice(position.character).match(/^\w+/)?.[0])?.[kind] ?? [];
+  };
   const picks = [];
   const typed = [];
   const informed = [];
@@ -220,6 +225,8 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       },
       async executeCommand(name, ...args) {
         if (name === "setContext") return void contextKeys.set(args[0], args[1]);
+        if (name === "vscode.executeTypeDefinitionProvider") return answerFor("type")(...args);
+        if (name === "vscode.executeDefinitionProvider") return answerFor("definition")(...args);
         if (name === "editor.action.inlineSuggest.trigger") return requestGhost(0);
         if (name === "editor.action.inlineSuggest.hide") return void (ghost = null);
         if (!commands.has(name)) throw new Error(`command not found: ${name}`);
@@ -251,6 +258,8 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     contextKeys,
     warnings,
     events,
+    /** What a language server answers: `answers.get("name")` is `{ type, definition }`. */
+    answers,
     editor: () => activeEditor,
     ghost: () => ghost?.insertText ?? null,
     informed,

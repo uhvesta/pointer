@@ -260,6 +260,8 @@ pub struct PointerEngine {
     removed: Option<Removed>,
     /// Newest last.
     taken: Vec<Taken>,
+    /// What was on screen when the user asked for something else.
+    set_aside: Option<(Prediction, Arc<Vec<String>>)>,
     /// Predictions without a verdict from the user so far, newest last. Some were never on screen,
     /// but any of them may still come out of the cache.
     pending_trajectories: VecDeque<(String, PendingTrajectory)>,
@@ -291,6 +293,7 @@ impl PointerEngine {
             turned_down: VecDeque::new(),
             removed: None,
             taken: Vec::new(),
+            set_aside: None,
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
             total_predictions: 0,
@@ -306,12 +309,18 @@ impl PointerEngine {
         self.workspace.index_workspace(root);
     }
 
-    pub fn did_save(&mut self, uri: &str) {
-        self.workspace.did_save(uri);
+    /// The open files and the project's files.
+    pub fn workspace_mut(&mut self) -> &mut WorkspaceContext {
+        &mut self.workspace
     }
 
-    pub fn set_git_diff_context(&mut self, diff: Option<String>) {
-        self.workspace.set_git_diff_context(diff);
+    pub fn workspace(&self) -> &WorkspaceContext {
+        &self.workspace
+    }
+
+    /// How many edits the user has made.
+    pub fn edit_count(&self) -> u64 {
+        self.request_epoch
     }
 
     pub fn record_cancelled(&mut self) {
@@ -719,6 +728,17 @@ impl PointerEngine {
         }
 
         if matches!(trigger, TriggerKind::Explicit) {
+            // Asking with a suggestion on screen means: something else, please.
+            self.set_aside = None;
+            if let Some((shown, text)) = self.cache.take_shown()
+                && let Prediction { id, action, .. } = shown.clone()
+                && matches!(&action, PredictionAction::Edit { uri: shown_in, .. } if shown_in == uri)
+                && text == self.text_of(uri)
+            {
+                self.turn_down(uri, &action, &text);
+                self.cache.reject_action(&action, &text);
+                self.set_aside = Some((Prediction { id, action, ..shown }, text));
+            }
             return None;
         }
         let document = self.workspace.document(uri);
@@ -792,7 +812,17 @@ impl PointerEngine {
         elapsed_ms: u64,
     ) -> Prediction {
         let uri = prepared.ctx.uri.clone();
-        let prediction = self.keep_for_later(prepared, completion, elapsed_ms);
+        let is_explicit = prepared.ctx.trigger == TriggerKind::Explicit;
+        let mut prediction = self.keep_for_later(prepared, completion, elapsed_ms);
+        // With nothing else to offer, what was there is better than nothing.
+        if is_explicit
+            && prediction.action == PredictionAction::Keep
+            && let Some((earlier, text)) = self.set_aside.take()
+            && text == self.text_of(&uri)
+        {
+            self.cache.forgive(&earlier.action, &text);
+            prediction = earlier;
+        }
         if prediction.action != PredictionAction::Keep {
             self.cache.set_shown(Some(prediction.clone()), self.text_of(&uri));
         }
@@ -1301,6 +1331,30 @@ mod tests {
         }
         // Under a second even without optimizations. Comparing every pair took about 14 with them.
         assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn asking_again_asks_the_model_for_something_else() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let at = Position::new(0, 13);
+        engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        assert!(engine.try_fast_predict("a.rs", at, TriggerKind::Explicit).is_none());
+        let prompt = engine.prepare_prediction("a.rs", at, TriggerKind::Explicit).unwrap().prompt.prompt;
+        assert!(prompt.contains("Turned Down") && prompt.contains("let total = compute(items);"));
+        // The first one does not come back by itself. It did not count as a bad suggestion either.
+        assert_eq!(engine.predict("a.rs", at, TriggerKind::Automatic).unwrap().action, PredictionAction::Keep);
+        assert_eq!(engine.calibrator.rejected_count, 0);
+    }
+
+    #[test]
+    fn the_suggestion_stays_when_there_is_no_other() {
+        let mut engine = engine(TOTAL, "let total = c");
+        let at = Position::new(0, 13);
+        let first = engine.predict("a.rs", at, TriggerKind::Automatic).unwrap();
+        engine.backend = Arc::new(Canned("<|marker_1|><|marker_1|>"));
+        let again = engine.predict("a.rs", at, TriggerKind::Explicit).unwrap();
+        assert_eq!((&again.id, inserted(&again)), (&first.id, Some("ompute(items);")));
+        assert!(engine.try_fast_predict("a.rs", at, TriggerKind::Automatic).is_some());
     }
 
     #[test]

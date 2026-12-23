@@ -2,6 +2,7 @@
 # holds it, which needs no model. Laid out like cases.txt, with two more kinds of section:
 #
 # --- disk path                   a file of the project that is not open
+# --- declared name path:line     what a language server says about a name or its type
 # --- needs                       lines that have to be in the prompt, spaces around them aside
 
 === type-of-a-parameter | src/invoice.ts
@@ -219,3 +220,291 @@ func (m *Memory) Get(key string) ([]byte, error) {
 func (m *Memory) ‸
 --- needs
 Put(key string, value []byte) error
+
+=== type-of-a-variable-nobody-wrote-down | src/checkout.ts
+--- disk src/session.ts
+import { api } from "./api";
+
+export interface Session {
+  basketId: string;
+  expiresAt: Date;
+}
+
+export async function currentSession() {
+  return api.get<Session>("/session");
+}
+--- now
+import { currentSession } from "./session";
+
+export async function checkout() {
+  const session = await currentSession();
+  await pay(session.‸);
+}
+--- declared session src/session.ts:3
+--- needs
+basketId: string;
+expiresAt: Date;
+
+=== which-of-many-methods-with-the-same-name | src/report.ts
+--- disk src/a.ts
+export class Archive {
+  save(path: string) {
+    write(path);
+  }
+}
+--- disk src/b.ts
+export class Draft {
+  save(author: User, options: SaveOptions) {
+    store(author, options);
+  }
+}
+--- disk src/c.ts
+export class Cache {
+  save() {
+    flush();
+  }
+}
+--- now
+export function finish(draft) {
+  draft.save(‸
+}
+--- declared save src/b.ts:2
+--- needs
+save(author: User, options: SaveOptions)
+
+=== methods-of-a-rust-type | src/main.rs
+--- disk src/queue.rs
+pub struct Queue {
+    jobs: Vec<Job>,
+}
+
+impl Queue {
+    pub fn with_capacity(size: usize) -> Self {
+        Self { jobs: Vec::with_capacity(size) }
+    }
+
+    pub fn push_front(&mut self, job: Job, priority: u8) {
+        self.jobs.insert(0, job.at(priority));
+    }
+}
+--- now
+use crate::queue::Queue;
+
+fn retry(queue: &mut Queue, job: Job) {
+    queue.‸
+}
+--- needs
+pub fn push_front(&mut self, job: Job, priority: u8)
+
+=== members-at-the-end-of-a-long-class | src/convert.ts
+--- disk src/pipeline.ts
+export class Pipeline {
+  private step0(input: Buffer): Buffer {
+    return this.pipe.run(0, input);
+  }
+
+  private step1(input: Buffer): Buffer {
+    return this.pipe.run(1, input);
+  }
+
+  private step2(input: Buffer): Buffer {
+    return this.pipe.run(2, input);
+  }
+
+  private step3(input: Buffer): Buffer {
+    return this.pipe.run(3, input);
+  }
+
+  private step4(input: Buffer): Buffer {
+    return this.pipe.run(4, input);
+  }
+
+  private step5(input: Buffer): Buffer {
+    return this.pipe.run(5, input);
+  }
+
+  private step6(input: Buffer): Buffer {
+    return this.pipe.run(6, input);
+  }
+
+  private step7(input: Buffer): Buffer {
+    return this.pipe.run(7, input);
+  }
+
+  private step8(input: Buffer): Buffer {
+    return this.pipe.run(8, input);
+  }
+
+  private step9(input: Buffer): Buffer {
+    return this.pipe.run(9, input);
+  }
+
+  private step10(input: Buffer): Buffer {
+    return this.pipe.run(10, input);
+  }
+
+  private step11(input: Buffer): Buffer {
+    return this.pipe.run(11, input);
+  }
+
+  finish(target: Writable, checksum: boolean): Promise<Receipt> {
+    return this.pipe.close(target, checksum);
+  }
+}
+--- now
+import { Pipeline } from "./pipeline";
+
+export async function convert(pipeline: Pipeline, target: Writable) {
+  return pipeline.‸
+}
+--- needs
+finish(target: Writable, checksum: boolean): Promise<Receipt>
+
+=== fields-of-the-class-we-are-in | src/player.py
+--- now
+class Player:
+    volume: int
+    playlist: Playlist
+
+    def fade_out(self, seconds, *, curve="linear"):
+        ...
+
+    def preset_0(self):
+        return self.apply(0)
+
+    def preset_1(self):
+        return self.apply(1)
+
+    def preset_2(self):
+        return self.apply(2)
+
+    def preset_3(self):
+        return self.apply(3)
+
+    def preset_4(self):
+        return self.apply(4)
+
+    def preset_5(self):
+        return self.apply(5)
+
+    def preset_6(self):
+        return self.apply(6)
+
+    def preset_7(self):
+        return self.apply(7)
+
+    def preset_8(self):
+        return self.apply(8)
+
+    def preset_9(self):
+        return self.apply(9)
+
+    def preset_10(self):
+        return self.apply(10)
+
+    def preset_11(self):
+        return self.apply(11)
+
+    def preset_12(self):
+        return self.apply(12)
+
+    def preset_13(self):
+        return self.apply(13)
+
+    def preset_14(self):
+        return self.apply(14)
+
+    def preset_15(self):
+        return self.apply(15)
+
+    def preset_16(self):
+        return self.apply(16)
+
+    def preset_17(self):
+        return self.apply(17)
+
+    def preset_18(self):
+        return self.apply(18)
+
+    def preset_19(self):
+        return self.apply(19)
+
+    def preset_20(self):
+        return self.apply(20)
+
+    def preset_21(self):
+        return self.apply(21)
+
+    def preset_22(self):
+        return self.apply(22)
+
+    def preset_23(self):
+        return self.apply(23)
+
+    def preset_24(self):
+        return self.apply(24)
+
+    def preset_25(self):
+        return self.apply(25)
+
+    def preset_26(self):
+        return self.apply(26)
+
+    def preset_27(self):
+        return self.apply(27)
+
+    def preset_28(self):
+        return self.apply(28)
+
+    def preset_29(self):
+        return self.apply(29)
+
+    def preset_30(self):
+        return self.apply(30)
+
+    def preset_31(self):
+        return self.apply(31)
+
+    def preset_32(self):
+        return self.apply(32)
+
+    def preset_33(self):
+        return self.apply(33)
+
+    def preset_34(self):
+        return self.apply(34)
+
+    def preset_35(self):
+        return self.apply(35)
+
+    def preset_36(self):
+        return self.apply(36)
+
+    def preset_37(self):
+        return self.apply(37)
+
+    def preset_38(self):
+        return self.apply(38)
+
+    def preset_39(self):
+        return self.apply(39)
+
+    def preset_40(self):
+        return self.apply(40)
+
+    def preset_41(self):
+        return self.apply(41)
+
+    def preset_42(self):
+        return self.apply(42)
+
+    def preset_43(self):
+        return self.apply(43)
+
+    def preset_44(self):
+        return self.apply(44)
+
+    def stop(self):
+        self.‸
+--- needs
+def fade_out(self, seconds, *, curve="linear"):
