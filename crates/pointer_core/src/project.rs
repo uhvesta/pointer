@@ -182,6 +182,30 @@ pub(crate) fn read_source(root: &Path, uri: &str) -> Option<String> {
     (is_small && is_source_file(uri)).then(|| std::fs::read_to_string(path).ok())?
 }
 
+/// Read a file that the language server pointed to, which can be part of a library. The answer also
+/// holds a name for it that says nothing about this computer. `None` for a file of the project that
+/// the index leaves out, for one that is too large, and for a language's own library, which every
+/// model knows.
+pub fn read_declaring_file(root: Option<&Path>, path: &Path, ignored: &[String]) -> Option<(String, String)> {
+    const LARGEST: u64 = 2 * 1024 * 1024;
+    const LIBRARIES: [&str; 6] = ["node_modules/", "site-packages/", "registry/src/", "pkg/mod/", "checkouts/", "gems/"];
+    const WELL_KNOWN: [&str; 7] =
+        ["typescript/lib/lib.", "/rustlib/src/", "typeshed/stdlib/", "/lib/python3", "/go/src/", "@types/node/", "/usr/include/"];
+    let full = path.to_string_lossy().replace('\\', "/");
+    let library = LIBRARIES.iter().find_map(|folder| Some(full.rfind(folder)? + folder.len()));
+    let is_well_known = WELL_KNOWN.iter().any(|part| full.contains(part)) && !full.contains("site-packages/");
+    let is_left_out = library.is_none() && root.is_some_and(|root| path.starts_with(root));
+    if is_well_known || is_left_out || is_ignored(&full, ignored) {
+        return None;
+    }
+    let name = match library {
+        Some(start) => full[start..].to_owned(),
+        None => full.rsplit('/').next().unwrap_or(&full).to_owned(),
+    };
+    let is_small = std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= LARGEST);
+    is_small.then(|| Some((name, std::fs::read_to_string(path).ok()?)))?
+}
+
 /// This runs in whatever project is open, so follow none of its settings that run programs.
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -300,6 +324,23 @@ mod tests {
         assert_eq!(branch.as_deref(), Some("add-rate-limit"));
         let diff = diff.unwrap();
         assert!(diff.contains("+two") && !diff.contains("hunter2"), "{diff}");
+    }
+
+    #[test]
+    fn a_library_file_is_read_and_a_left_out_project_file_is_not() {
+        let folder = Folder::new("library");
+        for name in ["app/node_modules/pay/index.d.ts", "app/secret/local.ts", "app/node_modules/typescript/lib/lib.dom.d.ts"] {
+            folder.write(name, "x");
+        }
+        let root = folder.0.join("app");
+        let read = |name: &str| read_declaring_file(Some(&root), &folder.0.join(name), &["*.key.ts".to_owned()]);
+        assert_eq!(read("app/node_modules/pay/index.d.ts"), Some(("pay/index.d.ts".into(), "x".into())));
+        assert_eq!(read("app/secret/local.ts"), None);
+        assert_eq!(read("app/node_modules/typescript/lib/lib.dom.d.ts"), None);
+        folder.write("elsewhere/shared.ts", "y");
+        assert_eq!(read("elsewhere/shared.ts"), Some(("shared.ts".into(), "y".into())));
+        folder.write("elsewhere/a.key.ts", "z");
+        assert_eq!(read("elsewhere/a.key.ts"), None);
     }
 
     #[test]

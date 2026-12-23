@@ -1,6 +1,7 @@
 -- pointer.nvim: Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference for Neovim.
 local rpc = require("pointer.rpc")
 local ui = require("pointer.ui")
+local names = require("pointer.names")
 
 local M = {}
 
@@ -555,6 +556,7 @@ function M.setup(opts)
         version = buf_versions[ev.buf],
         cursor = cursor_pos(ev.buf),
       })
+      names.look_up_soon(ev.buf, buf_uri(ev.buf), cursor_pos(ev.buf))
       if not applying_edit then
         mark_outdated(ev.buf)
         if config.auto_trigger then
@@ -573,6 +575,7 @@ function M.setup(opts)
         uri = buf_uri(ev.buf),
         position = pos,
       })
+      names.look_up_soon(ev.buf, buf_uri(ev.buf), pos)
       -- Distinguish ignoring a suggestion by moving away in Normal mode vs explicit reject.
       if active_prediction
         and active_bufnr == ev.buf

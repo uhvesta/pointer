@@ -311,6 +311,10 @@ impl PointerEngine {
         &mut self.workspace
     }
 
+    pub fn workspace(&self) -> &WorkspaceContext {
+        &self.workspace
+    }
+
     /// How many edits the user has made.
     pub fn edit_count(&self) -> u64 {
         self.request_epoch

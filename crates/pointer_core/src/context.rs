@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::breakage::{Breakage, find_breakages};
-use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
+use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers, is_common_keyword};
 use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
@@ -181,6 +181,32 @@ pub struct PredictionContext {
     pub git: GitState,
 }
 
+/// A name to ask the editor's language server about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unresolved {
+    pub name: String,
+    pub position: Position,
+    /// The name is called, so its own signature matters. For anything else its type does.
+    pub is_call: bool,
+}
+
+/// What the language server said about a name, or that it was asked.
+#[derive(Clone, Debug)]
+struct Resolution {
+    line: usize,
+    version: u64,
+    snippet: Option<ContextSnippet>,
+}
+
+impl Resolution {
+    /// Far away or much later, the same name may stand for something else.
+    fn holds_for(&self, document: &DocumentState, line: usize) -> bool {
+        // Without an answer, asking again soon is worth it: the server may have been starting.
+        let edits = if self.snippet.is_some() { 150 } else { 15 };
+        self.line.abs_diff(line) <= 40 && document.version.saturating_sub(self.version) <= edits
+    }
+}
+
 /// Maintains live open documents, passive viewport history, yank memory, git diff, and on-disk `WorkspaceIndex`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceContext {
@@ -188,6 +214,8 @@ pub struct WorkspaceContext {
     recent_viewports: VecDeque<ViewportSnapshot>,
     recent_yank: Option<(DocumentUri, String, u64)>,
     git: GitState,
+    /// By document and name.
+    resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
     index: WorkspaceIndex,
     touch_clock: u64,
 }
@@ -251,6 +279,7 @@ impl WorkspaceContext {
 
     pub fn close_document(&mut self, uri: &str) {
         self.documents.remove(uri);
+        self.resolved.remove(uri);
         // Without what was never saved.
         if let Some(root) = self.index.root() {
             match read_source(root, uri) {
@@ -339,6 +368,53 @@ impl WorkspaceContext {
         let truncated_lines: String = trimmed.lines().take(30).collect::<Vec<_>>().join("\n");
         let truncated: String = truncated_lines.chars().take(1_500).collect();
         self.recent_yank = Some((uri.to_owned(), truncated, self.touch_clock));
+    }
+
+    /// Names around `cursor` that the project's own files don't explain, to ask the language server
+    /// about. Each is given once.
+    pub fn unresolved(&mut self, uri: &str, cursor: Position) -> Vec<Unresolved> {
+        const AT_ONCE: usize = 6;
+        let Some(document) = self.documents.get(uri) else { return Vec::new() };
+        let known = self.resolved.entry(uri.to_owned()).or_default();
+        known.retain(|_, resolution| resolution.holds_for(document, cursor.line));
+        let mut names = Vec::new();
+        // One declaration of that name leaves no doubt, unless it gives a value and not its type.
+        let is_clear = |name: &str| match self.index.declarations_of(name) {
+            [hit] => {
+                let line = self.index.file(&hit.uri).and_then(|file| file.lines.get(hit.line));
+                line.is_some_and(|line| !line.split_whitespace().take(3).any(|w| ["const", "static"].contains(&w)))
+            }
+            _ => false,
+        };
+        for name in names_near(&document.lines, cursor) {
+            if names.len() >= AT_ONCE
+                || known.contains_key(&name)
+                || is_common_keyword(&name)
+                || is_clear(&name)
+            {
+                continue;
+            }
+            let Some((position, is_call)) = nearest_use(&document.lines, cursor, &name) else { continue };
+            let asked = Resolution { line: position.line, version: document.version, snippet: None };
+            known.insert(name.clone(), asked);
+            names.push(Unresolved { name, position, is_call });
+        }
+        names
+    }
+
+    /// The language server says that `name` in `uri`, or its type, is declared on line `at` of
+    /// `lines`, which are those of `declared_in`.
+    pub fn resolve(&mut self, uri: &str, name: &str, declared_in: &str, lines: &[String], at: usize) {
+        let resolution = self.resolved.get_mut(uri).and_then(|known| known.get_mut(name));
+        if let Some(resolution) = resolution.filter(|_| at < lines.len()) {
+            resolution.snippet = Some(describe_declaration(declared_in, lines, at, format!("what `{name}` is")));
+        }
+    }
+
+    /// The text of a file that is open or part of the project.
+    pub fn lines_of(&self, uri: &str) -> Option<&[String]> {
+        let open = self.documents.get(uri).map(|document| document.lines.as_slice());
+        open.or_else(|| self.index.file(uri).map(|file| file.lines.as_slice()))
     }
 
     pub fn update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>) {
@@ -530,6 +606,25 @@ impl WorkspaceContext {
             if found.len() >= MAX_DEFINITIONS {
                 break;
             }
+            let covers = |snippet: &ContextSnippet| {
+                let is_visible = snippet.uri == active.uri && visible.contains(&snippet.start_line);
+                let is_part = |s: &ContextSnippet| {
+                    s.uri == snippet.uri && s.start_line <= snippet.start_line && snippet.end_line <= s.end_line
+                };
+                is_visible || shown.iter().chain(&found).any(is_part)
+            };
+            // The language server knows best. It can tell what a variable is.
+            let resolution = self.resolved.get(&active.uri).and_then(|known| known.get(&name));
+            let resolution = resolution.filter(|resolution| resolution.holds_for(active, cursor.line));
+            if let Some(snippet) = resolution.and_then(|resolution| resolution.snippet.as_ref()) {
+                if !covers(snippet)
+                    && let Some(left) = budget.checked_sub(snippet.content.len())
+                {
+                    budget = left;
+                    found.push(snippet.clone());
+                }
+                continue;
+            }
             // A name that many places declare, like `new`, says nothing without its type.
             let extension = |uri: &str| uri.rsplit('.').next().unwrap_or_default().to_owned();
             let is_near = |uri: &str| uri == active.uri || uri_matches_imports(uri, imports);
@@ -547,13 +642,13 @@ impl WorkspaceContext {
                 if hit.uri == active.uri && visible.contains(&hit.line) {
                     continue;
                 }
-                let (start, end) = declaration_bounds(lines, hit.line);
-                let covers = |s: &ContextSnippet| s.uri == hit.uri && s.start_line <= hit.line && end <= s.end_line;
-                if shown.iter().chain(&found).any(covers) {
+                let snippet = describe_declaration(&hit.uri, lines, hit.line, format!("defines `{name}`"));
+                let is_part = |s: &ContextSnippet| {
+                    s.uri == hit.uri && s.start_line <= hit.line && snippet.end_line <= s.end_line
+                };
+                if shown.iter().chain(&found).any(is_part) {
                     continue;
                 }
-                let reason = format!("defines `{name}`");
-                let snippet = make_snippet(&hit.uri, lines, start..end, reason, 0);
                 if let Some(left) = budget.checked_sub(snippet.content.len()) {
                     budget = left;
                     found.push(snippet);
@@ -970,6 +1065,10 @@ pub(crate) fn parse_declaration_name(trimmed: &str) -> Option<String> {
     for prefix in [
         "export default ",
         "export ",
+        "declare ",
+        "public ",
+        "final ",
+        "static ",
         "pub(crate) ",
         "pub(super) ",
         "pub ",
@@ -1030,6 +1129,7 @@ pub(crate) fn parse_declaration_name(trimmed: &str) -> Option<String> {
 
 const MAX_DEFINITIONS: usize = 6;
 const MAX_DEFINITION_CHARS: usize = 2_500;
+const LONGEST_DECLARATION: usize = 16;
 
 /// The names in the code around `cursor`, those most likely to matter for the next edit first.
 fn names_near(lines: &[String], cursor: Position) -> Vec<String> {
@@ -1045,6 +1145,11 @@ fn names_near(lines: &[String], cursor: Position) -> Vec<String> {
         nearby.extend(lines.get(cursor.line + distance).filter(|_| distance <= 3).cloned());
     }
     let mut names: Vec<String> = Vec::new();
+    // `self.` and `this.` stand for the type that this code belongs to.
+    let means_itself = |text: &String| ["self", "this", "@"].iter().any(|word| text.contains(word));
+    if nearby.iter().take(2).any(means_itself) {
+        names.extend(enclosing_type(lines, cursor.line));
+    }
     for text in nearby {
         let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').rev();
         for word in words.filter(|w| w.len() >= 3 && !w.starts_with(|c: char| c.is_ascii_digit())) {
@@ -1054,6 +1159,28 @@ fn names_near(lines: &[String], cursor: Position) -> Vec<String> {
         }
     }
     names
+}
+
+/// The type whose methods the code on line `at` is part of.
+fn enclosing_type(lines: &[String], at: usize) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut outer = indent(lines.get(at)?);
+    lines[..at].iter().rev().find_map(|line| {
+        if line.trim().is_empty() || indent(line) >= outer {
+            return None;
+        }
+        outer = indent(line);
+        let code = line.trim();
+        if is_function(code) {
+            return None;
+        }
+        // `impl Shape for Circle` is about the circle.
+        let code = match code.split_once(" for ") {
+            Some((head, rest)) if head.starts_with("impl") => format!("struct {rest}"),
+            _ => code.to_owned(),
+        };
+        parse_declaration_name(&code)
+    })
 }
 
 /// Whether code in files with these extensions can use each other's names.
@@ -1069,14 +1196,13 @@ fn related(a: &str, b: &str) -> bool {
 /// The lines worth showing of what is declared on line `at`: a type with its fields, but only the
 /// signature of a function, and the comment above either.
 fn declaration_bounds(lines: &[String], at: usize) -> (usize, usize) {
-    const LONGEST: usize = 16;
     let is_comment = |line: &String| ["///", "//", "#", "*", "/**", "--"].iter().any(|c| line.trim().starts_with(c));
     let start = at - lines[..at].iter().rev().take(3).take_while(|l| is_comment(l)).count();
     let head = lines[at].trim();
     let has_word = |word: &str| head.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
     let is_function = ["fn", "function", "def", "func", "const", "static"].iter().any(|w| has_word(w));
     let indent = |line: &String| line.len() - line.trim_start().len();
-    let limit = (at + LONGEST).min(lines.len());
+    let limit = (at + LONGEST_DECLARATION).min(lines.len());
     let mut depth = 0_i32;
     for (i, line) in lines[at..limit].iter().enumerate() {
         depth += line.matches(['(', '[']).count() as i32 - line.matches([')', ']']).count() as i32;
@@ -1090,6 +1216,87 @@ fn declaration_bounds(lines: &[String], at: usize) -> (usize, usize) {
         }
     }
     (start, limit)
+}
+
+/// What to show of the thing declared on line `at`. Of a long type that is the names and
+/// signatures of its members, and also those that stand outside of it, as in Rust and Go.
+fn describe_declaration(uri: &str, lines: &[String], at: usize, reason: String) -> ContextSnippet {
+    const MOST_MEMBERS: usize = 40;
+    let (start, end) = declaration_bounds(lines, at);
+    let mut snippet = make_snippet(uri, lines, start..end, reason, 0);
+    let Some(name) = parse_declaration_name(lines[at].trim()).filter(|_| !is_function(lines[at].trim())) else {
+        return snippet;
+    };
+    let names_it = |line: &str| line.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name);
+    let mut members: Vec<usize> = Vec::new();
+    if end - at > LONGEST_DECLARATION - 1 {
+        members.extend(member_lines(lines, at));
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if members.len() >= MOST_MEMBERS {
+            break;
+        }
+        if line.starts_with("impl") && names_it(line) {
+            members.extend(member_lines(lines, i));
+        } else if line.strip_prefix("func (").and_then(|rest| rest.split_once(')')).is_some_and(|(it, _)| names_it(it)) {
+            members.push(i);
+        }
+    }
+    for i in members.into_iter().filter(|i| !(start..end).contains(i)).take(MOST_MEMBERS) {
+        let line = lines[i].trim_end();
+        snippet.content.push_str(&format!("{:>4} | {}\n", i + 1, line.strip_suffix('{').unwrap_or(line).trim_end()));
+    }
+    snippet
+}
+
+/// The first line of each member of the block that starts on line `at`.
+fn member_lines(lines: &[String], at: usize) -> Vec<usize> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let outer = indent(&lines[at]);
+    let mut inner = None;
+    let mut members = Vec::new();
+    for (i, line) in lines.iter().enumerate().skip(at + 1) {
+        let code = line.trim();
+        if code.is_empty() {
+            continue;
+        }
+        if indent(line) <= outer {
+            // A `where` or a `{` on its own line still belongs to the head.
+            if members.is_empty() && !code.starts_with('}') {
+                continue;
+            }
+            break;
+        }
+        let is_member = *inner.get_or_insert(indent(line)) == indent(line);
+        let is_aside = ["//", "#", "*", "/*", "}", ")", "\"\"\""].iter().any(|start| code.starts_with(start));
+        if is_member && !is_aside {
+            members.push(i);
+        }
+    }
+    members
+}
+
+fn is_function(declaration: &str) -> bool {
+    let words = declaration.split(|c: char| !c.is_alphanumeric());
+    words.take(6).any(|word| ["fn", "function", "def", "func"].contains(&word))
+}
+
+/// Where `name` is used closest to `cursor`, and whether it is called there.
+fn nearest_use(lines: &[String], cursor: Position, name: &str) -> Option<(Position, bool)> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let last = (cursor.line + 13).min(lines.len());
+    let mut nearby: Vec<usize> = (cursor.line.saturating_sub(12)..last).collect();
+    nearby.sort_by_key(|line| line.abs_diff(cursor.line));
+    // The declaration of the function we are in can be further up.
+    nearby.extend((0..cursor.line.saturating_sub(12)).rev());
+    nearby.into_iter().find_map(|line| {
+        let text = lines[line].as_str();
+        text.rmatch_indices(name).find_map(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + name.len()..]);
+            let is_whole = !before.ends_with(is_word) && !after.starts_with(is_word);
+            is_whole.then(|| (Position::new(line, before.chars().count()), after.starts_with('(')))
+        })
+    })
 }
 
 /// Keep errors on the code they are about until the language server reports again.

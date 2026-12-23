@@ -444,6 +444,53 @@ record(
   undone
 )
 
+-- === Scenario 18: what the language server knows about names ===
+local asked = {}
+vim.fn.writefile({ "export interface User {", "  email: string;", "}" }, work_dir .. "/src/user.ts")
+vim.fn.writefile({ "const é = 1; const user = load();" }, work_dir .. "/src/names.ts")
+vim.cmd.edit("src/names.ts")
+local client_id = vim.lsp.start({
+  name = "stand-in",
+  cmd = function()
+    local closing = false
+    return {
+      request = function(method, params, reply)
+        if method == "initialize" then
+          reply(nil, { capabilities = { typeDefinitionProvider = true, definitionProvider = true } })
+        elseif method == "textDocument/typeDefinition" then
+          table.insert(asked, params.position)
+          local start = { line = 0, character = 17 }
+          reply(nil, { { uri = vim.uri_from_fname(work_dir .. "/src/user.ts"), range = { start = start, ["end"] = start } } })
+        else
+          reply(nil, nil)
+        end
+        return true, 1
+      end,
+      notify = function() return true end,
+      is_closing = function() return closing end,
+      terminate = function() closing = true end,
+    }
+  end,
+})
+sent = {}
+vim.wait(50)
+vim.api.nvim_win_set_cursor(0, { 1, 25 })
+vim.api.nvim_exec_autocmds("CursorMoved", {})
+local told
+vim.wait(1500, function()
+  for _, message in ipairs(sent) do
+    if message:find("didResolve", 1, true) and message:find('"user"', 1, true) then told = vim.json.decode(message)[2] end
+  end
+  return told ~= nil
+end, 20)
+record(
+  "nvim_asks_the_language_server_what_names_are",
+  told ~= nil and told.path == vim.uri_to_fname(vim.uri_from_fname(work_dir .. "/src/user.ts")) and told.line == 0
+    and vim.deep_equal(asked[1], { line = 0, character = 19 }),
+  { told = told, asked = asked, sent = sent }
+)
+vim.lsp.stop_client(client_id)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

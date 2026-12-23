@@ -83,6 +83,31 @@ test("asking gets an answer even when there is no suggestion", async () => {
   assert.match(await ask("a.rs"), /suggestions are off/);
 });
 
+test("the language server says what names are, and its answer goes to the daemon", async () => {
+  process.env.FAKE_UNRESOLVED = JSON.stringify([
+    { name: "user", position: at(0, 4), is_call: false },
+    { name: "load", position: at(0, 11), is_call: true },
+    { name: "odd", position: at(0, 18), is_call: false },
+  ]);
+  const { host, messages } = await start({ files: { "a.ts": "let user = load(odd)\n" } });
+  delete process.env.FAKE_UNRESOLVED;
+  const place = (name, line) => {
+    const start = { line, character: 0 };
+    return { uri: host.vscode.Uri.file(`/lib/${name}`), range: { start, end: start } };
+  };
+  const { uri, range } = place("load.ts", 7);
+  const link = { targetUri: uri, targetRange: place("", 5).range, targetSelectionRange: range };
+  host.answers.set("user", { type: [place("user.d.ts", 3)], definition: [place("wrong.ts", 0)] });
+  host.answers.set("load", { type: [place("wrong.ts", 0)], definition: [link] });
+  await host.open("a.ts");
+  host.moveTo(0, 5);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(await messages("pointer/didResolve"), [
+    { uri: "a.ts", name: "user", path: "/lib/user.d.ts", line: 3 },
+    { uri: "a.ts", name: "load", path: "/lib/load.ts", line: 7 },
+  ]);
+});
+
 test("files are named relative to the workspace, and columns count characters", async () => {
   const { host, messages } = await start({ files: { "src/a.rs": 'let s = "😀"\n' } });
   await host.open("src/a.rs");

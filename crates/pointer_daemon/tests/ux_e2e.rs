@@ -1086,3 +1086,36 @@ fn ux_e2e_the_project_on_disk_stays_current_and_its_secrets_stay_out() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ux_e2e_the_language_server_tells_what_a_variable_is() {
+    let root = std::env::temp_dir().join(format!("pointer-e2e-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("node_modules/pay")).unwrap();
+    let library = root.join("node_modules/pay/index.d.ts");
+    std::fs::write(&library, "/** A payment. */\nexport interface Receipt {\n  paidAt: Date;\n}\n").unwrap();
+    std::fs::write(root.join("local.ts"), "export const settings = { password: 'hunter2' };\n").unwrap();
+
+    let config = PointerConfig { active_backend: "mock".into(), ..PointerConfig::default() };
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&config).unwrap()));
+    let init = json!({ "workspace_root": root, "backend": "mock", "ignored_files": ["local.*"] });
+    rpc(&state, "pointer/initialize", init);
+    let text = "const receipt = await charge(settings);\nshow(receipt.";
+    rpc(&state, "pointer/didOpen", json!({ "uri": "shop.ts", "language_id": "typescript", "text": text, "version": 1 }));
+
+    let asked = rpc(&state, "pointer/unresolved", json!({ "uri": "shop.ts", "position": { "line": 1, "column": 13 } }));
+    assert_eq!(asked[0], json!({ "name": "receipt", "position": { "line": 1, "column": 5 }, "is_call": false }));
+    let names: Vec<&str> = asked.as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["receipt", "show", "settings", "charge"]);
+    for (name, path) in [("receipt", &library), ("settings", &root.join("local.ts"))] {
+        let line = usize::from(name == "receipt");
+        rpc(&state, "pointer/didResolve", json!({ "uri": "shop.ts", "name": name, "path": path, "line": line }));
+    }
+    let prompt = {
+        let guard = state.lock().unwrap();
+        guard.engine.prepare_prediction("shop.ts", Position::new(1, 13), TriggerKind::Automatic).unwrap().prompt.prompt
+    };
+    assert!(prompt.contains("paidAt: Date;") && prompt.contains("pay/index.d.ts"), "{prompt}");
+    assert!(!prompt.contains("hunter2") && !prompt.contains(&*root.to_string_lossy()), "{prompt}");
+    let _ = std::fs::remove_dir_all(&root);
+}

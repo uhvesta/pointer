@@ -16,6 +16,7 @@ const SEVERITIES = ["error", "warning", "information", "hint"];
 const TRACKED_SCHEMES = new Set(["file", "untitled", "vscode-remote"]);
 const RESTART_DELAYS_MS = [500, 2_000, 10_000];
 const CURSOR_REST_MS = 250;
+const LOOK_UP_AFTER_MS = 150;
 /** Only a recent edit makes the next cursor position worth a request. */
 const EDIT_SESSION_MS = 30_000;
 
@@ -45,6 +46,7 @@ export function createPointerExtension(vscode) {
   let decorations = null;
   let restarts = 0;
   let restTimer = null;
+  let lookUpTimer = null;
   let lastEditAt = 0;
   let applyingEdit = false;
 
@@ -113,6 +115,38 @@ export function createPointerExtension(vscode) {
         code: d.code == null ? null : String(d.code?.value ?? d.code),
       })),
     });
+  }
+
+  /**
+   * Ask the language server what the names around the cursor are, and tell the daemon, so that the
+   * model knows the fields of a variable whose type nobody wrote down.
+   */
+  async function lookUpNames(document, position) {
+    if (!isEnabledFor(document) || !client.running) return;
+    const { version, uri } = document;
+    const params = { uri: keyOf(uri), position: toDaemonPosition(document, position) };
+    const names = await client.request("pointer/unresolved", params).catch(() => []);
+    const ask = async (kind, at) => {
+      const found = await vscode.commands.executeCommand(`vscode.execute${kind}Provider`, uri, at);
+      return Array.isArray(found) ? found[0] : undefined;
+    };
+    await Promise.all(
+      names.map(async ({ name, position: place, is_call }) => {
+        if (document.version !== version) return;
+        const at = toEditorPosition(document, place);
+        // The type of a variable, but the function itself when it is called.
+        const found = (!is_call && (await ask("TypeDefinition", at))) || (await ask("Definition", at));
+        const target = found?.targetUri ?? found?.uri;
+        if (target?.scheme !== "file") return;
+        const { start } = found.targetSelectionRange ?? found.targetRange ?? found.range;
+        client.notify("pointer/didResolve", { uri: params.uri, name, path: target.fsPath, line: start.line });
+      })
+    ).catch(() => {}); // A language server that fails is no reason to bother anyone.
+  }
+
+  function lookUpSoon(document, position) {
+    clearTimeout(lookUpTimer);
+    lookUpTimer = setTimeout(() => lookUpNames(document, position), LOOK_UP_AFTER_MS);
   }
 
   // --- What the user sees ----------------------------------------------------------------------
@@ -628,6 +662,7 @@ export function createPointerExtension(vscode) {
   function cursorMoved(editor) {
     clearTimeout(restTimer);
     const { document } = editor;
+    lookUpSoon(document, editor.selection.active);
     client.notify("pointer/didMoveCursor", {
       uri: keyOf(document.uri),
       position: toDaemonPosition(document, editor.selection.active),
@@ -785,6 +820,7 @@ export function createPointerExtension(vscode) {
 
   async function deactivate() {
     clearTimeout(restTimer);
+    clearTimeout(lookUpTimer);
     const stopping = client;
     client = null;
     await stopping?.stop();

@@ -32,6 +32,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     "pointer/partialAccept": () => ({ accepted_edit: parts[0] ?? null, remaining_prediction: null }),
     "pointer/status": () => ({ available_backends: ["claude-haiku", "zeta", "mock", "mine"] }),
     "pointer/doctor": () => ({ backends: [{ active: true, ready: process.env.FAKE_NOT_READY !== "yes" }] }),
+    "pointer/unresolved": () => JSON.parse(process.env.FAKE_UNRESOLVED ?? "[]"),
     "pointer/telemetry": () => ({ accepted_count: 3, rejected_count: 1, p50_latency_ms: 210 }),
     "pointer/test": () =>
       process.env.ANTHROPIC_API_KEY === "good"

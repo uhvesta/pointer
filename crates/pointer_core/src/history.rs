@@ -491,7 +491,7 @@ fn declares(line: &str, name: &str) -> bool {
     })
 }
 
-fn is_common_keyword(tok: &str) -> bool {
+pub(crate) fn is_common_keyword(tok: &str) -> bool {
     matches!(
         tok,
         "let" | "var" | "const" | "pub" | "fn" | "def" | "class" | "struct" | "enum" | "impl"

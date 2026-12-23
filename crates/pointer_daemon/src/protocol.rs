@@ -13,7 +13,7 @@ use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_core::{
     Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position, Prediction,
-    SECRET_FILES, TriggerKind, TuningPatch,
+    SECRET_FILES, TriggerKind, TuningPatch, read_declaring_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,6 +99,9 @@ pub struct DaemonState {
     /// The open project's own settings, while the user has not agreed to them.
     pub untrusted: Option<ProjectConfig>,
     watch: Option<Watch>,
+    /// The project's folder, and patterns for the files in it to leave alone.
+    root: Option<PathBuf>,
+    ignored: Vec<String>,
     pub shutdown: bool,
 }
 
@@ -115,6 +118,8 @@ impl DaemonState {
             has_chosen_config: false,
             untrusted: None,
             watch: None,
+            root: None,
+            ignored: SECRET_FILES.map(str::to_owned).into(),
             shutdown: false,
         })
     }
@@ -391,10 +396,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 }
             }
             if let Some(root) = params["workspace_root"].as_str() {
-                let ignored = serde_json::from_value(params["ignored_files"].clone());
-                let ignored = ignored.unwrap_or_else(|_| SECRET_FILES.map(str::to_owned).into());
+                if let Ok(ignored) = serde_json::from_value(params["ignored_files"].clone()) {
+                    guard.ignored = ignored;
+                }
+                guard.root = Some(PathBuf::from(root));
                 guard.engine.workspace_mut().start_project(Path::new(root));
-                let (watch, receiver) = watch(state, PathBuf::from(root), ignored);
+                let (watch, receiver) = watch(state, PathBuf::from(root), guard.ignored.clone());
                 guard.watch = Some(watch);
                 is_read = Some(receiver);
             }
@@ -444,6 +451,34 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
         "pointer/didClose" => {
             let uri = req_str(&params, "uri")?;
             guard.engine.did_close(&uri);
+            Ok(json!({ "ok": true }))
+        }
+        // What the editor should ask its language server, and then tell with `pointer/didResolve`.
+        "pointer/unresolved" => {
+            let uri = req_str(&params, "uri")?;
+            let position: Position = serde_json::from_value(params["position"].clone())?;
+            Ok(serde_json::to_value(guard.engine.workspace_mut().unresolved(&uri, position))?)
+        }
+        "pointer/didResolve" => {
+            let (uri, name) = (req_str(&params, "uri")?, req_str(&params, "name")?);
+            let path = PathBuf::from(req_str(&params, "path")?);
+            let line = params["line"].as_u64().unwrap_or(0) as usize;
+            let in_project = guard.root.as_ref().and_then(|root| path.strip_prefix(root).ok());
+            let declared_in = in_project.unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let known = guard.engine.workspace().lines_of(&declared_in).map(<[String]>::to_vec);
+            let found = match known {
+                Some(lines) => Some((declared_in, lines)),
+                None => {
+                    let (root, ignored) = (guard.root.clone(), guard.ignored.clone());
+                    drop(guard);
+                    let file = read_declaring_file(root.as_deref(), &path, &ignored);
+                    guard = state.lock().expect("daemon mutex");
+                    file.map(|(name, text)| (name, text.lines().map(str::to_owned).collect()))
+                }
+            };
+            if let Some((declared_in, lines)) = found {
+                guard.engine.workspace_mut().resolve(&uri, &name, &declared_in, &lines, line);
+            }
             Ok(json!({ "ok": true }))
         }
         "pointer/didSave" => {
