@@ -60,6 +60,9 @@ fn run(state: &Weak<Mutex<DaemonState>>, mut files: ProjectFiles, asked: &Receiv
                     Err(TryRecvError::Disconnected) => return,
                 }
                 state.engine.workspace_mut().apply_changes(part);
+                drop(state);
+                // Whoever waits for the lock would not get it without a pause.
+                std::thread::sleep(Duration::from_millis(2));
             }
             let Some(state) = state.upgrade() else { return };
             let mut state = state.lock().expect("daemon mutex");
