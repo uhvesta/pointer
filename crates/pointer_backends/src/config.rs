@@ -246,6 +246,12 @@ impl Default for PointerConfig {
     }
 }
 
+/// Where the user's own settings are, on every system: `~/.config/pointer`.
+pub(crate) fn user_folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".config/pointer"))
+}
+
 impl PointerConfig {
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -272,8 +278,8 @@ impl PointerConfig {
 
     pub fn load_default(workspace_root: Option<&Path>) -> Self {
         let from_env = std::env::var_os("POINTER_CONFIG").map(PathBuf::from);
-        let for_user = std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".config/pointer/config.json"))
+        let for_user = user_folder()
+            .map(|folder| folder.join("config.json"))
             .filter(|path| path.exists());
         let candidates = [
             from_env.map(|path| Self::load_from_path(&path)),

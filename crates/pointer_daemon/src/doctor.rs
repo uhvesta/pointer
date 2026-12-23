@@ -365,15 +365,16 @@ fn tcp_probe_url(url: &str) -> (bool, String) {
 }
 
 fn command_exists(program: &str) -> bool {
-    if program.contains('/') {
+    if Path::new(program).components().count() > 1 {
         return Path::new(program).exists();
     }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
+        // Windows leaves the ending out when it is asked for a program.
+        let with_ending = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+        if dir.join(program).is_file() || dir.join(with_ending).is_file() {
             return true;
         }
     }

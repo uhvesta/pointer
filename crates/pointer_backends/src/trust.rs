@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::config::{BackendSpec, PointerConfig};
+use crate::config::{BackendSpec, PointerConfig, user_folder};
 
 pub const PROJECT_CONFIG: &str = ".pointer.json";
 
@@ -103,7 +103,7 @@ fn shown(text: &str) -> String {
 }
 
 fn store() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/pointer/trusted.json"))
+    Some(user_folder()?.join("trusted.json"))
 }
 
 fn remembered(store: &Path) -> BTreeMap<String, String> {
