@@ -11,7 +11,7 @@ It ships as a standalone Rust workspace containing `pointer_core`, pluggable res
 ## Key Capabilities
 
 - **Incremental Diff, Rename Detection & Refactor Signals** (`crates/pointer_core/src/history.rs`): Coalesces overlapping keystroke edits into cohesive line-numbered NES diff hunks across files, detects identifier renames, filters primitive types, and surfaces explicit refactoring intent in prompts.
-- **Cross-File Intent, Git Diff, Yank Signals & Incremental Workspace Index** (`crates/pointer_core/src/context.rs`, `workspace_index.rs`): Combines multi-file edit trajectories, enclosing-declaration caller discovery (both same-file distant call sites and unopened workspace files), compact outlines of unopened imported modules, the declarations of what the code near the cursor uses, suggestions you turned down and text you just deleted, uncommitted `git diff` session seeding, $O(k)$ incremental re-indexing on `pointer/didSave`, recent yank/clipboard intent (`pointer/didYank` / `TextYankPost`), passive viewport snapshots, scope-aware editable windows, and LSP/compiler diagnostics.
+- **Cross-File Intent, Git Diff, Yank Signals & Incremental Workspace Index** (`crates/pointer_core/src/context.rs`, `workspace_index.rs`): Combines multi-file edit trajectories, enclosing-declaration caller discovery (both same-file distant call sites and unopened workspace files), compact outlines of unopened imported modules, the declarations of what the code near the cursor uses, also from the editor's language server, the branch name, suggestions you turned down and text you just deleted, uncommitted `git diff` session seeding, $O(k)$ incremental re-indexing on `pointer/didSave`, recent yank/clipboard intent (`pointer/didYank` / `TextYankPost`), passive viewport snapshots, scope-aware editable windows, and LSP/compiler diagnostics.
 - **Block-Quantized KV-Cache Layout** (`crates/pointer_core/src/context.rs`, `prompt.rs`): Uses 16-line block-quantized editable windows, 32-line quantized prefixes, and strict stable→volatile prompt ordering (with `\n### Session Signals\n` cache splitting for Anthropic ephemeral prompt caching), sustaining `>75%` KV-cache prefix reuse across consecutive edits.
 - **Production Guardrails & Balanced Parsing** (`crates/pointer_core/src/prompt.rs`, `engine.rs`): Brace-balanced string-aware JSON extraction (immune to trailing prose with `{}`), closing-delimiter suffix deduplication (`strip_overlapping_suffix` preventing `foo(x))`), hallucinated truncation guard on automatic edits, and jump target URI/line clamping against known workspace files.
 - **Multi-Hunk LCS Diff, Post-Hoc Rebasing & Auto-Prefetch** (`crates/pointer_core/src/speculative.rs`, `engine.rs`): Produces disjoint minimal hunks, supports word/line partial acceptance (`<M-Right>` / `<M-Down>`), rebases in-flight single- and multi-line insertions while typing at 120+ WPM (suppressing stale incompatible replacements), advances cached insertions in 0 ms when typing ahead, and prefetches `next_jump` targets (including unopened disk files) for instant `Tab → Tab → Tab` chains.
@@ -57,7 +57,7 @@ Then click **Pointer** in the status bar and choose a model. Pointer asks for an
 | `Tab` | Take the suggestion, or go to the next place that needs a change |
 | `Alt+→`, `Alt+↓` | Take only the next word or line |
 | `Esc` | Turn the suggestion down |
-| `Alt+\` | Ask for a suggestion |
+| `Alt+\` | Ask for a suggestion, or for a different one |
 
 The status bar item is also where you change or test the model, and turn Pointer off everywhere or for one language.
 
@@ -82,7 +82,7 @@ Then add `editors/nvim`, for example with `lazy.nvim`:
 
 It finds the `pointerd` in the same checkout, or else on your `PATH`. Set the API key in the shell that starts Neovim. Then run `:checkhealth pointer`: it tries the model and says what is missing.
 
-The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
+The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one, or for a different one. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
 
 ### Choose a model
 
@@ -95,7 +95,7 @@ The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down
 
 If suggestions don't come, `pointerd --test` tries the model and says why in plain words. `pointerd --doctor` checks every model in your config.
 
-Files that tend to hold secrets, such as `.env` and `*.pem`, are never sent. `pointer.disabledFiles` in VS Code and `disabled_files` in Neovim hold the list.
+Files that tend to hold secrets, such as `.env` and `*.pem`, are never sent, and neither is unopened code of yours that `.gitignore` leaves out. Of libraries, only the declarations of what you use are. `pointer.disabledFiles` in VS Code and `disabled_files` in Neovim hold the list.
 
 ### Your own config
 

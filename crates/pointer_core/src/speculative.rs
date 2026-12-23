@@ -371,6 +371,11 @@ impl SpeculativeCache {
         self.shown = prediction.map(|prediction| (prediction, text));
     }
 
+    /// Take whatever is on screen off it.
+    pub fn take_shown(&mut self) -> Option<(Prediction, Arc<Vec<String>>)> {
+        self.shown.take()
+    }
+
     /// Take the prediction with `id` off screen, if it is the one there.
     pub fn hide(&mut self, id: &str) {
         self.shown.take_if(|(prediction, _)| prediction.id == id);

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -207,12 +208,28 @@ impl Resolution {
     }
 }
 
+/// Code that the user copied.
+#[derive(Clone, Debug)]
+struct Yank {
+    uri: DocumentUri,
+    text: String,
+    at: Instant,
+    edits_since: usize,
+}
+
+impl Yank {
+    /// Finding the place to use it can take many moves of the cursor, so those don't count.
+    fn is_fresh(&self) -> bool {
+        self.edits_since <= 40 && self.at.elapsed() < Duration::from_secs(10 * 60)
+    }
+}
+
 /// Maintains live open documents, passive viewport history, yank memory, git diff, and on-disk `WorkspaceIndex`.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceContext {
     documents: HashMap<DocumentUri, DocumentState>,
     recent_viewports: VecDeque<ViewportSnapshot>,
-    recent_yank: Option<(DocumentUri, String, u64)>,
+    recent_yank: Option<Yank>,
     git: GitState,
     /// By document and name.
     resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
@@ -297,6 +314,9 @@ impl WorkspaceContext {
         history: &mut EditHistory,
     ) {
         self.touch_clock += 1;
+        if let Some(yank) = &mut self.recent_yank {
+            yank.edits_since += 1;
+        }
         let new_lines = split_lines(text);
         if let Some(doc) = self.documents.get_mut(uri) {
             history.record_edit(uri, &doc.lines, &new_lines);
@@ -361,13 +381,13 @@ impl WorkspaceContext {
     /// Record recently yanked/copied code for cross-file intent inference.
     pub fn record_yank(&mut self, uri: &str, text: &str) {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        // Neovim also reports each deleted character.
+        if trimmed.chars().count() < 3 {
             return;
         }
-        self.touch_clock += 1;
         let truncated_lines: String = trimmed.lines().take(30).collect::<Vec<_>>().join("\n");
         let truncated: String = truncated_lines.chars().take(1_500).collect();
-        self.recent_yank = Some((uri.to_owned(), truncated, self.touch_clock));
+        self.recent_yank = Some(Yank { uri: uri.to_owned(), text: truncated, at: Instant::now(), edits_since: 0 });
     }
 
     /// Names around `cursor` that the project's own files don't explain, to ask the language server
@@ -533,7 +553,12 @@ impl WorkspaceContext {
         let definitions = self.definitions_near(doc, clamped_cursor, visible, &cross_file_snippets, &imports);
 
         let mut diagnostics = Vec::new();
-        for d in &doc.diagnostics {
+        // There is room for a few only, so take those closest to the cursor.
+        let mut in_this_file: Vec<&Diagnostic> = doc.diagnostics.iter().collect();
+        in_this_file.sort_by_key(|d| {
+            (d.severity != DiagnosticSeverity::Error, d.range.start.line.abs_diff(clamped_cursor.line))
+        });
+        for d in in_this_file.into_iter().take(10) {
             diagnostics.push((doc.uri.clone(), d.clone()));
         }
         let mut other_uris: Vec<&String> = self.documents.keys().filter(|u| u.as_str() != uri).collect();
@@ -549,13 +574,8 @@ impl WorkspaceContext {
         }
         diagnostics.truncate(16);
 
-        let recent_yank = self.recent_yank.as_ref().and_then(|(src, text, touched)| {
-            if touched + 20 >= self.touch_clock {
-                Some((src.clone(), text.clone()))
-            } else {
-                None
-            }
-        });
+        let recent_yank = self.recent_yank.as_ref().filter(|yank| yank.is_fresh());
+        let recent_yank = recent_yank.map(|yank| (yank.uri.clone(), yank.text.clone()));
 
         Some(PredictionContext {
             uri: doc.uri.clone(),
@@ -1558,6 +1578,28 @@ mod tests {
         let mut errors = [error(1), error(3)];
         move_diagnostics(&mut errors, &lines("a\nb\nc\nd"), &lines("a\nd"));
         assert_eq!(errors.map(|e| e.range.start.line), [1, 1]);
+    }
+
+    #[test]
+    fn copied_code_is_remembered_while_the_user_looks_for_the_place_to_use_it() {
+        let mut workspace = WorkspaceContext::default();
+        let mut history = EditHistory::default();
+        workspace.open_document("a.rs".into(), "rust".into(), "a", 1);
+        workspace.record_yank("b.rs", "let rate = fetch();");
+        workspace.record_yank("b.rs", "x");
+        let yank = |workspace: &WorkspaceContext| {
+            let config = ContextConfig::default();
+            let at = Position::default();
+            workspace.build_context("a.rs", at, TriggerKind::Automatic, &EditHistory::default(), &config).unwrap().recent_yank
+        };
+        for line in 0..200 {
+            workspace.update_cursor("a.rs", Position::new(line, 0));
+        }
+        assert_eq!(yank(&workspace), Some(("b.rs".into(), "let rate = fetch();".into())));
+        for version in 2..50 {
+            workspace.update_document("a.rs", &"a".repeat(version as usize), version, &mut history);
+        }
+        assert_eq!(yank(&workspace), None);
     }
 
     #[test]
