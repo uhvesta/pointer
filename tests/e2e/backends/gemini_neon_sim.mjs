@@ -12,6 +12,7 @@
  *   GET  /metrics  -> { requests, speculative_drafts, avg_kv_prefix_ratio, ... }
  */
 
+import { pathToFileURL } from "node:url";
 import http from "node:http";
 
 const PORT = Number(process.env.POINTER_NEON_PORT ?? 0);
@@ -217,7 +218,7 @@ export function startGeminiNeonServer(port = PORT) {
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { port } = await startGeminiNeonServer(PORT);
   console.log(JSON.stringify({ ready: true, port }));
 }
