@@ -463,6 +463,7 @@ export function createPointerExtension(vscode) {
     client.start();
     const init = await client.request("pointer/initialize", {
       workspace_root: root,
+      ignored_files: settings.disabledFiles,
       config_path: settings.configPath,
       calibrator_path: settings.calibratorPath,
       backend: settings.backend,
@@ -473,6 +474,12 @@ export function createPointerExtension(vscode) {
     for (const document of vscode.workspace.textDocuments) openDocument(document);
     if (init.untrusted_config) void offerProjectConfig(init.untrusted_config);
     else void checkModel();
+  }
+
+  async function restart() {
+    clearShown();
+    await client.stop();
+    await connect();
   }
 
   /** Before the first suggestion fails, see whether there is a model at all. */
@@ -502,8 +509,7 @@ export function createPointerExtension(vscode) {
     await vscode.workspace.getConfiguration("pointer").update("backend", backend, true);
     settings.backend = backend;
     // The daemon reads its keys when it starts.
-    await client.stop();
-    await connect();
+    await restart();
     return tryModel();
   }
 
@@ -707,7 +713,12 @@ export function createPointerExtension(vscode) {
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("pointer")) return;
+        const { disabledFiles } = settings;
         readSettings();
+        if (String(disabledFiles) !== String(settings.disabledFiles) && client.running) {
+          // So that the daemon forgets what it has read of them.
+          void restart().catch((err) => setProblem(err.message));
+        }
         if (!settings.enabled) clearShown();
         renderStatus();
       }),

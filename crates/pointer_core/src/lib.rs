@@ -6,6 +6,7 @@ pub mod context;
 pub mod engine;
 pub mod history;
 pub mod noise;
+pub mod project;
 pub mod prompt;
 pub mod rebase;
 pub mod spans;
@@ -20,6 +21,7 @@ pub use engine::{
     PredictionBackend, PreparedPrediction, TrajectoryRecord, TuningPatch,
 };
 pub use history::{EditHistory, EditHistoryConfig, EditHunk};
+pub use project::{FileChange, GitState, ProjectFiles, SECRET_FILES};
 pub use prompt::{compile_prompt, parse_completion, parse_reply, strip_overlapping_suffix};
 pub use speculative::{
     PartialAcceptGranularity, SpeculativeCache, compute_region_edits, split_partial_accept,

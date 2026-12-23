@@ -493,6 +493,7 @@ function M.setup(opts)
   rpc.start(M.daemon_command(), function()
     rpc.request("pointer/initialize", {
       workspace_root = vim.fn.getcwd(),
+      ignored_files = config.disabled_files,
       config_path = config.config_path,
       calibrator_path = config.calibrator_path,
       backend = config.backend,

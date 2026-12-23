@@ -97,7 +97,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let state = DaemonState { has_chosen_config, ..DaemonState::from_config(&cfg)? };
+    let mut state = DaemonState::from_config(&cfg)?;
+    state.has_chosen_config = has_chosen_config;
     let state = Arc::new(Mutex::new(state));
 
     if let Some(sock) = socket_path {

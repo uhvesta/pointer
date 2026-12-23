@@ -363,9 +363,10 @@ fn line_comment(language: &str) -> &'static str {
 }
 
 fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
-    if let Some(diff) = &ctx.git_diff_context
-        && !diff.is_empty()
-    {
+    if let Some(branch) = &ctx.git.branch {
+        out.push_str(&format!("### Git Branch: {branch}\n"));
+    }
+    if let Some(diff) = &ctx.git.diff {
         out.push_str("### Uncommitted Git Diff (Workspace)\n```diff\n");
         out.push_str(diff);
         if !diff.ends_with('\n') {

@@ -306,12 +306,14 @@ impl PointerEngine {
         self.workspace.index_workspace(root);
     }
 
-    pub fn did_save(&mut self, uri: &str) {
-        self.workspace.did_save(uri);
+    /// The open files and the project's files.
+    pub fn workspace_mut(&mut self) -> &mut WorkspaceContext {
+        &mut self.workspace
     }
 
-    pub fn set_git_diff_context(&mut self, diff: Option<String>) {
-        self.workspace.set_git_diff_context(diff);
+    /// How many edits the user has made.
+    pub fn edit_count(&self) -> u64 {
+        self.request_epoch
     }
 
     pub fn record_cancelled(&mut self) {

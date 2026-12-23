@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pointer_backends::{
     BackendSpec, CopilotSdkConfig, OpenAiCompatConfig, PointerConfig,
@@ -921,7 +921,7 @@ fn ux_e2e_fallback_circuit_breaker_and_router_backend() {
 
 #[test]
 fn ux_e2e_git_diff_and_imported_outline_context() {
-    use pointer_core::{ContextConfig, EditHistory, WorkspaceContext};
+    use pointer_core::{ContextConfig, EditHistory, GitState, WorkspaceContext};
 
     let tmp = std::env::temp_dir().join(format!("pointer-e2e-ctx-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -934,7 +934,10 @@ fn ux_e2e_git_diff_and_imported_outline_context() {
 
     let mut ws = WorkspaceContext::default();
     ws.index_workspace(&tmp);
-    ws.set_git_diff_context(Some("diff --git a/src/auth.rs b/src/auth.rs\n+pub const MAX_TTL: u64 = 3600;\n".into()));
+    ws.set_git_state(GitState {
+        branch: Some("limit-session-length".into()),
+        diff: Some("diff --git a/src/auth.rs b/src/auth.rs\n+pub const MAX_TTL: u64 = 3600;\n".into()),
+    });
     ws.open_document(
         "src/handler.rs".into(),
         "rust".into(),
@@ -948,6 +951,7 @@ fn ux_e2e_git_diff_and_imported_outline_context() {
     let compiled = pointer_core::compile_prompt(&ctx, PromptFormat::StructuredJson);
     assert!(compiled.prompt.contains("### Uncommitted Git Diff (Workspace)"));
     assert!(compiled.prompt.contains("MAX_TTL"));
+    assert!(compiled.prompt.contains("limit-session-length"));
     assert!(compiled.prompt.contains("verify_session"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1046,4 +1050,39 @@ fn ux_e2e_trying_a_model_says_what_is_wrong_in_plain_words() {
     let (ok, _, wrong) = test("gemini-neon");
     assert!(!ok && wrong.contains("isn't running"), "{wrong}");
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn ux_e2e_the_project_on_disk_stays_current_and_its_secrets_stay_out() {
+    let root = std::env::temp_dir().join(format!("pointer-e2e-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    write("prices.ts", "export function priceOf(item: Item): number {\n  return item.price;\n}\n");
+    write("credentials.ts", "export const MASTER_KEY = 'hunter2';\n");
+    write("private.ts", "export const HOME = 'Spruce St';\n");
+
+    let config = PointerConfig { active_backend: "mock".into(), ..PointerConfig::default() };
+    let state = Arc::new(Mutex::new(DaemonState::from_config(&config).unwrap()));
+    let init = json!({ "workspace_root": root, "backend": "mock", "ignored_files": ["credentials*", "private.*"] });
+    assert_eq!(rpc(&state, "pointer/initialize", init)["indexed_files"], 1);
+
+    let text = "import { priceOf } from './prices';\nimport { MASTER_KEY } from './credentials';\nimport { HOME } from './private';\nconst key = MASTER_KEY + HOME;\nconst p = priceOf(";
+    rpc(&state, "pointer/didOpen", json!({ "uri": "shop.ts", "language_id": "typescript", "text": text, "version": 1 }));
+    let prompt = || {
+        let guard = state.lock().unwrap();
+        guard.engine.prepare_prediction("shop.ts", Position::new(4, 18), TriggerKind::Automatic).unwrap().prompt.prompt
+    };
+    assert!(prompt().contains("priceOf(item: Item)"));
+    assert!(!prompt().contains("hunter2") && !prompt().contains("Spruce"));
+
+    // As after a pull: nothing in the editor changed.
+    write("prices.ts", "export function priceOf(item: Item, currency: Currency): number {\n  return item.price;\n}\n");
+    rpc(&state, "pointer/didSave", json!({ "uri": "shop.ts" }));
+    let started = Instant::now();
+    while !prompt().contains("currency: Currency") {
+        assert!(started.elapsed() < Duration::from_secs(5), "{}", prompt());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

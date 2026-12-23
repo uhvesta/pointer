@@ -13,13 +13,18 @@ use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_core::{
     Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position, Prediction,
-    TriggerKind, TuningPatch,
+    SECRET_FILES, TriggerKind, TuningPatch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dispatch::{Dispatcher, Event, Request};
 use crate::doctor::{explain, run_doctor, test_backend};
+use crate::watch::{Watch, watch};
+
+/// A small project is ready for the first suggestion if we wait for it. A large one is read while
+/// the user gets going.
+const WAIT_FOR_PROJECT: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -93,6 +98,7 @@ pub struct DaemonState {
     pub has_chosen_config: bool,
     /// The open project's own settings, while the user has not agreed to them.
     pub untrusted: Option<ProjectConfig>,
+    watch: Option<Watch>,
     pub shutdown: bool,
 }
 
@@ -108,6 +114,7 @@ impl DaemonState {
             feedback_since_save: 0,
             has_chosen_config: false,
             untrusted: None,
+            watch: None,
             shutdown: false,
         })
     }
@@ -373,6 +380,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
     let mut guard = state.lock().expect("daemon mutex");
     match method {
         "pointer/initialize" => {
+            let mut is_read = None;
             if let Some(config_path) = params["config_path"].as_str() {
                 guard.use_config(PointerConfig::load_from_path(Path::new(config_path))?)?;
             } else if let Some(root) = params["workspace_root"].as_str().filter(|_| !guard.has_chosen_config) {
@@ -383,7 +391,12 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 }
             }
             if let Some(root) = params["workspace_root"].as_str() {
-                guard.engine.index_workspace(Path::new(root));
+                let ignored = serde_json::from_value(params["ignored_files"].clone());
+                let ignored = ignored.unwrap_or_else(|_| SECRET_FILES.map(str::to_owned).into());
+                guard.engine.workspace_mut().start_project(Path::new(root));
+                let (watch, receiver) = watch(state, PathBuf::from(root), ignored);
+                guard.watch = Some(watch);
+                is_read = Some(receiver);
             }
             if let Some(cal_path) = params["calibrator_path"].as_str() {
                 let path = PathBuf::from(cal_path);
@@ -394,6 +407,11 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 && guard.untrusted.is_none()
             {
                 return Err(error);
+            }
+            if let Some(is_read) = is_read {
+                drop(guard);
+                let _ = is_read.recv_timeout(WAIT_FOR_PROJECT);
+                guard = state.lock().expect("daemon mutex");
             }
             Ok(guard.summary())
         }
@@ -429,8 +447,9 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             Ok(json!({ "ok": true }))
         }
         "pointer/didSave" => {
-            let uri = req_str(&params, "uri")?;
-            guard.engine.did_save(&uri);
+            if let Some(watch) = &guard.watch {
+                watch.look_now();
+            }
             Ok(json!({ "ok": true, "indexed_files": guard.engine.status().indexed_files }))
         }
         "pointer/telemetry" => Ok(serde_json::to_value(guard.engine.telemetry())?),

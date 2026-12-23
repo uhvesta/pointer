@@ -18,13 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::breakage::{Breakage, find_breakages};
 use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
 use crate::noise::LastEdit;
+use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::workspace_index::WorkspaceIndex;
-
-/// Files whose text should not leave the computer. The editors have the same list as a setting.
-const SECRET_FILES: [&str; 9] =
-    [".env*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials*"];
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -181,8 +178,7 @@ pub struct PredictionContext {
     pub refactor_signals: String,
     /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
     pub recent_yank: Option<(DocumentUri, String)>,
-    /// Compact uncommitted `git diff --unified=2` snapshot refreshed on workspace index / save.
-    pub git_diff_context: Option<String>,
+    pub git: GitState,
 }
 
 /// Maintains live open documents, passive viewport history, yank memory, git diff, and on-disk `WorkspaceIndex`.
@@ -191,68 +187,44 @@ pub struct WorkspaceContext {
     documents: HashMap<DocumentUri, DocumentState>,
     recent_viewports: VecDeque<ViewportSnapshot>,
     recent_yank: Option<(DocumentUri, String, u64)>,
-    git_diff_context: Option<String>,
+    git: GitState,
     index: WorkspaceIndex,
     touch_clock: u64,
 }
 
 impl WorkspaceContext {
-    /// Scan a workspace root on disk so unopened callers and types are available for cross-file intent.
+    /// Read the whole project at once. The daemon does the same in the background, in parts.
     pub fn index_workspace(&mut self, root: &Path) {
-        self.index.index_directory(root);
-        // What is open may be newer than what is on disk.
+        let mut files = ProjectFiles::new(root, SECRET_FILES.map(str::to_owned).into());
+        self.start_project(root);
+        self.apply_changes(files.changes());
+        self.git = files.git_state();
+    }
+
+    /// Forget the files of the project before, and wait for those of the one at `root`.
+    pub fn start_project(&mut self, root: &Path) {
+        self.index.clear(root);
         for (uri, document) in &self.documents {
             self.index.index_file_content(uri.clone(), &document.text());
         }
-        self.refresh_git_diff();
     }
 
-    pub fn set_git_diff_context(&mut self, diff: Option<String>) {
-        self.git_diff_context = diff.and_then(|d| {
-            let trimmed = d.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(truncate_at_line_boundary(trimmed, 1_500))
+    /// Take in what is different on disk.
+    pub fn apply_changes(&mut self, changes: Vec<FileChange>) {
+        for FileChange { uri, text } in changes {
+            // What is open may be newer than what is on disk.
+            if self.documents.contains_key(&uri) {
+                continue;
             }
-        });
-    }
-
-    /// Capture a compact `git diff --unified=2` from the workspace root if it is a git repo.
-    pub fn refresh_git_diff(&mut self) {
-        let Some(root) = self.index.root() else {
-            self.git_diff_context = None;
-            return;
-        };
-        // This runs in whatever project is open, so follow none of its settings that run programs,
-        // and leave out files that tend to hold secrets.
-        let output = std::process::Command::new("git")
-            .args(["-c", "core.fsmonitor=false", "-C", &root.to_string_lossy()])
-            .args(["diff", "--unified=2", "--no-color", "--no-ext-diff", "--no-textconv", "--", "."])
-            .args(SECRET_FILES.map(|pattern| format!(":(exclude,icase,glob)**/{pattern}")))
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                self.set_git_diff_context(Some(text.into_owned()));
-            }
-            _ => {
-                self.git_diff_context = None;
+            match text {
+                Some(text) => self.index.index_file_content(uri, &text),
+                None => self.index.remove_file(&uri),
             }
         }
     }
 
-    /// Refresh the on-disk index and git diff context when a file is saved.
-    pub fn did_save(&mut self, uri: &str) {
-        if let Some(doc) = self.documents.get(uri) {
-            self.index.index_file_content(uri.to_owned(), &doc.lines.join("\n"));
-        } else if let Some(root) = self.index.root() {
-            let path = root.join(uri);
-            if let Ok(text) = std::fs::read_to_string(path) {
-                self.index.index_file_content(uri.to_owned(), &text);
-            }
-        }
-        self.refresh_git_diff();
+    pub fn set_git_state(&mut self, git: GitState) {
+        self.git = git;
     }
 
     pub fn has_file(&self, uri: &str) -> bool {
@@ -279,6 +251,13 @@ impl WorkspaceContext {
 
     pub fn close_document(&mut self, uri: &str) {
         self.documents.remove(uri);
+        // Without what was never saved.
+        if let Some(root) = self.index.root() {
+            match read_source(root, uri) {
+                Some(text) => self.index.index_file_content(uri.to_owned(), &text),
+                None => self.index.remove_file(uri),
+            }
+        }
     }
 
     pub fn update_document(
@@ -531,7 +510,7 @@ impl WorkspaceContext {
             changed_symbols,
             refactor_signals: history.format_refactor_signals(config.history_hunks),
             recent_yank,
-            git_diff_context: self.git_diff_context.clone(),
+            git: self.git.clone(),
         })
     }
 
@@ -872,7 +851,7 @@ impl WorkspaceContext {
     }
 }
 
-fn truncate_at_line_boundary(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_at_line_boundary(text: &str, max_chars: usize) -> String {
     if text.len() <= max_chars {
         return text.to_owned();
     }
@@ -1394,7 +1373,7 @@ mod tests {
         write("secret = 2\n");
         let mut workspace = WorkspaceContext::default();
         workspace.index_workspace(&root);
-        let diff = workspace.git_diff_context.unwrap();
+        let diff = workspace.git.diff.unwrap();
         assert!(diff.contains("app/main.py") && !diff.contains(".env"), "{diff}");
         std::fs::remove_dir_all(&root).unwrap();
     }
