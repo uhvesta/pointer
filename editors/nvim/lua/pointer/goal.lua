@@ -1,5 +1,6 @@
 -- What the user says they are working on, which every suggestion goes by. The daemon keeps it.
 local rpc = require("pointer.rpc")
+local project = require("pointer.project")
 
 local M = {}
 
@@ -38,15 +39,18 @@ function M.set(new, cb)
 end
 
 local function buffer(cb)
-  local bufnr = vim.fn.bufnr(NAME)
-  if bufnr ~= -1 then return bufnr end
+  local bufnr, name = project.buffer(NAME)
+  if bufnr then return bufnr end
   bufnr = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(bufnr, NAME)
+  vim.api.nvim_buf_set_name(bufnr, name)
   vim.bo[bufnr].buftype = "acwrite"
   vim.bo[bufnr].bufhidden = "wipe"
+  -- They may have gone on in another project by the time that they write it.
+  local root = project.root
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     buffer = bufnr,
     callback = function()
+      project.enter(root)
       local new = M.draft()
       vim.bo[bufnr].modified = false
       M.set(new, cb)
@@ -57,15 +61,15 @@ end
 
 -- The goal as it reads in its window, in use or not.
 function M.draft()
-  local bufnr = vim.fn.bufnr(NAME)
-  if bufnr == -1 then return text or "" end
+  local bufnr = project.buffer(NAME)
+  if not bufnr then return text or "" end
   return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
 end
 
 -- Put `new` in the window, where it waits to be written.
 function M.show_draft(new)
-  local bufnr = vim.fn.bufnr(NAME)
-  if bufnr == -1 then return end
+  local bufnr = project.buffer(NAME)
+  if not bufnr then return end
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, vim.split(new, "\n", { plain = true }))
   vim.bo[bufnr].modified = new ~= (text or "")
 end

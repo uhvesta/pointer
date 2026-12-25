@@ -4,6 +4,7 @@
 //! without holding the `DaemonState` mutex (see `dispatch`), so `didChange`, `didMoveCursor`,
 //! `status`, `partialAccept`, `feedback`, and predictions the cache can answer never wait for one.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -98,6 +99,8 @@ pub struct DaemonState {
     pub feedback_since_save: usize,
     /// The user named a config themselves, so a project's own has no say.
     pub has_chosen_config: bool,
+    /// The user's own config, while a project's is in use.
+    set_aside: Option<PointerConfig>,
     /// The open project's own settings, while the user has not agreed to them.
     pub untrusted: Option<ProjectConfig>,
     watch: Option<Watch>,
@@ -108,6 +111,8 @@ pub struct DaemonState {
     goals: Option<Goals>,
     /// How they came to it.
     chat: Chat,
+    /// The talks about other projects, to go on with when they turn back to one.
+    other_chats: HashMap<PathBuf, Chat>,
     pub shutdown: bool,
 }
 
@@ -122,12 +127,14 @@ impl DaemonState {
             calibrator_path: None,
             feedback_since_save: 0,
             has_chosen_config: false,
+            set_aside: None,
             untrusted: None,
             watch: None,
             root: None,
             ignored: SECRET_FILES.map(str::to_owned).into(),
             goals: None,
             chat: Chat::default(),
+            other_chats: HashMap::new(),
             shutdown: false,
         })
     }
@@ -137,6 +144,55 @@ impl DaemonState {
         self.engine.set_backend(self.registry.active());
         self.config = config;
         Ok(())
+    }
+
+    /// Go by the settings of the project at `root` if the user has agreed to them, and otherwise by
+    /// their own. Returns whether the backends are others than before.
+    fn use_config_of(&mut self, root: &Path) -> Result<bool> {
+        self.untrusted = None;
+        if self.has_chosen_config {
+            return Ok(false);
+        }
+        let project = ProjectConfig::read(root);
+        if let Ok(Some(project)) = &project
+            && project.is_trusted()
+        {
+            self.use_project_config(project.config.clone())?;
+            return Ok(true);
+        }
+        let own = self.set_aside.take();
+        let is_changed = own.is_some();
+        if let Some(own) = own {
+            self.use_config(own)?;
+        }
+        self.untrusted = project?;
+        Ok(is_changed)
+    }
+
+    fn use_project_config(&mut self, config: PointerConfig) -> Result<()> {
+        let before = self.config.clone();
+        self.use_config(config)?;
+        self.set_aside.get_or_insert(before);
+        Ok(())
+    }
+
+    /// Turn to the project at `root`, whose files are read in the background. The receiver gets a
+    /// message once that is done.
+    fn open_project(state: &Arc<Mutex<Self>>, guard: &mut Self, root: &Path) -> mpsc::Receiver<()> {
+        let before = guard.root.replace(root.to_path_buf());
+        let chat = guard.other_chats.remove(root).unwrap_or_default();
+        let chat = std::mem::replace(&mut guard.chat, chat);
+        if let Some(before) = before {
+            guard.other_chats.insert(before, chat);
+        }
+        guard.engine.start_project(root);
+        guard.engine.workspace_mut().set_ignored(guard.ignored.clone());
+        let goals = Goals::of(root, Head::of(root));
+        guard.engine.set_goal(goals.text().as_deref());
+        guard.goals = Some(goals);
+        let (watch, is_read) = watch(state, root.to_path_buf(), guard.ignored.clone());
+        guard.watch = Some(watch);
+        is_read
     }
 
     /// Switch to the backend that the editor's settings name, if they name one.
@@ -393,17 +449,17 @@ fn talk(state: &Arc<Mutex<DaemonState>>, params: &Value) -> Result<Value> {
     const MOST_NOTES_CHARS: usize = 3_000;
     let said = req_str(params, "text")?;
     let goal = params["goal"].as_str().unwrap_or_default();
-    let (prompt, backend, round) = {
+    let (prompt, backend, round, root) = {
         let guard = state.lock().expect("daemon mutex");
         let notes = guard.root.as_ref().map(|root| read_notes(root, &guard.ignored, MOST_NOTES_CHARS));
         let project = guard.engine.workspace().overview(MOST_PROJECT_CHARS);
         let prompt = guard.chat.prompt(&said, goal, &project, &notes.unwrap_or_default());
-        (prompt, guard.chat_backend(params["backend"].as_str())?, guard.chat.round())
+        (prompt, guard.chat_backend(params["backend"].as_str())?, guard.chat.round(), guard.root.clone())
     };
     let answer = read_answer(&backend.complete(&prompt)?.text);
     anyhow::ensure!(!answer.text.is_empty() || answer.goal.is_some(), "the model gave an empty answer");
     let mut guard = state.lock().expect("daemon mutex");
-    if guard.chat.round() == round {
+    if guard.chat.round() == round && guard.root == root {
         guard.chat.add(&said, &answer);
     }
     Ok(json!({ "text": answer.text, "goal": answer.goal, "backend": backend.name() }))
@@ -457,28 +513,15 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             let mut is_read = None;
             if let Some(config_path) = params["config_path"].as_str() {
                 guard.use_config(PointerConfig::load_from_path(Path::new(config_path))?)?;
-            } else if let Some(root) = params["workspace_root"].as_str().filter(|_| !guard.has_chosen_config) {
-                guard.untrusted = None;
-                match ProjectConfig::read(Path::new(root))? {
-                    Some(project) if project.is_trusted() => guard.use_config(project.config)?,
-                    project => guard.untrusted = project,
-                }
+                guard.has_chosen_config = true;
+            } else if let Some(root) = params["workspace_root"].as_str() {
+                guard.use_config_of(Path::new(root))?;
             }
             if let Some(root) = params["workspace_root"].as_str() {
                 if let Ok(ignored) = serde_json::from_value(params["ignored_files"].clone()) {
                     guard.ignored = ignored;
                 }
-                guard.root = Some(PathBuf::from(root));
-                let goals = Goals::of(Path::new(root), Head::of(Path::new(root)));
-                guard.engine.set_goal(goals.text().as_deref());
-                guard.goals = Some(goals);
-                guard.chat.start_over();
-                let ignored = guard.ignored.clone();
-                guard.engine.workspace_mut().start_project(Path::new(root));
-                guard.engine.workspace_mut().set_ignored(ignored);
-                let (watch, receiver) = watch(state, PathBuf::from(root), guard.ignored.clone());
-                guard.watch = Some(watch);
-                is_read = Some(receiver);
+                is_read = Some(DaemonState::open_project(state, &mut guard, Path::new(root)));
             }
             if let Some(cal_path) = params["calibrator_path"].as_str() {
                 let path = PathBuf::from(cal_path);
@@ -497,11 +540,25 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             }
             Ok(guard.summary())
         }
+        // The user went on in another project. From here on, files go by the names that they have there.
+        "pointer/changeProject" => {
+            let root = req_str(&params, "workspace_root")?;
+            DaemonState::open_project(state, &mut guard, Path::new(&root));
+            if guard.use_config_of(Path::new(&root))? {
+                guard.use_backend_in(&params)?;
+            }
+            Ok(guard.summary())
+        }
         "pointer/trustConfig" => {
             // Exactly what the user was asked about, even if the file has changed since.
             let project = guard.untrusted.take().ok_or_else(|| anyhow::anyhow!("there is nothing to agree to"))?;
+            // They may have gone on in another project since, with settings that they haven't seen.
+            if params["path"].as_str().is_some_and(|path| Path::new(path) != project.path) {
+                guard.untrusted = Some(project);
+                anyhow::bail!("that was about another project. Its settings come up again when you open it");
+            }
             project.trust()?;
-            guard.use_config(project.config)?;
+            guard.use_project_config(project.config)?;
             guard.use_backend_in(&params)?;
             Ok(guard.summary())
         }

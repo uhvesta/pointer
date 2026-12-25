@@ -5,44 +5,53 @@ import { randomBytes } from "node:crypto";
  * be changed by hand. Suggestions go by it only once the user presses the button for that.
  *
  * `request` asks the daemon, `model` tells which one answers as `{ backend, label }`, `chooseModel`
- * lets the user pick another, and `use` makes a goal the one in use.
+ * lets the user pick another, and `use` makes a goal the one in use. The panel is about the project
+ * that `project` names.
  */
-export function createGoalChat(vscode, { request, model, chooseModel, goalNow, use }) {
+export function createGoalChat(vscode, { request, model, chooseModel, goalNow, use, project = () => "" }) {
   let panel = null;
-  /** `{ who, text }`, for drawing it again after the panel was closed. */
-  let talk = [];
-  /** The goal as it reads in the panel. */
-  let draft = "";
+  /**
+   * By project: `said` holds `{ who, text }`, for drawing it again after the panel was closed, and
+   * `draft` the goal as it reads in the panel.
+   */
+  const talks = new Map();
+  function here() {
+    if (!talks.has(project())) talks.set(project(), { said: [], draft: goalNow() });
+    return talks.get(project());
+  }
 
   const post = (message) => panel?.webview.postMessage(message);
 
   async function draw() {
     const { label } = await model().catch(() => ({}));
-    post({ type: "draw", talk, goal: draft, inUse: goalNow(), model: label ?? null });
+    const { said, draft } = here();
+    post({ type: "draw", talk: said, goal: draft, inUse: goalNow(), model: label ?? null });
   }
 
   async function say({ text, goal }) {
-    draft = goal;
-    talk.push({ who: "you", text });
+    const talk = here();
+    const isHere = () => here() === talk;
+    talk.draft = goal;
+    talk.said.push({ who: "you", text });
     const { backend } = await model().catch(() => ({}));
     try {
       const answer = await request("pointer/chat", { text, goal, backend });
-      talk.push({ who: "pointer", text: answer.text });
-      draft = answer.goal ?? draft;
-      post({ type: "answer", text: answer.text, goal: answer.goal ?? null });
+      talk.said.push({ who: "pointer", text: answer.text });
+      talk.draft = answer.goal ?? talk.draft;
+      if (isHere()) post({ type: "answer", text: answer.text, goal: answer.goal ?? null });
     } catch (err) {
       // They can send it again, so it doesn't stay as something that was said.
-      talk.pop();
-      post({ type: "failed", text, problem: err.problem ?? err.message });
+      talk.said.pop();
+      if (isHere()) post({ type: "failed", text, problem: err.problem ?? err.message });
     }
   }
 
   const answers = {
     ready: draw,
     say,
-    keep: ({ goal }) => void (draft = goal),
+    keep: ({ goal }) => void (here().draft = goal),
     async use({ goal }) {
-      draft = goal;
+      here().draft = goal;
       try {
         await use(goal);
         post({ type: "inUse", goal: goalNow() });
@@ -54,7 +63,7 @@ export function createGoalChat(vscode, { request, model, chooseModel, goalNow, u
       if (await chooseModel()) await draw();
     },
     async startOver() {
-      talk = [];
+      talks.delete(project());
       await request("pointer/resetChat", {});
       await draw();
     },
@@ -63,7 +72,7 @@ export function createGoalChat(vscode, { request, model, chooseModel, goalNow, u
   /** Open the panel. A talk that was closed goes on, and otherwise it starts from the goal in use. */
   function open() {
     if (panel) return panel.reveal();
-    if (talk.length === 0) draft = goalNow();
+    if (here().said.length === 0) here().draft = goalNow();
     panel = vscode.window.createWebviewPanel("pointer.goalChat", "Work Out the Goal", -2 /* Beside */, {
       enableScripts: true,
       retainContextWhenHidden: true,
@@ -75,7 +84,7 @@ export function createGoalChat(vscode, { request, model, chooseModel, goalNow, u
     return panel;
   }
 
-  return { open };
+  return { open, projectChanged: () => panel && draw() };
 }
 
 /** Everything that the model or the user wrote is put in as text, never as HTML. */

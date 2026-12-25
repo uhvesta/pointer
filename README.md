@@ -61,7 +61,7 @@ Then click **Pointer** in the status bar and choose a model. Pointer asks for an
 
 When an edit breaks code elsewhere, such as a new field that two callers don't set, `Tab` goes to each place in turn and offers the repair there. In text for people, such as a README, Pointer carries a rename through and completes code and tables, but it leaves your sentences to you unless you ask with `Alt+\`.
 
-Say what you're building first, and every suggestion goes by it. Click Pointer in VS Code's status bar and choose **Goal**. Anything longer is edited as text, with **Pointer: Edit the Goal as Text**. In Neovim use `:PointerGoal` followed by the goal, `:PointerGoal` alone to see and change it, and `:PointerGoal!` to clear it. A sentence or two is enough, such as "a todo server in Go, with SQLite in dev and PostgreSQL in prod". Then type, or make an empty file such as `main.go` and press `Tab`: pointer writes a first version of it for your goal, and goes on from there.
+Say what you're building first, and every suggestion goes by it. Click Pointer in VS Code's status bar and choose **Goal**. Anything longer is edited as text, with **Pointer: Edit the Goal as Text**. In Neovim use `:PointerGoal` followed by the goal, `:PointerGoal` alone to see and change it, and `:PointerGoal!` to clear it. A sentence or two is enough, such as "a todo server in Go, with SQLite in dev and PostgreSQL in prod". Then type, or make an empty file such as `main.go` and press `Tab`: pointer writes a first version of it for your goal. That one is short and calls the pieces that it needs, and `Tab` then goes to each of them.
 
 What your code and your latest edits say wins over the goal, so an old one does little harm. A goal belongs to the branch that you are on, and a new branch from there takes it along. After a week pointer asks whether it still holds (in VS Code). Goals are kept in `~/.config/pointer/goals.json`, never in your project, and nothing in a project can set one. Like your code, the goal is sent to the model that you chose.
 
@@ -93,6 +93,8 @@ Then add `editors/nvim`, for example with `lazy.nvim`:
 ```
 
 It finds the `pointerd` in the same checkout, or else on your `PATH`. Set the API key in the shell that starts Neovim. Then run `:checkhealth pointer`: it tries the model and says what is missing.
+
+A file belongs to the project around it, wherever you started Neovim: the folder that you are in if it holds a repository or a file such as `go.mod`, or else the nearest one above the file that does. Work on a file from another project, and pointer turns to that one, with its own goal and settings. In VS Code each folder of a window is a project in the same way.
 
 The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one, or for a different one. In Neovim a new file is only a buffer until you write it. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
 

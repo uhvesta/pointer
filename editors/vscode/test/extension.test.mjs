@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,8 +34,8 @@ const keep = () => {
   return { kept, get: (key) => kept.get(key), store: set, update: set };
 };
 
-async function start({ files, actions = [], settings = {}, press = [], secrets = keep(), globalState = keep() }) {
-  const host = createHost({ root: ROOT, settings: { daemonPath: daemon, ...settings } });
+async function start({ files, actions = [], settings = {}, press = [], secrets = keep(), globalState = keep(), folders }) {
+  const host = createHost({ root: ROOT, folders, settings: { daemonPath: daemon, ...settings } });
   host.pressNext(...press);
   for (const [name, text] of Object.entries(files)) host.addDocument(name, "rust", text);
   process.env.FAKE_PREDICTIONS = JSON.stringify(actions);
@@ -497,6 +497,38 @@ test("a goal from the chat counts only once the user says so", async () => {
   host.panels[1].say({ type: "model" });
   await waitFor(() => host.panels[1].posted.length === 2);
   assert.deepEqual([host.panels[1].posted[1].model, host.settings.chatBackend, host.settings.backend], ["mine", "mine", undefined]);
+});
+
+test("each folder in a window is a project of its own", async () => {
+  const [web, api] = ["web", "api"].map((name) => path.join(ROOT, name));
+  for (const folder of [web, api]) mkdirSync(folder, { recursive: true });
+  const files = { "web/a.ts": "a\n", "api/main.go": "package main\n", "../lib.go": "package lib\n" };
+  const { host, handle, messages } = await start({ files, folders: [web, api] });
+  const entered = async () => (await messages("pointer/changeProject")).map((p) => path.basename(p.workspace_root));
+  await host.open("web/a.ts");
+  await host.type("b");
+  host.typeNext("a page");
+  await host.vscode.commands.executeCommand("pointer.setGoal");
+  // Looking into another folder is not working there.
+  await host.open("api/main.go");
+  await host.open("../lib.go");
+  await host.type("x");
+  assert.deepEqual(await entered(), []);
+  await host.open("api/main.go");
+  await host.type("x");
+  await host.type("y");
+  assert.deepEqual(await entered(), ["api"]);
+  const uris = (await messages("pointer/didChange")).map((p) => p.uri);
+  assert.deepEqual(uris, ["a.ts", path.join(ROOT, "../lib.go"), "main.go", "main.go"]);
+  assert.deepEqual((await messages("pointer/predict")).at(-1).uri, "main.go");
+
+  // So the goal is another one too, and the text of the first one still sets that one.
+  assert.doesNotMatch(host.statusTooltip(), /Goal/);
+  const sheet = host.vscode.Uri.from({ scheme: "pointer-goal", path: "/Goal.md", query: web });
+  await host.fileSystem().writeFile(sheet, Buffer.from("a page in blue"));
+  assert.deepEqual(await entered(), ["api", "web"]);
+  assert.match(host.statusTooltip(), /Goal: a page in blue/);
+  assert.ok(handle.client.running);
 });
 
 test("whether an old goal still holds is asked once", async () => {

@@ -776,10 +776,15 @@ fn describe_draft(to_write: &ToWrite, uri: &str) -> String {
     let mut out = String::from("\n### To Write\n");
     if to_write.names.is_empty() {
         out.push_str(&format!(
-            "{uri} is new and empty, and nothing uses it yet. Write a first version of all of it for them to go \
-             through, not a small edit: what their goal needs from a file with this name, and no more. It should \
-             work as it stands. What clearly belongs in files of its own, call as if it were there, because they \
-             write from the top down and go there next. Keep something small in one file.\n"
+            "{uri} is new and empty, and nothing uses it yet. They write from the top down: this file first, and then \
+             the pieces that it calls, one at a time. Write a first version of this file for them to go through, not \
+             a small edit: what their goal needs from a file with this name, and no more. Keep it short, so that it \
+             reads as an outline of what happens: what comes in, the steps in their order, and what goes out. Give \
+             each real piece of work a good name and call it as if it were there, with the arguments, the results \
+             and the error handling that it should have. Don't write those pieces, not even as stubs: nobody has \
+             written them yet, and they go there next. A piece can be a function that this file still lacks. Import \
+             it from a file of its own only where the names and the settings of the project tell how. If all of it \
+             fits into about 20 lines, just write it out.\n"
         ));
         return out;
     }

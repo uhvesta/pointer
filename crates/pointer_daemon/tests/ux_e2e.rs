@@ -1008,6 +1008,11 @@ fn ux_e2e_a_projects_own_settings_wait_for_the_users_yes() {
         let mut child = pointerd(&["--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         for (id, method) in methods.iter().enumerate() {
+            // What `*` stands for is a project with no settings of its own.
+            let (method, root) = match method.strip_suffix('*') {
+                Some(method) => (method, root.join("home")),
+                None => (*method, root.clone()),
+            };
             let params = json!({ "workspace_root": root, "backend": "theirs" });
             writeln!(stdin, "{}", json!({ "id": id, "method": method, "params": params })).unwrap();
         }
@@ -1026,6 +1031,11 @@ fn ux_e2e_a_projects_own_settings_wait_for_the_users_yes() {
     let later = &answers(&["pointer/initialize"])[0]["result"];
     assert_eq!(later["active_backend"], "theirs");
     assert_eq!(later["untrusted_config"], Value::Null);
+    // In the next project they don't count, and coming back they do.
+    let moved = answers(&["pointer/initialize", "pointer/changeProject*", "pointer/changeProject"]);
+    let active = moved.iter().map(|answer| answer["result"]["active_backend"].clone()).collect::<Vec<_>>();
+    assert_eq!((active[0].clone(), active[2].clone()), (json!("theirs"), json!("theirs")));
+    assert_ne!(active[1], "theirs");
 
     write("worse");
     assert_eq!(answers(&["pointer/initialize"])[0]["result"]["untrusted_config"]["effects"], json!(["run worse"]));

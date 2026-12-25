@@ -4,6 +4,7 @@ local ui = require("pointer.ui")
 local names = require("pointer.names")
 local goal = require("pointer.goal")
 local chat = require("pointer.chat")
+local project = require("pointer.project")
 
 local M = {}
 
@@ -35,6 +36,9 @@ local config = {
 local enabled = true
 local active_backend_name = "pointer"
 local available_backends = {}
+-- The open project's own settings, while the user has not agreed to them.
+local untrusted_config = nil
+local told_of_config = {}
 local active_prediction = nil
 local active_bufnr = nil
 -- Set while the buffer has changed and no answer for the new text has come. What is on screen then
@@ -59,7 +63,7 @@ local function buf_uri(bufnr)
   if name == "" then
     return "untitled://" .. tostring(bufnr)
   end
-  return vim.fn.fnamemodify(name, ":.")
+  return project.uri(name)
 end
 
 -- Real, editable text that may leave the computer.
@@ -192,6 +196,7 @@ function M.trigger(kind)
     in_flight_req_id = nil
   end
 
+  project.enter_project_of(bufnr)
   local uri = buf_uri(bufnr)
   local pos = cursor_pos(bufnr)
   -- In Normal mode the cursor can't go behind the last character, so there it is at the end.
@@ -278,16 +283,36 @@ end
 
 -- A file with nothing in it is there to be written, and the goal says what for.
 local function write_first_draft()
-  if not goal.text() or not config.auto_trigger then return end
+  if not config.auto_trigger then return end
   local bufnr = vim.api.nvim_get_current_buf()
-  if is_tracked(bufnr) and vim.api.nvim_buf_get_name(bufnr) ~= "" and is_blank(bufnr) then
-    M.trigger("automatic")
+  if not is_tracked(bufnr) or vim.api.nvim_buf_get_name(bufnr) == "" or not is_blank(bufnr) then return end
+  -- The goal comes with the project, and then this is called again.
+  project.enter_project_of(bufnr)
+  if goal.text() then M.trigger("automatic") end
+end
+
+-- The daemon knows the project now.
+local function take_project(err, res)
+  if err or type(res) ~= "table" then return end
+  goal.take(res.goal)
+  active_backend_name = res.active_backend or active_backend_name
+  available_backends = res.available_backends or available_backends
+  untrusted_config = type(res.untrusted_config) == "table" and res.untrusted_config or nil
+  if untrusted_config and not told_of_config[untrusted_config.path] then
+    told_of_config[untrusted_config.path] = true
+    vim.notify(
+      "[pointer.nvim] This project has its own settings, which are not in use. They can:\n  "
+        .. table.concat(untrusted_config.effects, "\n  ")
+        .. "\nTo use them, run :PointerTrust",
+      vim.log.levels.WARN
+    )
   end
 end
 
 -- Say what you are working on, or without `text` see it and change it.
 function M.goal(text)
   if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
+  project.enter_project_of(vim.api.nvim_get_current_buf())
   if text then return goal.set(text, write_first_draft) end
   goal.open(write_first_draft)
 end
@@ -295,6 +320,7 @@ end
 -- Work the goal out with a model. `said` is a first message.
 function M.chat(said)
   if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
+  project.enter_project_of(vim.api.nvim_get_current_buf())
   chat.open(said, config.chat_backend, write_first_draft)
 end
 
@@ -387,7 +413,7 @@ function M.accept_or_jump()
     local current_uri = buf_uri(bufnr)
     vim.cmd("normal! m'") -- so that <C-o> comes back
     if target.uri ~= current_uri then
-      vim.cmd.edit(vim.fn.fnameescape(target.uri))
+      vim.cmd.edit(vim.fn.fnameescape(project.path(target.uri)))
     end
     if target.is_new then
       vim.b.pointer_made = true
@@ -525,7 +551,8 @@ end
 
 -- Follow the open project's `.pointer.json`, as it was when the notice about it was shown.
 function M.trust_project()
-  rpc.request("pointer/trustConfig", { backend = config.backend }, function(err, res)
+  local path = untrusted_config and untrusted_config.path
+  rpc.request("pointer/trustConfig", { path = path, backend = config.backend }, function(err, res)
     if err then
       vim.notify("[pointer.nvim] " .. tostring(err.message), vim.log.levels.ERROR)
       return
@@ -584,27 +611,23 @@ function M.setup(opts)
   config = vim.tbl_deep_extend("force", config, opts or {})
 
   rpc.start(M.daemon_command(), function()
+    local name = vim.api.nvim_buf_get_name(0)
+    if name == "" then name = vim.fn.argv(0) end
+    if name == "" or vim.fn.isdirectory(name) == 1 then name = (name == "" and vim.fn.getcwd() or name) .. "/any" end
+    project.root = project.root_of(name)
+    project.backend = config.backend
+    project.entered = function(err, res)
+      clear_active("ignored")
+      take_project(err, res)
+      write_first_draft()
+    end
     rpc.request("pointer/initialize", {
-      workspace_root = vim.fn.getcwd(),
+      workspace_root = project.root,
       ignored_files = config.disabled_files,
       config_path = config.config_path,
       calibrator_path = config.calibrator_path,
       backend = config.backend,
-    }, function(err, res)
-      if not err and res then
-        goal.take(res.goal)
-        active_backend_name = res.active_backend or active_backend_name
-        available_backends = res.available_backends or {}
-        if type(res.untrusted_config) == "table" then
-          vim.notify(
-            "[pointer.nvim] This project has its own settings, which are not in use. They can:\n  "
-              .. table.concat(res.untrusted_config.effects, "\n  ")
-              .. "\nTo use them, run :PointerTrust",
-            vim.log.levels.WARN
-          )
-        end
-      end
-    end)
+    }, take_project)
   end)
 
   local group = vim.api.nvim_create_augroup("PointerNEP", { clear = true })
@@ -640,6 +663,7 @@ function M.setup(opts)
       if last_synced_tick[ev.buf] == tick then return end
       last_synced_tick[ev.buf] = tick
       buf_versions[ev.buf] = (buf_versions[ev.buf] or 1) + 1
+      project.enter_project_of(ev.buf)
       if in_flight_req_id and not applying_edit then
         rpc.notify("$/cancelRequest", { id = in_flight_req_id })
         in_flight_req_id = nil
@@ -650,7 +674,7 @@ function M.setup(opts)
         version = buf_versions[ev.buf],
         cursor = cursor_pos(ev.buf),
       })
-      names.look_up_soon(ev.buf, buf_uri(ev.buf), cursor_pos(ev.buf))
+      names.look_up_soon(ev.buf, cursor_pos(ev.buf))
       if not applying_edit then
         next_step = nil
         last_edit_at = (vim.uv or vim.loop).now()
@@ -671,7 +695,7 @@ function M.setup(opts)
         uri = buf_uri(ev.buf),
         position = pos,
       })
-      names.look_up_soon(ev.buf, buf_uri(ev.buf), pos)
+      names.look_up_soon(ev.buf, pos)
       -- Distinguish ignoring a suggestion by moving away in Normal mode vs explicit reject.
       if active_prediction
         and active_bufnr == ev.buf

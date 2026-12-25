@@ -2,6 +2,7 @@
 -- model knows the fields of a variable whose type nobody wrote down.
 local rpc = require("pointer.rpc")
 local ui = require("pointer.ui")
+local project = require("pointer.project")
 
 local M = {}
 
@@ -33,16 +34,18 @@ local function ask(bufnr, method, place, use)
   end, bufnr)
 end
 
-local function look_up(bufnr, uri, position)
-  rpc.request("pointer/unresolved", { uri = uri, position = position }, function(_, names)
+local function look_up(bufnr, position)
+  -- By the time of an answer, the file can have another name.
+  local function uri() return project.uri(vim.api.nvim_buf_get_name(bufnr)) end
+  rpc.request("pointer/unresolved", { uri = uri(), position = position }, function(_, names)
     if type(names) ~= "table" or not vim.api.nvim_buf_is_valid(bufnr) then return end
     for _, item in ipairs(names) do
       local function tell(found)
         local target = found and (found.targetUri or found.uri)
-        if not target or target:sub(1, 7) ~= "file://" then return false end
+        if not vim.api.nvim_buf_is_valid(bufnr) or not target or target:sub(1, 7) ~= "file://" then return false end
         local range = found.targetSelectionRange or found.targetRange or found.range
         rpc.notify("pointer/didResolve", {
-          uri = uri,
+          uri = uri(),
           name = item.name,
           path = vim.uri_to_fname(target),
           line = range.start.line,
@@ -62,12 +65,12 @@ local function look_up(bufnr, uri, position)
   end)
 end
 
-function M.look_up_soon(bufnr, uri, position)
+function M.look_up_soon(bufnr, position)
   if not client_for(bufnr, "textDocument/definition") then return end
   timer = timer or (vim.uv or vim.loop).new_timer()
   timer:stop()
   timer:start(150, 0, vim.schedule_wrap(function()
-    if vim.api.nvim_buf_is_valid(bufnr) and rpc.is_running() then look_up(bufnr, uri, position) end
+    if vim.api.nvim_buf_is_valid(bufnr) and rpc.is_running() then look_up(bufnr, position) end
   end))
 end
 

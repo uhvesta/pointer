@@ -272,7 +272,8 @@ impl<W: Write> Dispatcher<W> {
         };
 
         let is_own = waiting.ticket == Some(ticket);
-        let is_current = state.engine.is_current(&prepared);
+        let is_outdated = state.engine.is_outdated(&prepared);
+        let is_current = !is_outdated && state.engine.is_current(&prepared);
         // Made for the same text, but for another place in it.
         let is_elsewhere = !is_own && is_current && waiting.request.position != prepared.ctx.cursor;
         let prediction = match result {
@@ -291,8 +292,8 @@ impl<W: Write> Dispatcher<W> {
             }
         };
         let has_answer = prediction.action != PredictionAction::Keep;
-        if !has_answer && is_own && flight.was_prefetch && !is_current {
-            // The text turned out differently from what was expected. Ask again.
+        if !has_answer && is_own && (is_outdated || (flight.was_prefetch && !is_current)) {
+            // The goal or the text turned out differently from what was expected. Ask again.
             waiting.ticket = None;
         }
         let more_to_come = !self.flights.is_empty() || waiting.ticket.is_none();
@@ -595,6 +596,17 @@ mod tests {
         editor.ask(2, "a.rs", line + 2, 14, 0);
         assert_eq!(editor.answer_to(2)["kind"], "edit");
         assert_eq!(editor.asked(), 3);
+    }
+
+    #[test]
+    fn an_answer_that_was_made_for_an_earlier_goal_is_asked_for_again() {
+        let mut editor = Editor::start(150, &[("let", TOTAL)]);
+        editor.set_text("a.rs", "let ");
+        editor.ask(1, "a.rs", 0, 4, 0);
+        wait_for("the model to be asked", || editor.asked() == 1);
+        editor.send(json!({ "id": 2, "method": "pointer/setGoal", "params": { "text": "add up the bill" } }));
+        assert_eq!(editor.answer_to(1)["kind"], "edit");
+        assert_eq!(editor.asked(), 2);
     }
 
     #[test]

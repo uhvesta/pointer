@@ -10,7 +10,7 @@
 //! 7. Prefix-cache-aware token budgeting (stable context first, volatile context last)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -218,6 +218,8 @@ pub struct PredictionContext {
     pub git: GitState,
     /// What the user said that they are working on.
     pub goal: Option<Arc<str>>,
+    /// See `WorkspaceContext::era`.
+    pub era: u64,
     /// What this file lacks that other code uses already.
     pub to_write: Option<ToWrite>,
     /// Where the cursor is they left code out, and now they want it.
@@ -291,6 +293,9 @@ pub struct WorkspaceContext {
     recent_yank: Option<Yank>,
     git: GitState,
     goal: Option<Arc<str>>,
+    /// How many times the user has turned to another goal or project. What was made before that
+    /// no longer fits.
+    era: u64,
     /// By document and name.
     resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
     index: WorkspaceIndex,
@@ -305,6 +310,20 @@ pub struct WorkspaceContext {
     touch_clock: u64,
 }
 
+/// What the file `uri` of the project at `before` is called in the one at `root`.
+pub(crate) fn name_from(uri: &str, before: Option<&Path>, root: &Path) -> DocumentUri {
+    if uri.contains("://") {
+        return uri.to_owned();
+    }
+    let path = before.map_or_else(|| PathBuf::from(uri), |before| before.join(uri));
+    match path.strip_prefix(root) {
+        Ok(name) => name.to_string_lossy().replace('\\', "/"),
+        // One that has no place yet, as in a test, keeps its name.
+        Err(_) if before.is_none() => uri.to_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
 impl WorkspaceContext {
     /// Read the whole project at once. The daemon does the same in the background, in parts.
     pub fn index_workspace(&mut self, root: &Path) {
@@ -316,8 +335,21 @@ impl WorkspaceContext {
         self.git = files.git_state();
     }
 
-    /// Forget the files of the project before, and wait for those of the one at `root`.
+    /// Forget the files of the project before, and wait for those of the one at `root`. What is open
+    /// stays, under the names that it has from there.
     pub fn start_project(&mut self, root: &Path) {
+        let before = self.index.root().map(Path::to_path_buf);
+        let name = |uri: &str| name_from(uri, before.as_deref(), root);
+        for (uri, mut document) in std::mem::take(&mut self.documents) {
+            document.uri = name(&uri);
+            self.documents.insert(document.uri.clone(), document);
+        }
+        for uri in self.recent_viewports.iter_mut().map(|view| &mut view.uri).chain(self.recent_yank.as_mut().map(|yank| &mut yank.uri)) {
+            *uri = name(uri);
+        }
+        self.resolved.clear();
+        self.git = GitState::default();
+        self.era += 1;
         self.index.clear(root);
         self.manifests.clear();
         self.filled_in.clear();
@@ -351,6 +383,20 @@ impl WorkspaceContext {
     /// What the user says they are working on, in their own words.
     pub(crate) fn set_goal(&mut self, goal: Option<&str>) {
         self.goal = goal.map(Arc::from);
+        self.era += 1;
+    }
+
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.index.root()
+    }
+
+    pub(crate) fn era(&self) -> u64 {
+        self.era
+    }
+
+    /// Whether `uri` is a file outside of the project, whose surroundings we don't know.
+    fn is_outside(&self, uri: &str) -> bool {
+        self.index.root().is_some() && Path::new(uri).is_absolute()
     }
 
     pub fn goal(&self) -> Option<&str> {
@@ -850,6 +896,7 @@ impl WorkspaceContext {
             recent_yank,
             git: self.git.clone(),
             goal: self.goal.clone(),
+            era: self.era,
             to_write,
             blank: self.blank_at(uri, clamped_cursor.line),
             manifest: self.manifest_for(uri).map(|(at, manifest)| manifest.describe(at)),
@@ -864,7 +911,11 @@ impl WorkspaceContext {
         // In the middle of something else they needn't hear about other files.
         let is_filling_in = self.filled_in.contains_key(uri) || !self.documents.contains_key(uri);
         let is_asked = is_asked || self.filled_in.get(uri) == Some(&true);
-        let counts = |doc: &&DocumentState| is_asked || (doc.lines != doc.opened && (doc.uri == uri || is_filling_in));
+        let counts = |doc: &&DocumentState| {
+            // What seems to be missing there may well be in a file that we can't see.
+            !self.is_outside(&doc.uri)
+                && (is_asked || (doc.lines != doc.opened && (doc.uri == uri || is_filling_in)))
+        };
         let mut sources: Vec<&DocumentState> = self.documents.values().filter(counts).collect();
         sources.sort_by_key(|doc| (doc.uri != uri, std::cmp::Reverse(doc.last_touched)));
         // What they have just taken out is not missing.
