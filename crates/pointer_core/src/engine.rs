@@ -193,6 +193,7 @@ struct Taken {
 
 /// How many accepted suggestions the user can undo one after the other.
 const REMEMBERED_TAKEN: usize = 8;
+const REMEMBERED_VISITS: usize = 16;
 
 struct Removed {
     uri: DocumentUri,
@@ -271,6 +272,8 @@ pub struct PointerEngine {
     taken: Vec<Taken>,
     /// Set when they don't want to hear about what is missing just now.
     quiet: Option<Quiet>,
+    /// Where they went last and what was there, until they change something in that file.
+    visited: VecDeque<JumpTarget>,
     /// Offers to write something missing that they turned down.
     declined: Vec<JumpTarget>,
     /// What was on screen when the user asked for something else.
@@ -307,6 +310,7 @@ impl PointerEngine {
             removed: None,
             taken: Vec::new(),
             quiet: None,
+            visited: VecDeque::new(),
             declined: Vec::new(),
             set_aside: None,
             pending_trajectories: VecDeque::new(),
@@ -409,6 +413,7 @@ impl PointerEngine {
         let before = self.text_of(uri);
         self.workspace.update_document(uri, text, version, &mut self.history);
         let now = self.text_of(uri);
+        self.visited.retain(|target| target.uri != uri);
         self.removed = Removed::between(uri, &before, &now, self.removed.take());
         self.notice_undo(uri, &now);
         if let Some(Prediction { id, action, .. }) = self.cache.shown()
@@ -521,7 +526,7 @@ impl PointerEngine {
             });
             ctx.jump_candidates.retain(|c| {
                 let action = PredictionAction::Jump { target: c.target.clone() };
-                !(c.is_missing && is_quiet || self.cache.was_rejected(&action, &[]))
+                !(c.is_missing && is_quiet || self.has_seen(&c.target) || self.cache.was_rejected(&action, &[]))
             });
         }
         ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
@@ -639,6 +644,11 @@ impl PointerEngine {
                     self.workspace.go_to(&target.uri, &self.history);
                     if target.cause == Cause::Missing {
                         self.welcome_offers();
+                    } else {
+                        self.visited.push_back(target);
+                        if self.visited.len() > REMEMBERED_VISITS {
+                            self.visited.pop_front();
+                        }
                     }
                 }
                 if let Some(taken) = self.taken.iter_mut().rev().find(|t| t.id == prediction_id) {
@@ -865,9 +875,17 @@ impl PointerEngine {
         self.offer_jump(uri, target, false)
     }
 
+    /// Whether they went to `target` already and left it as it was.
+    fn has_seen(&self, target: &JumpTarget) -> bool {
+        const NEAR: usize = 2;
+        let is_near = |seen: &JumpTarget| seen.position.line.abs_diff(target.position.line) <= NEAR;
+        self.visited.iter().any(|seen| seen.uri == target.uri && is_near(seen))
+    }
+
     /// Whether what led to `target`, for someone in `uri`, is still the case.
     fn is_due(&self, uri: &str, target: &JumpTarget) -> bool {
-        !self.cache.was_rejected(&PredictionAction::Jump { target: target.clone() }, &[])
+        !self.has_seen(target)
+            && !self.cache.was_rejected(&PredictionAction::Jump { target: target.clone() }, &[])
             && match target.cause {
                 Cause::Error => self.workspace.has_error_at(&target.uri, target.position.line, &self.history),
                 Cause::Missing => self.workspace.is_missing(&target.uri, uri, &self.history),
@@ -1878,6 +1896,40 @@ mod tests {
         engine.record_feedback(&again.id, FeedbackOutcome::Rejected);
         engine.did_change("a.rs", &text.replace("items: u8", "items: u8, most: u8"), 3);
         assert_eq!(jump(&ask(&mut engine)), None, "they said no to that place");
+    }
+
+    #[test]
+    fn errors_that_are_sent_again_are_no_news() {
+        let (mut engine, end) = top_down("<|marker_1|><|marker_1|>");
+        let absent = || vec![error(3, "Cannot find module 'todo/api'"), error(4, "undefined: config.Load")];
+        engine.did_update_diagnostics("main.go", absent());
+        let offered = engine.predict("main.go", end, TriggerKind::Diagnostics).unwrap();
+        let at = write_there(&mut engine, &offered, "package config\n\nfunc Load() Config {}");
+        engine.did_update_diagnostics("main.go", absent());
+        assert_eq!(jump(&engine.predict("config/config.go", at, TriggerKind::Diagnostics).unwrap()), Some(("store/store.go", true)));
+        assert!(!engine.workspace.has_error_at("main.go", 4, &engine.history));
+    }
+
+    #[test]
+    fn a_place_that_was_left_as_it_was_is_not_offered_again() {
+        let text = "fn compute(items: u8) {}\nfn a() {}\n";
+        let mut engine = engine("never asked", text);
+        engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n    let f = 1;\n\n\n\n\n    let g = 2;\n}\n", 1);
+        engine.did_change("a.rs", &text.replace("items: u8", "items: u8, more: u8"), 2);
+        engine.did_update_diagnostics("b.rs", vec![error(1, "`compute` is wrong"), error(6, "`compute` is off")]);
+        let ask = |engine: &mut PointerEngine| engine.predict("a.rs", Position::new(0, 34), TriggerKind::Diagnostics).unwrap();
+        let line = |prediction: &Prediction| match &prediction.action {
+            PredictionAction::Jump { target } => Some(target.position.line),
+            _ => None,
+        };
+        for expected in [1, 6] {
+            let offered = ask(&mut engine);
+            assert_eq!(line(&offered), Some(expected));
+            engine.record_feedback(&offered.id, FeedbackOutcome::Accepted);
+        }
+        assert_eq!(line(&ask(&mut engine)), None);
+        engine.did_change("b.rs", "fn b() {\n    let f = 3;\n\n\n\n\n    let g = 2;\n}\n", 2);
+        assert!(line(&ask(&mut engine)).is_some());
     }
 
     #[test]

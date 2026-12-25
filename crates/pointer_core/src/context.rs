@@ -43,6 +43,8 @@ pub struct DocumentState {
     pub last_touched: u64,
     /// When the diagnostics came, as `EditHistory::now` has it.
     diagnosed_at: u64,
+    /// When each of them was new, by message. Editors send them all again when one changes.
+    first_seen: HashMap<String, u64>,
     /// The user saved it and has changed nothing since.
     is_saved: bool,
     /// The lines without what is in strings and comments, once someone asked for them.
@@ -62,6 +64,7 @@ impl DocumentState {
             diagnostics: Vec::new(),
             last_touched: touched,
             diagnosed_at: 0,
+            first_seen: HashMap::new(),
             is_saved: false,
             code: OnceLock::new(),
         }
@@ -420,6 +423,7 @@ impl WorkspaceContext {
                 opened: Arc::default(),
                 last_touched: self.touch_clock,
                 diagnosed_at: 0,
+                first_seen: HashMap::new(),
                 is_saved: false,
                 code: OnceLock::new(),
             };
@@ -533,6 +537,8 @@ impl WorkspaceContext {
 
     pub fn update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>, history: &EditHistory) {
         if let Some(doc) = self.documents.get_mut(uri) {
+            let seen = |d: &Diagnostic| doc.first_seen.get(&d.message).copied().unwrap_or(history.now());
+            doc.first_seen = diagnostics.iter().map(|d| (d.message.clone(), seen(d))).collect();
             doc.diagnostics = diagnostics;
             doc.diagnosed_at = history.now();
         }
@@ -600,6 +606,7 @@ impl WorkspaceContext {
                 diagnostics: Vec::new(),
                 last_touched: self.touch_clock,
                 diagnosed_at: 0,
+                first_seen: HashMap::new(),
                 is_saved: false,
                 code: OnceLock::new(),
             };
@@ -1440,7 +1447,7 @@ fn extension_of(uri: &str) -> String {
 /// Whether `error` can go away with an edit where it is. A library that isn't there has to be installed.
 fn can_be_mended(error: &Diagnostic) -> bool {
     let message = error.message.as_str();
-    let is_absent = ["no required module provides package", "missing go.sum entry", "could not be resolved"].iter().any(|text| message.contains(text));
+    let is_absent = ["no required module provides package", "missing go.sum entry", "could not be resolved", "Do you need to install"].iter().any(|text| message.contains(text));
     let is_library = || message.split(['"', '\'']).nth(1).is_some_and(|name| !name.starts_with(['.', '/']));
     !(is_absent || message.contains("Cannot find module") && is_library())
 }
@@ -1448,14 +1455,15 @@ fn can_be_mended(error: &Diagnostic) -> bool {
 /// Whether edits made since the editor found `error` in `doc` have probably dealt with it. It takes
 /// the language server a moment to notice.
 fn is_settled(error: &Diagnostic, doc: &DocumentState, history: &EditHistory) -> bool {
-    let edits: Vec<&EditHunk> = history.since(doc.diagnosed_at).collect();
+    let first_seen = doc.first_seen.get(&error.message).copied().unwrap_or(doc.diagnosed_at);
+    let edits: Vec<&EditHunk> = history.since(first_seen).collect();
     if edits.is_empty() {
         return false;
     }
     // Half a line is no valid code. It was finished since.
     let says = |text: &str| error.message.contains(text);
     let is_syntax = error.message.starts_with("expected ") || ["found 'EOF'", "' expected", "syntax error", "nexpected token", "was never closed"].into_iter().any(says);
-    if is_syntax && !says("argument") && edits.iter().any(|edit| edit.uri == doc.uri) {
+    if is_syntax && !says("argument") && history.since(doc.diagnosed_at).any(|edit| edit.uri == doc.uri) {
         return true;
     }
     let name = unknown_name(error);
