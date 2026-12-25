@@ -143,6 +143,9 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
     push_with_newline(&mut prompt, &ctx.file_suffix);
     prompt.push_str(SEED_PREFIX);
 
+    if let Some(goal) = &ctx.goal {
+        prompt.push_str(&format!("{SEED_FILE}goal\n{goal}\n"));
+    }
     if let Some(manifest) = &ctx.manifest {
         prompt.push_str(&format!("{SEED_FILE}project\n{manifest}\n"));
     }
@@ -302,6 +305,12 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
     }
 }
 
+/// A goal is the whole piece of work, and what comes next is one step of it.
+const GOAL_NOTE: &str = "\
+What they said they are working on, in their own words. It tells you where their code is heading and what to choose \
+where several things would fit. Suggest only the step that comes next right here, not more of the goal, and nothing \
+when this place has no part in it. Where their code or their latest edits say otherwise, those are right.";
+
 fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
     let mut prefix = String::with_capacity(4096);
     // Whatever else the model should know goes in comments, stable parts first for the prefix cache.
@@ -312,6 +321,9 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
             prefix.push_str(&format!("{comment} {line}\n"));
         }
     };
+    if let Some(goal) = &ctx.goal {
+        note("Goal:", goal);
+    }
     if let Some(manifest) = &ctx.manifest {
         note("Project:", manifest);
     }
@@ -380,6 +392,10 @@ fn line_comment(language: &str) -> &'static str {
 }
 
 fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
+    // First, because it changes least.
+    if let Some(goal) = &ctx.goal {
+        out.push_str(&format!("### Goal\n{GOAL_NOTE}\n<goal>\n{goal}\n</goal>\n"));
+    }
     if let Some(branch) = &ctx.git.branch {
         out.push_str(&format!("### Git Branch: {branch}\n"));
     }
@@ -750,6 +766,15 @@ fn max_tokens(ctx: &PredictionContext, usual: u32) -> u32 {
 fn describe_draft(to_write: &ToWrite, uri: &str) -> String {
     let names = to_write.names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
     let mut out = String::from("\n### To Write\n");
+    if to_write.names.is_empty() {
+        out.push_str(&format!(
+            "{uri} is new and empty, and nothing uses it yet. Write a first version of all of it for them to go \
+             through, not a small edit: what their goal needs from a file with this name, and no more. It should \
+             work as it stands. What clearly belongs in files of its own, call as if it were there, because they \
+             write from the top down and go there next. Keep something small in one file.\n"
+        ));
+        return out;
+    }
     if to_write.is_blank {
         out.push_str(&format!(
             "{uri} is new and empty. They write from the top down: their code already uses {names} from this file, \

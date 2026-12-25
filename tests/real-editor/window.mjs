@@ -23,6 +23,8 @@ const codeServer = createRequire(import.meta.url).resolve("code-server/out/node/
 // It would run inside the editor that started this, and use that one's settings.
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(VSCODE_|https?_proxy$)/i.test(name)));
 env.XDG_CONFIG_HOME = path.join(work, "config");
+// Goals are kept there.
+env.HOME = work;
 
 export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

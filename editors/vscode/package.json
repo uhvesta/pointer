@@ -47,6 +47,14 @@
         "title": "Pointer: Options"
       },
       {
+        "command": "pointer.setGoal",
+        "title": "Pointer: Set the Goal"
+      },
+      {
+        "command": "pointer.editGoal",
+        "title": "Pointer: Edit the Goal as Text"
+      },
+      {
         "command": "pointer.trigger",
         "title": "Pointer: Trigger Next Edit Prediction"
       },

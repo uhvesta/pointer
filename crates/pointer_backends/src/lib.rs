@@ -15,7 +15,7 @@ pub mod trust;
 
 pub use anthropic::{AnthropicBackend, AnthropicConfig};
 pub use command::{CommandBackend, CommandBackendConfig};
-pub use config::{BackendRegistry, BackendSpec, PointerConfig, retirement_notice};
+pub use config::{BackendRegistry, BackendSpec, PointerConfig, retirement_notice, user_folder};
 pub use copilot_sdk::{CopilotSdkBackend, CopilotSdkConfig};
 pub use dual_stage::DualStageBackend;
 pub use gemini::{GeminiBackend, GeminiConfig};

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { PointerClient } from "./client.mjs";
+import { createGoal } from "./goal.mjs";
 import { askForKey, chooseModel, findDaemon, keyOfModel, modelLabel, storedKeys } from "./setup.mjs";
 import {
   describeEdit,
@@ -57,6 +58,7 @@ export function createPointerExtension(vscode) {
   let asking = 0;
   let lastEditAt = 0;
   let applyingEdit = false;
+  let isJumping = false;
 
   /** The files that Tab has created and that are still open, with the folders that it made for them. */
   const created = new Map();
@@ -163,6 +165,42 @@ export function createPointerExtension(vscode) {
     lookUpTimer = setTimeout(() => lookUpNames(document, position), LOOK_UP_AFTER_MS);
   }
 
+  // --- The goal --------------------------------------------------------------------------------
+
+  const goal = createGoal(vscode, {
+    request: (method, params) => client.request(method, params),
+    changed: () => renderStatus(),
+  });
+
+  const isBlank = (document) => !document.getText().trim();
+
+  async function setGoal() {
+    if (!client.running) return offerDaemon("it isn't running");
+    try {
+      if (!(await goal.ask())) return null;
+    } catch (err) {
+      return vscode.window.showWarningMessage(`Pointer: ${err.message}`);
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (editor && isTracked(editor.document)) {
+      // Someone who came here from the status bar would press Tab there.
+      await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
+      vscode.window.setStatusBarMessage("Pointer: suggestions go by your goal now", 4000);
+      return isBlank(editor.document) ? writeFirstDraft(editor) : null;
+    }
+    const make = "New File…";
+    const how = "Suggestions go by your goal now. Make a file, such as main.go, and Tab writes a first version of it.";
+    if ((await vscode.window.showInformationMessage(how, make)) !== make) return null;
+    return vscode.commands.executeCommand("explorer.newFile");
+  }
+
+  /** A file with nothing in it is there to be written, and the goal says what for. */
+  async function writeFirstDraft(editor) {
+    if (!editor || !goal.text() || !client?.running || !isReady) return null;
+    if (!isEnabledFor(editor.document) || !isBlank(editor.document)) return null;
+    return predictAndShow(editor, "automatic");
+  }
+
   // --- What the user sees ----------------------------------------------------------------------
 
   function setContext(key, value) {
@@ -174,7 +212,8 @@ export function createPointerExtension(vscode) {
     const action = shown?.pred.action;
     const jump = action?.kind === "jump" ? action.target : null;
     const model = modelLabel(backendName);
-    statusBarItem.tooltip = `${problem ?? jump?.reason ?? `Suggestions from ${model}`}\nClick for options`;
+    const about = [problem ?? jump?.reason ?? `Suggestions from ${model}`, goal.text() && `Goal: ${shorten(goal.text())}`];
+    statusBarItem.tooltip = [...about, "Click for options"].filter(Boolean).join("\n");
     const language = vscode.window.activeTextEditor?.document.languageId;
     const isOff = !settings.enabled || settings.disabledLanguages.includes(language);
     if (isOff) statusBarItem.text = "$(circle-slash) Pointer";
@@ -512,6 +551,15 @@ export function createPointerExtension(vscode) {
   }
 
   async function jumpTo(target) {
+    isJumping = true;
+    try {
+      return await openAt(target);
+    } finally {
+      isJumping = false;
+    }
+  }
+
+  async function openAt(target) {
     const fsPath = toFsPath(root, target.uri);
     const uri = target.uri.startsWith("untitled:")
       ? vscode.Uri.parse(target.uri)
@@ -642,11 +690,12 @@ export function createPointerExtension(vscode) {
       backend: settings.backend,
     });
     backendName = init.active_backend;
+    goal.take(init.goal);
     setProblem(null);
     renderStatus();
     for (const document of vscode.workspace.textDocuments) openDocument(document);
     if (init.untrusted_config) void offerProjectConfig(init.untrusted_config);
-    else void checkModel();
+    else void checkModel().then(() => goal.askIfStill(context.globalState));
   }
 
   async function restart() {
@@ -734,6 +783,7 @@ export function createPointerExtension(vscode) {
       ? settings.disabledLanguages.filter((id) => id !== language)
       : [...settings.disabledLanguages, language];
     const items = [
+      { label: "$(target) Goal", description: shorten(goal.text()) || "say what you're building, and suggestions go by it", run: setGoal },
       { label: `$(sparkle) Change model`, description: modelLabel(backendName), run: setUp },
       { label: "$(arrow-right) Write what's missing", description: "go to the next thing your code uses that isn't there yet", run: goToMissing },
       { label: "$(play) Test the model", description: problem?.split("\n")[0], run: tryModel },
@@ -863,6 +913,7 @@ export function createPointerExtension(vscode) {
     context.subscriptions.push(
       output,
       statusBarItem,
+      goal.register(),
       ...Object.values(decorations),
       vscode.workspace.onDidOpenTextDocument(openDocument),
       vscode.workspace.onDidCloseTextDocument((document) => {
@@ -900,6 +951,7 @@ export function createPointerExtension(vscode) {
         client.notify("pointer/didSave", { uri: keyOf(document.uri), by_hand: byHand });
         // Tidying the code on the way takes what was on offer off the screen.
         if (byHand) errorsChanged();
+        void goal.refresh();
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("pointer")) return;
@@ -912,7 +964,13 @@ export function createPointerExtension(vscode) {
         if (!settings.enabled) clearShown();
         renderStatus();
       }),
-      vscode.window.onDidChangeActiveTextEditor(renderStatus),
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        renderStatus();
+        if (!isJumping) void writeFirstDraft(editor);
+      }),
+      vscode.window.onDidChangeWindowState(({ focused }) => {
+        if (focused && client?.running) void goal.refresh();
+      }),
       vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => {
         if (tracked(textEditor)) cursorMoved(textEditor);
       }),
@@ -941,6 +999,8 @@ export function createPointerExtension(vscode) {
       command("pointer.trigger", askForSuggestion),
       command("pointer.nextMissing", goToMissing),
       command("pointer.menu", openMenu),
+      command("pointer.setGoal", setGoal),
+      command("pointer.editGoal", goal.edit),
       command("pointer.setUp", setUp),
       command("pointer.testModel", tryModel),
       command("pointer.toggle", toggle),

@@ -27,7 +27,7 @@ pub use engine::{
     PredictionBackend, PreparedPrediction, TrajectoryRecord, TuningPatch,
 };
 pub use history::{EditHistory, EditHistoryConfig, EditHunk};
-pub use project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_declaring_file};
+pub use project::{FileChange, GitState, Head, ProjectFiles, SECRET_FILES, read_declaring_file};
 pub use prompt::{compile_prompt, parse_completion, parse_reply, strip_overlapping_suffix};
 pub use speculative::{
     PartialAcceptGranularity, SpeculativeCache, compute_region_edits, split_partial_accept,

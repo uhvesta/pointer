@@ -130,6 +130,9 @@ async function main() {
     { cwd: repoRoot, stdio: "inherit" }
   );
 
+  // What pointer keeps for its user must not mix with what it keeps for whoever runs this.
+  process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "pointer-home-"));
+
   // Start shared Gemini Neon HTTP subagent simulator for Neovim & VS Code live runs
   const neon = await startGeminiNeonServer(0);
   const kvNeon = await startGeminiNeonServer(0);
@@ -194,8 +197,8 @@ async function main() {
       throw new Error(`Neovim E2E did not emit JSON result:\n${nvimOut}`);
     }
     const nvimResult = JSON.parse(nvimOut.slice(idx + marker.length).trim());
-    if (nvimResult.scenarios.length !== 20) {
-      throw new Error(`Expected 20 Neovim scenarios, got ${nvimResult.scenarios.length}`);
+    if (nvimResult.scenarios.length !== 21) {
+      throw new Error(`Expected 21 Neovim scenarios, got ${nvimResult.scenarios.length}`);
     }
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 
@@ -241,6 +244,7 @@ async function main() {
     console.log(`  Gemini Neon KV      : PASS (speculative_drafts=${kvMetrics.speculative_drafts}, avg_kv_prefix_ratio=${kvMetrics.avg_kv_prefix_ratio} >= 0.75; editor_reqs=${neonMetrics.requests})`);
     console.log("=====================================================================");
   } finally {
+    fs.rmSync(process.env.HOME, { recursive: true, force: true });
     neon.server.close();
     kvNeon.server.close();
     fs.rmSync(workDir, { recursive: true, force: true });

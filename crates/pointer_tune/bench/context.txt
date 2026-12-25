@@ -587,3 +587,17 @@ pub struct ConnectionDetails;
 TcpConnector
 RunConnector
 ConnectionDetails
+
+=== what-the-user-is-working-on | store/store.go
+--- goal
+A todo server in Go.
+It runs with nothing set, on SQLite.
+--- now
+package store
+
+func Open(url string) (*Store, error) {
+	‸
+}
+--- needs
+A todo server in Go.
+It runs with nothing set, on SQLite.

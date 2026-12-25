@@ -66,7 +66,9 @@ fn run(state: &Weak<Mutex<DaemonState>>, mut files: ProjectFiles, asked: &Receiv
             }
             let Some(state) = state.upgrade() else { return };
             let mut state = state.lock().expect("daemon mutex");
+            let head = git.head.clone();
             state.engine.workspace_mut().set_git_state(git);
+            state.follow_goal(head);
             edits_then = state.engine.edit_count();
             let _ = read_all.send(());
             wait = LOOK_EVERY.max(started.elapsed() * TIME_BETWEEN_LOOKS);

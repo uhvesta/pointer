@@ -21,7 +21,7 @@ use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_iden
 use crate::manifest::{Manifest, covers, is_manifest};
 use crate::missing::{Missing, Project, find_missing, places_of, unknown_name};
 use crate::noise::LastEdit;
-use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
+use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, is_source_file, read_source};
 use crate::rebase::text_between;
 use crate::types::{Cause, Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::repeats::Repeat;
@@ -215,13 +215,16 @@ pub struct PredictionContext {
     /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
     pub recent_yank: Option<(DocumentUri, String)>,
     pub git: GitState,
+    /// What the user said that they are working on.
+    pub goal: Option<Arc<str>>,
     /// What this file lacks that other code uses already.
     pub to_write: Option<ToWrite>,
     /// What the project is called and depends on.
     pub manifest: Option<String>,
 }
 
-/// What to write in a file, because the code that uses it is there already.
+/// What to write in a file, because the code that uses it is there already. With no `names` it is a
+/// new file that nothing uses yet, to be written for the user's goal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToWrite {
     pub names: Vec<String>,
@@ -284,6 +287,7 @@ pub struct WorkspaceContext {
     recent_viewports: VecDeque<ViewportSnapshot>,
     recent_yank: Option<Yank>,
     git: GitState,
+    goal: Option<Arc<str>>,
     /// By document and name.
     resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
     index: WorkspaceIndex,
@@ -339,6 +343,15 @@ impl WorkspaceContext {
                 None => self.index.remove_file(&uri),
             }
         }
+    }
+
+    /// What the user says they are working on, in their own words.
+    pub(crate) fn set_goal(&mut self, goal: Option<&str>) {
+        self.goal = goal.map(Arc::from);
+    }
+
+    pub fn goal(&self) -> Option<&str> {
+        self.goal.as_deref()
     }
 
     pub fn set_git_state(&mut self, git: GitState) {
@@ -723,6 +736,7 @@ impl WorkspaceContext {
             missing = self.missing(uri, true, history);
         }
         let to_write = missing.iter().find(|m| m.uri == uri).map(|m| self.to_write(doc, clamped_cursor, m));
+        let to_write = to_write.or_else(|| (is_blank && self.goal.is_some()).then(|| self.first_draft(doc))?);
         // An error about something that is missing goes away when that is written.
         jump_candidates.retain(|c| {
             let at = |(uri, line): &(DocumentUri, usize)| *uri == c.target.uri && *line == c.target.position.line;
@@ -799,6 +813,7 @@ impl WorkspaceContext {
             refactor_signals: history.format_refactor_signals(config.history_hunks),
             recent_yank,
             git: self.git.clone(),
+            goal: self.goal.clone(),
             to_write,
             manifest: self.manifest_for(uri).map(|(at, manifest)| manifest.describe(at)),
         })
@@ -915,6 +930,25 @@ impl WorkspaceContext {
             beside: beside.iter().filter_map(|uri| take(uri)).collect(),
             users,
         }
+    }
+
+    /// A new file that nothing uses yet, which only the user's goal says something about.
+    fn first_draft(&self, doc: &DocumentState) -> Option<ToWrite> {
+        const MOST_CHARS: usize = 12_000;
+        const MOST_BESIDE: usize = 4;
+        if !is_source_file(&doc.uri) {
+            return None;
+        }
+        let mut others: Vec<&DocumentState> = self.documents.values().filter(|other| other.uri != doc.uri).collect();
+        others.sort_by_key(|other| (std::cmp::Reverse(other.last_touched), &other.uri));
+        let mut budget = MOST_CHARS;
+        let beside = others.into_iter().take(MOST_BESIDE).filter_map(|other| {
+            let text = start_of(&other.lines);
+            budget = budget.checked_sub(text.len())?;
+            (!text.trim().is_empty()).then(|| (other.uri.clone(), text))
+        });
+        let beside = beside.collect();
+        Some(ToWrite { names: Vec::new(), is_blank: true, is_here: true, users: Vec::new(), beside })
     }
 
     /// Where the user's last edits are due again, closest first.

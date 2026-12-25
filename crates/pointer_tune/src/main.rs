@@ -8,7 +8,7 @@ use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::PromptFormat;
 use pointer_tune::{
     ExportFormat, RecipeTarget, baseline, compare_backends, evaluate_backend, missing_names, run_commits, export_dataset, format_bench, format_context, missing_context,
-    format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench,
+    format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench, run_goals,
 };
 
 fn main() -> Result<()> {
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
         "bench" => {
             let mut config_path: Option<PathBuf> = None;
             let mut names: Vec<String> = Vec::new();
-            let (mut repeat, mut as_json, mut show, mut only_context) = (1, false, false, false);
+            let (mut repeat, mut as_json, mut show, mut only_context, mut only_goals) = (1, false, false, false, false);
             let (mut commits, mut cases): (Option<PathBuf>, usize) = (None, 100);
             while let Some(arg) = args.next() {
                 match arg.as_str() {
@@ -102,6 +102,7 @@ fn main() -> Result<()> {
                     "--show" => show = true,
                     "--commits" => commits = args.next().map(PathBuf::from),
                     "--cases" => cases = args.next().unwrap_or_default().parse()?,
+                    "--goals" => only_goals = true,
                     "--context" => only_context = true,
                     other => anyhow::bail!("unknown bench flag: {other}"),
                 }
@@ -130,10 +131,15 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let mut reports = vec![baseline()?];
+            let mut reports = if only_goals { Vec::new() } else { vec![baseline()?] };
             for name in names {
                 eprintln!("running {name} ...");
-                reports.push(run_bench(&registry.switch(&name)?, repeat)?);
+                let backend = registry.switch(&name)?;
+                if only_goals {
+                    reports.extend(run_goals(&backend, repeat)?);
+                } else {
+                    reports.push(run_bench(&backend, repeat)?);
+                }
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&reports)?);
@@ -212,6 +218,7 @@ fn print_help() {
          \x20 export  --input <trajectories.jsonl> --output <out.jsonl> [--format sft-chatml|dpo|nep-tokens|zeta] [--keep-ratio 0.2]\n\
          \x20 recipe  --target unsloth-sft|unsloth-dpo|mlx-lora|ollama-modelfile [--base-model MODEL] [--dataset PATH] [--out-dir DIR]\n\
          \x20 bench   [--config PATH] [--backends a,b] [--repeat N] [--show] [--json]   accuracy and speed on realistic edits\n\
+         \x20 bench   --goals [--backends a,b] [--repeat N]   edits that depend on the user's goal, without it and with it\n\
          \x20 eval    [--config PATH] [--backend NAME]   the 12 cases that the simulators also know\n\
          \x20 compare [--config PATH] [--backends a,b] [--json]\n\
          \x20 replay  --trajectories <path.jsonl> [--config PATH] [--backend NAME]",
