@@ -89,6 +89,21 @@ The cases were written for this work, so 19 of 19 says that these gaps are close
 left. Whether a model then gives the right answer is row 3 above. The cases are in
 `crates/pointer_tune/bench/context.txt`.
 
+### On code that wasn't written for this
+
+The same question for lines that people really added, taken from the last 20 to 25 releases of six
+public libraries. Two fifths of the line are typed. Of the names in the rest that occur in the
+project already, how many does the prompt hold? No language server takes part.
+
+| | Names held | Lines with all of them |
+| --- | --- | --- |
+| anyhow, indexmap, ureq (Rust) | 160 of 175 | 79 of 93 |
+| zod (TypeScript) | 44 of 46 | 17 of 19 |
+| httpx, requests (Python) | 100 of 118 | 41 of 54 |
+
+Most of what is missing belongs to the standard library (`is_empty`, `from __future__`) or is a word
+in a text, and a model knows or writes those without help.
+
 ## Running the model benchmark
 
 ```sh
@@ -104,6 +119,16 @@ For a local model, start it first and name `zeta` instead (see the README). One 
 of up to a few thousand tokens per backend. `--show` prints every answer that wasn't right, which is
 the place to start when a number is low. The cases are in `crates/pointer_tune/bench/cases.txt`; add
 one whenever pointer gets something wrong in real use.
+
+To see how a model does on edits that people really made, point it at any git repository:
+
+```sh
+./target/release/pointer-tune bench --commits ~/some/project --backends claude-haiku --cases 100 --show
+./target/release/pointer-tune bench --commits ~/some/project --context --show   # no model: names only
+```
+
+It sends parts of that project to the model, as Pointer does. A public project may have been in the
+model's training data, so your own recent commits say more.
 
 `pointer-tune eval` is older and answers a different question: its 12 cases are also written into
 the test simulators, so 100% there says that the plumbing works and nothing about a model.

@@ -69,7 +69,7 @@ async function tabGoesThroughWhatAnEditBroke(editor, model) {
     await until(async () => (await editor.ghost()).includes(`ariaLabel: '${label} changes',`), `the new line in ${file}`);
     await editor.press("Tab");
     await until(async () => (await editor.lines())[5] === `    ariaLabel: '${label} changes',`, `Tab to add it to ${file}`);
-    await until(async () => file === "cancel.ts" || /cancel\.ts/.test(await editor.status()), "the jump to the next file");
+    await until(async () => file === "cancel.ts" || /Tab -> .*cancel\.ts/.test(await editor.status()), "the jump to the next file");
   }
 }
 

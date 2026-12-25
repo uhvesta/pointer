@@ -161,9 +161,10 @@ record("nvim_tab_applied_edit_in_button_rs", button_after:find('aria_label: "Sav
   content = button_after,
 })
 
--- Chained after_accept jump to src/form.rs!
-wait_for(function() return pointer.has_prediction() end, 4000, "chained jump to form.rs")
+-- Chained after_accept jump to src/form.rs! A quick second <Tab> waits for it.
+assert(not pointer.has_prediction())
 press("<Tab>")
+wait_for(function() return vim.api.nvim_buf_get_name(0):find("form.rs", 1, true) end, 4000, "chained jump to form.rs")
 local cur_file2 = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
 record("nvim_tab_chain_jumped_to_form_rs", cur_file2 == "src/form.rs", { file = cur_file2 })
 

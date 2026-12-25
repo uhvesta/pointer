@@ -7,7 +7,7 @@ use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::PromptFormat;
 use pointer_tune::{
-    ExportFormat, RecipeTarget, baseline, compare_backends, evaluate_backend, export_dataset, format_bench, format_context, missing_context,
+    ExportFormat, RecipeTarget, baseline, compare_backends, evaluate_backend, missing_names, run_commits, export_dataset, format_bench, format_context, missing_context,
     format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench,
 };
 
@@ -90,6 +90,7 @@ fn main() -> Result<()> {
             let mut config_path: Option<PathBuf> = None;
             let mut names: Vec<String> = Vec::new();
             let (mut repeat, mut as_json, mut show, mut only_context) = (1, false, false, false);
+            let (mut commits, mut cases): (Option<PathBuf>, usize) = (None, 100);
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--config" => config_path = args.next().map(PathBuf::from),
@@ -99,9 +100,15 @@ fn main() -> Result<()> {
                     "--repeat" => repeat = args.next().unwrap_or_default().parse()?,
                     "--json" => as_json = true,
                     "--show" => show = true,
+                    "--commits" => commits = args.next().map(PathBuf::from),
+                    "--cases" => cases = args.next().unwrap_or_default().parse()?,
                     "--context" => only_context = true,
                     other => anyhow::bail!("unknown bench flag: {other}"),
                 }
+            }
+            if only_context && let Some(repo) = &commits {
+                print!("{}", missing_names(repo, cases, show)?);
+                return Ok(());
             }
             if only_context {
                 for format in [PromptFormat::EditSpan, PromptFormat::Zeta2_1, PromptFormat::Fim] {
@@ -116,6 +123,12 @@ fn main() -> Result<()> {
             let mut registry = BackendRegistry::from_config(&cfg)?;
             if names.is_empty() {
                 names.push(registry.active_name().to_owned());
+            }
+            if let Some(repo) = &commits {
+                for name in names {
+                    println!("{name}: {}", run_commits(&registry.switch(&name)?, repo, cases, show)?);
+                }
+                return Ok(());
             }
             let mut reports = vec![baseline()?];
             for name in names {

@@ -147,7 +147,7 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
     })
 }
 
-fn language_of(path: &str) -> &'static str {
+pub(crate) fn language_of(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or_default() {
         "rs" => "rust",
         "ts" => "typescript",

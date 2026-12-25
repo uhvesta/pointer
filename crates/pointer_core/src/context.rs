@@ -22,7 +22,7 @@ use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
-use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name};
+use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -432,6 +432,11 @@ impl WorkspaceContext {
     }
 
     /// The text of a file that is open or part of the project.
+    /// Whether `name` occurs anywhere in the project.
+    pub fn is_known_name(&self, name: &str) -> bool {
+        self.index.is_known(name)
+    }
+
     pub fn lines_of(&self, uri: &str) -> Option<&[String]> {
         let open = self.documents.get(uri).map(|document| document.lines.as_slice());
         open.or_else(|| self.index.file(uri).map(|file| file.lines.as_slice()))
@@ -972,8 +977,15 @@ impl WorkspaceContext {
 
         // 5. Compact outlines of unopened modules directly imported by the active file.
         if !imports.is_empty() && self.index.file_count() > 0 {
-            let imported_outlines = self.index.find_imported_outlines(imports, &open_uris, 3);
-            for (uri, outline) in imported_outlines {
+            // On an import, what the module there has to offer comes first.
+            let here = extract_import_tokens(active.lines.get(cursor.line..=cursor.line).unwrap_or_default());
+            let being_imported = self.index.find_exports(&here, &active.uri, 2);
+            let imported = self.index.find_imported_outlines(imports, &open_uris, 3);
+            let is_here = |uri: &str| being_imported.iter().any(|(here, _)| here == uri);
+            let others: Vec<_> = imported.into_iter().filter(|(uri, _)| !is_here(uri)).collect();
+            for (uri, outline, score) in (being_imported.into_iter().map(|(uri, outline)| (uri, outline, 150)))
+                .chain(others.into_iter().map(|(uri, outline)| (uri, outline, 60)))
+            {
                 let end_line = outline.lines().count();
                 raw_snippets.push(ContextSnippet {
                     uri,
@@ -981,7 +993,7 @@ impl WorkspaceContext {
                     end_line,
                     content: outline,
                     reason: "imported module outline".to_owned(),
-                    score: 60,
+                    score,
                 });
             }
         }
@@ -1506,14 +1518,7 @@ fn extract_import_tokens(lines: &[String]) -> BTreeSet<String> {
 }
 
 fn uri_matches_imports(uri: &str, imports: &BTreeSet<String>) -> bool {
-    let stem = uri
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(uri)
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let stem = module_name(uri);
     !stem.is_empty() && imports.contains(&stem)
 }
 

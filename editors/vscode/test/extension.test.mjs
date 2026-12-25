@@ -190,6 +190,22 @@ test("errors that arrive after the last key show where to go next", async () => 
   assert.deepEqual((await messages("pointer/predict")).map((p) => p.trigger), ["automatic", "diagnostics"]);
 });
 
+test("a quick second Tab waits for the next step instead of typing a tab", async () => {
+  const next = { uri: "b.rs", position: at(1, 0), reason: null };
+  const { host } = await start({
+    files: { "a.rs": "one\ntwo\n", "b.rs": "x\ny\n" },
+    actions: [editAction("a.rs", [edit(at(1, 0), at(1, 3), "2")], next), { kind: "jump", target: next }],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 3);
+  await host.type(" ");
+  const first = host.tab();
+  await waitFor(() => host.editor().document.text === "one \n2\n");
+  assert.notEqual(await host.tab(), "typed a tab");
+  await first;
+  assert.match(host.editor().document.uri.fsPath, /b\.rs$/);
+});
+
 test("after a jump, new lines are shown where they go", async () => {
   const { host } = await start({
     files: { "a.rs": "x\n", "b.rs": "fn b() {\n    one();\n}\n" },

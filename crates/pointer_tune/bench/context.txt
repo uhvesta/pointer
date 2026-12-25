@@ -542,3 +542,48 @@ export function applyDiscounts(cart: Cart, code?: string): number {
 }
 --- needs
 export function applyDiscounts(cart: Cart, code?: string): number {
+
+=== name-from-the-module-being-imported | src/agent.rs
+--- before
+use crate::config::Config;
+use crate::pool::Pool;
+use crate::request::Request;
+use crate::response::Response;
+
+pub struct Agent;
+--- now
+use crate::config::Config;
+use crate::pool::Pool;
+use crate::request::Request;
+use crate::response::Response;
+use crate::transport::{Conn‸
+
+pub struct Agent;
+--- disk src/config.rs
+pub struct Config;
+--- disk src/pool.rs
+pub struct Pool;
+--- disk src/request.rs
+pub struct Request;
+--- disk src/response.rs
+pub struct Response;
+--- disk src/transport/mod.rs
+pub use tcp::{TcpConnector, TcpStream};
+pub trait RunConnector {
+    fn one(&self);
+    fn two(&self);
+    fn three(&self);
+    fn four(&self);
+    fn five(&self);
+    fn six(&self);
+    fn seven(&self);
+    fn eight(&self);
+    fn nine(&self);
+    fn ten(&self);
+    fn eleven(&self);
+}
+pub struct ConnectionDetails;
+--- needs
+TcpConnector
+RunConnector
+ConnectionDetails

@@ -1,0 +1,409 @@
+//! `pointer-tune bench --commits <repo>`: edits that people really made, taken from the history of
+//! any git repository.
+//!
+//! The cases in `bench/cases.txt` were written for Pointer. These were not, so they say more, and
+//! run on one's own project they say what to expect there. A commit doesn't tell in which order its
+//! changes were typed. They are taken from top to bottom, file by file.
+//!
+//! - **line**: a line that the commit adds is typed for two fifths. What is the rest?
+//! - **next**: a change has just been made. Where and what is the next one in that file?
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
+use pointer_backends::MockBackend;
+use pointer_core::{
+    EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
+};
+
+use crate::bench::{Outcome, language_of};
+use crate::dataset::edit_similarity;
+use crate::eval::apply_text_edits;
+
+const MOST_FILES: usize = 40;
+const MOST_LINES: usize = 12;
+const MOST_CASES_PER_COMMIT: usize = 12;
+/// More changes than this in one file are a rewrite.
+const MOST_HUNKS: usize = 30;
+const LEAST_LINE_CHARS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Line,
+    Next,
+}
+
+/// A change to consecutive lines, at `start` in the file as it was.
+#[derive(Clone, Debug)]
+struct Hunk {
+    start: usize,
+    old: usize,
+    new: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    commit: String,
+    /// The project as it was before the commit.
+    project: Arc<Checkout>,
+    path: String,
+    kind: Kind,
+    /// Every state of every file up to now: `(path, text)`, oldest first.
+    history: Vec<(String, String)>,
+    cursor: Position,
+    /// The states that a suggestion may lead to.
+    wanted: Vec<String>,
+    /// Lines of this file where changes are still to come, as they are counted now.
+    places: Vec<usize>,
+}
+
+/// The files of one commit, in a folder of their own.
+#[derive(Debug)]
+struct Checkout(PathBuf);
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").arg("-C").arg(repo).args(args).stderr(Stdio::inherit()).output()?;
+    ensure!(output.status.success(), "git {} failed", args.join(" "));
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn check_out(repo: &Path, commit: &str) -> Result<Checkout> {
+    let folder = std::env::temp_dir().join(format!("pointer-commits-{}-{commit}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let checkout = Checkout(folder);
+    let mut archive = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["archive", "--format=tar", commit])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let tar = archive.stdout.take().context("no output from git archive")?;
+    let status = Command::new("tar").arg("-xf").arg("-").arg("-C").arg(&checkout.0).stdin(tar).status()?;
+    ensure!(archive.wait()?.success() && status.success(), "could not read {commit}");
+    Ok(checkout)
+}
+
+/// The changes to existing source files, from `git diff -U0`.
+fn parse_diff(diff: &str) -> Vec<(String, Vec<Hunk>)> {
+    let mut files: Vec<(String, Vec<Hunk>)> = Vec::new();
+    let mut is_known = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            is_known = false;
+        } else if let Some(path) = line.strip_prefix("+++ b/").filter(|_| is_known) {
+            files.push((path.to_owned(), Vec::new()));
+        } else if line.starts_with("--- a/") {
+            is_known = true;
+        } else if let Some(at) = line.strip_prefix("@@ -").filter(|_| is_known) {
+            let old = at.split(' ').next().unwrap_or_default();
+            let (start, count) = old.split_once(',').unwrap_or((old, "1"));
+            let (start, count): (usize, usize) = (start.parse().unwrap_or(0), count.parse().unwrap_or(0));
+            // Git names the line above when nothing is taken away.
+            let hunk = Hunk { start: if count == 0 { start } else { start.saturating_sub(1) }, old: count, new: Vec::new() };
+            if let Some((_, hunks)) = files.last_mut() {
+                hunks.push(hunk);
+            }
+        } else if let Some(text) = line.strip_prefix('+').filter(|_| is_known)
+            && let Some(hunk) = files.last_mut().and_then(|(_, hunks)| hunks.last_mut())
+        {
+            hunk.new.push(text.to_owned());
+        }
+    }
+    files.retain(|(path, hunks)| (1..=MOST_HUNKS).contains(&hunks.len()) && !["plaintext", "markdown", "json"].contains(&language_of(path)));
+    files
+}
+
+/// `text` with the first `count` hunks made.
+fn after(text: &[String], hunks: &[Hunk], count: usize) -> Vec<String> {
+    let mut lines = text.to_vec();
+    for hunk in hunks[..count].iter().rev() {
+        let end = (hunk.start + hunk.old).min(lines.len());
+        lines.splice(hunk.start.min(end)..end, hunk.new.iter().cloned());
+    }
+    lines
+}
+
+fn join(lines: &[String]) -> String {
+    lines.join("\n") + "\n"
+}
+
+fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
+    let parent = format!("{commit}^");
+    let files = parse_diff(&git(repo, &["diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", &parent, commit])?);
+    if files.is_empty() || files.len() > MOST_FILES {
+        return Ok(Vec::new());
+    }
+    let project = Arc::new(check_out(repo, &parent)?);
+    let mut cases = Vec::new();
+    let mut history: Vec<(String, String)> = Vec::new();
+    for (path, hunks) in &files {
+        let Ok(text) = std::fs::read_to_string(project.0.join(path)) else { continue };
+        let text: Vec<String> = text.lines().map(str::to_owned).collect();
+        history.push((path.clone(), join(&text)));
+        let mut shift = 0_isize;
+        for (k, hunk) in hunks.iter().enumerate() {
+            let now = after(&text, hunks, k);
+            let start = hunk.start.saturating_add_signed(shift);
+            let case = |kind, lines: &[String], cursor, wanted, places| Case {
+                commit: commit[..commit.len().min(10)].to_owned(),
+                project: Arc::clone(&project),
+                path: path.clone(),
+                kind,
+                history: history.iter().cloned().chain([(path.clone(), join(lines))]).collect(),
+                cursor,
+                wanted,
+                places,
+            };
+            let is_small = hunk.old.max(hunk.new.len()) <= MOST_LINES;
+            let is_code = |line: &String| {
+                let code = line.trim();
+                code.len() >= LEAST_LINE_CHARS && !["//", "#", "*", "/*", "--"].iter().any(|c| code.starts_with(c))
+            };
+            if is_small && hunk.old == 0 && let Some(j) = hunk.new.iter().position(is_code) {
+                let line: Vec<char> = hunk.new[j].chars().collect();
+                let indent = line.iter().take_while(|c| c.is_whitespace()).count();
+                let cut = indent + (line.len() - indent) * 2 / 5;
+                let mut lines = now.clone();
+                let typed = hunk.new[..j].iter().cloned().chain([line[..cut].iter().collect()]);
+                lines.splice(start..start, typed);
+                // This line, or this one and some of those that follow.
+                let wanted = (j + 1..=hunk.new.len()).map(|n| {
+                    let mut lines = now.clone();
+                    lines.splice(start..start, hunk.new[..n].iter().cloned());
+                    join(&lines)
+                });
+                cases.push(case(Kind::Line, &lines, Position::new(start + j, cut), wanted.collect(), Vec::new()));
+            }
+            if is_small && k > 0 {
+                let last = &hunks[k - 1];
+                let last_start = last.start.saturating_add_signed(shift - (last.new.len() as isize - last.old as isize));
+                let at = (last_start + last.new.len().max(1) - 1).min(now.len().saturating_sub(1));
+                let cursor = Position::new(at, now.get(at).map_or(0, |line| line.chars().count()));
+                let wanted = (k + 1..=hunks.len().min(k + 6)).map(|n| join(&after(&text, hunks, n))).collect();
+                let places = hunks[k..].iter().map(|h| h.start.saturating_add_signed(shift)).collect();
+                cases.push(case(Kind::Next, &now, cursor, wanted, places));
+            }
+            history.push((path.clone(), join(&after(&text, hunks, k + 1))));
+            shift += hunk.new.len() as isize - hunk.old as isize;
+        }
+    }
+    // A few from all over a large commit.
+    let step = cases.len().div_ceil(MOST_CASES_PER_COMMIT).max(1);
+    Ok(cases.into_iter().step_by(step).collect())
+}
+
+/// Up to `limit` cases from the latest commits of `repo`.
+fn collect(repo: &Path, limit: usize) -> Result<Vec<Case>> {
+    let commits = git(repo, &["rev-list", "--no-merges", "--min-parents=1", "-n", "400", "HEAD"])?;
+    let mut cases = Vec::new();
+    for commit in commits.lines() {
+        cases.extend(cases_of(repo, commit)?);
+        if cases.len() >= limit {
+            cases.truncate(limit);
+            return Ok(cases);
+        }
+    }
+    if cases.is_empty() {
+        bail!("no edits to source files in the history of {}", repo.display());
+    }
+    Ok(cases)
+}
+
+fn set_up(backend: &Arc<dyn PredictionBackend>, case: &Case) -> PointerEngine {
+    let config = EngineConfig { enable_calibration_gate: false, ..EngineConfig::default() };
+    let mut engine = PointerEngine::new(Arc::clone(backend), config);
+    engine.index_workspace(&case.project.0);
+    let mut open = BTreeSet::new();
+    for (version, (path, text)) in case.history.iter().enumerate() {
+        if open.insert(path) {
+            engine.did_open(path.clone(), language_of(path).into(), text, version as u64 + 1);
+        } else {
+            engine.did_change(path, text, version as u64 + 1);
+        }
+    }
+    engine.did_move_cursor(&case.path, case.cursor);
+    engine
+}
+
+fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
+    let now = &case.history[case.history.len() - 1].1;
+    match action {
+        PredictionAction::Keep => (Outcome::Silent, String::new()),
+        PredictionAction::Jump { target } => {
+            let line = target.position.line;
+            let is_there = target.uri == case.path && case.places.iter().any(|place| place.abs_diff(line) <= 2);
+            let outcome = if is_there { Outcome::Close } else { Outcome::Wrong };
+            (outcome, format!("jump to {}:{}", target.uri, line + 1))
+        }
+        PredictionAction::Edit { edits, .. } => {
+            let got = apply_text_edits(now, edits);
+            let shown = edits.iter().map(|e| format!("{}: {}", e.range.start.line + 1, e.new_text)).collect::<Vec<_>>();
+            let clean = |text: &str| text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+            if case.wanted.iter().any(|wanted| clean(wanted) == clean(&got)) {
+                return (Outcome::Right, String::new());
+            }
+            let is_near = |wanted: &String| {
+                1.0 - edit_similarity(&changed(now, &got, wanted).0, &changed(now, &got, wanted).1) <= 0.25
+            };
+            let outcome = if case.wanted.iter().any(is_near) { Outcome::Close } else { Outcome::Wrong };
+            (outcome, shown.join("\n"))
+        }
+    }
+}
+
+/// The parts of `got` and `wanted` that differ from each other or from `now`.
+fn changed(now: &str, got: &str, wanted: &str) -> (String, String) {
+    let texts = [now, got, wanted].map(|text| text.lines().collect::<Vec<_>>());
+    let shortest = texts.iter().map(Vec::len).min().unwrap_or(0);
+    let same = |at: &dyn Fn(&Vec<&str>, usize) -> String, i: usize| {
+        at(&texts[0], i) == at(&texts[1], i) && at(&texts[0], i) == at(&texts[2], i)
+    };
+    let top = (0..shortest).take_while(|&i| same(&|text, i| text[i].to_owned(), i)).count();
+    let below = (0..shortest - top).take_while(|&i| same(&|text, i| text[text.len() - 1 - i].to_owned(), i)).count();
+    let cut = |text: &Vec<&str>| text[top..text.len() - below].join("\n");
+    (cut(&texts[1]), cut(&texts[2]))
+}
+
+/// Ask `backend` for each case, and count how it does.
+pub fn run_commits(backend: &Arc<dyn PredictionBackend>, repo: &Path, limit: usize, show: bool) -> Result<String> {
+    let cases = collect(repo, limit)?;
+    let mut out = format!("{} edits from the history of {}\n", cases.len(), repo.display());
+    let mut details = String::new();
+    let mut waits = Vec::new();
+    for (kind, name) in [(Kind::Line, "rest of a line"), (Kind::Next, "next change")] {
+        let mut counts = [0_usize; 5];
+        let of_kind: Vec<&Case> = cases.iter().filter(|case| case.kind == kind).collect();
+        for case in &of_kind {
+            let mut engine = set_up(backend, case);
+            let (outcome, got) = match engine.predict(&case.path, case.cursor, TriggerKind::Automatic) {
+                Ok(prediction) => {
+                    waits.push(prediction.latency_ms);
+                    judge(case, &prediction.action)
+                }
+                Err(error) => (Outcome::Failed, format!("{error:#}")),
+            };
+            counts[outcome as usize] += 1;
+            if show && !got.is_empty() {
+                details.push_str(&format!("\n--- {} {}:{} {outcome:?}\n{got}\n", case.commit, case.path, case.cursor.line + 1));
+            }
+        }
+        let [right, close, wrong, silent, failed] = counts;
+        let share = |part: usize| part as f32 * 100.0 / of_kind.len().max(1) as f32;
+        out.push_str(&format!(
+            "{name:<15} {:>3}: {:>3.0}% exactly right, {:>3.0}% close, {:>3.0}% wrong, {:>3.0}% nothing",
+            of_kind.len(), share(right), share(close), share(wrong), share(silent)
+        ));
+        out.push_str(&if failed > 0 { format!(", {failed} failed\n") } else { "\n".to_owned() });
+    }
+    waits.sort_unstable();
+    out.push_str(&format!("median wait {} ms\n", waits.get(waits.len() / 2).copied().unwrap_or(0)));
+    Ok(out + &details)
+}
+
+/// Without a model: does the prompt hold the names that the rest of the line needs? Names that are
+/// new to the project are left out, because no prompt could hold them.
+pub fn missing_names(repo: &Path, limit: usize, show: bool) -> Result<String> {
+    let backend: Arc<dyn PredictionBackend> = Arc::new(MockBackend::new("none", PromptFormat::EditSpan, ""));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut needed, mut held, mut complete, mut lines) = (0, 0, 0, 0);
+    let mut details = String::new();
+    for case in collect(repo, limit)?.iter().filter(|case| case.kind == Kind::Line) {
+        let engine = set_up(&backend, case);
+        let Some(line) = case.wanted[0].lines().nth(case.cursor.line) else { continue };
+        let chars: Vec<char> = line.chars().collect();
+        let from = (0..=case.cursor.column).rev().take_while(|&i| i == case.cursor.column || is_word(chars[i])).last();
+        let rest: String = chars[from.unwrap_or(case.cursor.column)..].iter().collect();
+        let names: BTreeSet<&str> = rest
+            .split(|c| !is_word(c))
+            .filter(|name| name.len() >= 3 && !name.starts_with(|c: char| c.is_ascii_digit()))
+            .filter(|name| engine.workspace().is_known_name(name))
+            .collect();
+        let Some(prepared) = engine.prepare_prediction(&case.path, case.cursor, TriggerKind::Automatic) else { continue };
+        let words: BTreeSet<&str> = prepared.prompt.prompt.split(|c| !is_word(c)).collect();
+        let lacking: Vec<&str> = names.iter().filter(|name| !words.contains(*name)).copied().collect();
+        lines += 1;
+        needed += names.len();
+        held += names.len() - lacking.len();
+        complete += usize::from(lacking.is_empty());
+        if show && !lacking.is_empty() {
+            details.push_str(&format!("{} {}:{} lacks {}: {}\n", case.commit, case.path, case.cursor.line + 1, lacking.join(", "), line.trim()));
+        }
+    }
+    let share = |part: usize, whole: usize| part as f32 * 100.0 / whole.max(1) as f32;
+    Ok(format!(
+        "{complete} of {lines} prompts ({:.0}%) hold every known name that the rest of the line needs, {held} of {needed} names ({:.0}%)\n{details}",
+        share(complete, lines),
+        share(held, needed)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEFORE: &str = "fn alpha() {\n    one();\n}\n\nfn beta() {\n    two();\n}\n";
+    const AFTER: &str = "fn alpha() {\n    one();\n    report_total(all_items);\n}\n\nfn beta() {\n    two(1);\n}\n";
+
+    fn repo(name: &str) -> Checkout {
+        let folder = std::env::temp_dir().join(format!("pointer-repo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=a", "-c", "user.email=a@example.invalid", "-c", "core.autocrlf=false"];
+            let status = Command::new("git").arg("-C").arg(&folder).args(who).args(args).status().unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        for text in [BEFORE, AFTER] {
+            std::fs::write(folder.join("src/a.rs"), text).unwrap();
+            std::fs::write(folder.join("src/lib.rs"), "pub fn report_total(all_items: u8) {}\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "x"]);
+        }
+        Checkout(folder)
+    }
+
+    #[test]
+    fn a_commit_becomes_lines_to_finish_and_changes_to_follow() {
+        let repo = repo("cases");
+        let cases = collect(&repo.0, 10).unwrap();
+        let [line, next] = &cases[..] else { panic!("{cases:#?}") };
+        assert_eq!((line.kind, line.cursor), (Kind::Line, Position::new(2, 13)));
+        assert!(line.history.last().unwrap().1.contains("\n    report_to\n}"), "{line:#?}");
+        assert_eq!((next.kind, next.cursor.line, &next.places[..]), (Kind::Next, 2, &[6][..]));
+        assert_eq!(next.wanted, [AFTER]);
+
+        let edit = |line, from, to, text: &str| PredictionAction::Edit {
+            uri: "src/a.rs".into(),
+            edits: vec![pointer_core::TextEdit::new(
+                pointer_core::Range::new(Position::new(line, from), Position::new(line, to)),
+                text,
+            )],
+            next_jump: None,
+        };
+        assert_eq!(judge(line, &edit(2, 13, 13, "tal(all_items);")).0, Outcome::Right);
+        assert_eq!(judge(line, &edit(2, 13, 13, "tal(all_item);")).0, Outcome::Close);
+        assert_eq!(judge(line, &edit(2, 13, 13, "ast();")).0, Outcome::Wrong);
+        assert_eq!(judge(next, &edit(6, 8, 8, "1")).0, Outcome::Right);
+        assert_eq!(judge(next, &PredictionAction::Keep).0, Outcome::Silent);
+    }
+
+    #[test]
+    fn the_prompt_is_checked_for_the_names_of_the_line() {
+        let repo = repo("names");
+        let found = missing_names(&repo.0, 10, true).unwrap();
+        assert!(found.starts_with("1 of 1 prompts (100%)"), "{found}");
+        let silent: Arc<dyn PredictionBackend> =
+            Arc::new(MockBackend::new("silent", PromptFormat::EditSpan, "<|marker_1|><|marker_1|>"));
+        assert!(run_commits(&silent, &repo.0, 10, true).unwrap().contains("rest of a line    1:   0% exactly right"));
+    }
+}
