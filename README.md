@@ -88,7 +88,7 @@ Then add `editors/nvim`, for example with `lazy.nvim`:
   dir = "/path/to/pointer/editors/nvim",
   config = function()
     require("pointer").setup({
-      -- backend = "claude-haiku", -- any backend in your config; its active_backend by default
+      -- backend = "copilot/gpt-6-luna", -- any name that `pointerd --models` prints; by default your config's active_backend
     })
   end,
 }
@@ -105,9 +105,11 @@ The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down
 | Model | You need | Your code goes to |
 | --- | --- | --- |
 | Zeta 2.1, made for exactly this | a GPU with about 16 GB, and `vllm serve zed-industries/zeta-2.1 --max-model-len 8192` | nobody |
-| Claude Haiku, GPT-6 Luna or Gemini Flash-Lite | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` | that provider |
-| Qwen 2.5 Coder | Ollama; it only fills in text at the cursor | nobody |
-| GitHub Copilot | a Copilot plan, and `npm install` in `tools/copilot-bridge` | GitHub |
+| Any model of Anthropic, OpenAI or Google, such as Claude Haiku, GPT-6 Luna or Gemini Flash-Lite | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` | that provider |
+| Any model in Ollama, such as Qwen 2.5 Coder, which only fills in text at the cursor | Ollama | nobody |
+| Any model of your GitHub Copilot plan | `npm install` in `tools/copilot-bridge`, and to be signed in with `gh auth login` | GitHub |
+
+You don't have to list them anywhere. The menu asks each provider that you have a key, a plan or a server for what it has now, so a new model is there as soon as they add it, and one that your plan leaves out isn't. That goes for the suggestions and for the chat that writes the goal: in Neovim `:PointerBackend` and `:PointerChatModel` show the same list. `pointerd --models` prints it. Each model has a name such as `copilot/gpt-6-luna`, `openai/gpt-6-luna` or `ollama/qwen3:8b`, which works everywhere that a backend's name does: `pointer.backend` in VS Code, `backend` in Neovim, and `active_backend` or a fallback chain in your own config. Small, quick models suit completion best. A model that thinks is asked to do as little of that as it can.
 
 If suggestions don't come, `pointerd --test` tries the model and says why in plain words. `pointerd --doctor` checks every model in your config.
 

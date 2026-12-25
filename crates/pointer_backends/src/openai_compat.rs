@@ -7,7 +7,7 @@
 //! Can send `prediction: { type: "content", content }` (Predicted Outputs), which lets a server
 //! check the likely reply in one pass instead of writing it token by token.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -71,12 +71,14 @@ fn default_timeout_ms() -> u64 {
 pub struct OpenAiCompatBackend {
     config: OpenAiCompatConfig,
     http: Http,
+    /// The model turned the effort down, so it is no longer sent.
+    refuses_effort: AtomicBool,
 }
 
 impl OpenAiCompatBackend {
     pub fn new(config: OpenAiCompatConfig) -> Self {
         let http = Http::new(config.timeout_ms);
-        Self { config, http }
+        Self { config, http, refuses_effort: AtomicBool::new(false) }
     }
 
     /// The path to post to, and the body.
@@ -128,13 +130,14 @@ impl OpenAiCompatBackend {
 
         let at_openai = config.base_url.contains("://api.openai.com");
         let reasons = is_openai_reasoning_model(&config.model);
+        let effort = config.reasoning_effort.as_ref().filter(|_| !self.refuses_effort.load(Ordering::Relaxed));
         // OpenAI answers 400 to an effort for a model that doesn't reason.
-        if let Some(effort) = config.reasoning_effort.as_ref().filter(|_| reasons || !at_openai) {
+        if let Some(effort) = effort.filter(|_| reasons || !at_openai) {
             body["reasoning_effort"] = json!(effort);
         }
         if reasons {
             // These reject `max_tokens`, `temperature`, `stop` and `prediction`.
-            let spare = if config.reasoning_effort.as_deref() == Some("none") { 0 } else { REASONING_TOKENS };
+            let spare = if effort.is_some_and(|effort| effort == "none") { 0 } else { REASONING_TOKENS };
             body["max_completion_tokens"] = json!(prompt.max_tokens + spare);
             return body;
         }
@@ -150,6 +153,19 @@ impl OpenAiCompatBackend {
     }
 
     fn send(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
+        let answer = self.ask(prompt, cancel);
+        // Models differ in the least effort that they take, and one that isn't listed anywhere says so.
+        let is_refused = |error: &anyhow::Error| {
+            let error = format!("{error:#}");
+            error.contains("answered 400") && error.contains("reasoning_effort")
+        };
+        if answer.as_ref().is_err_and(is_refused) && !self.refuses_effort.swap(true, Ordering::Relaxed) {
+            return self.ask(prompt, cancel);
+        }
+        answer
+    }
+
+    fn ask(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
         let started = Instant::now();
         let (path, body) = self.request(prompt);
         let auth = api_key(&self.config.base_url, self.config.api_key.as_deref(), self.config.api_key_env.as_deref())?
@@ -287,6 +303,19 @@ mod tests {
         assert!(body["reasoning_effort"].is_null());
         assert!(!is_openai_reasoning_model("gpt-4o") && !is_openai_reasoning_model("olmo"));
         assert!(is_openai_reasoning_model("o4-mini") && is_openai_reasoning_model("gpt-5"));
+    }
+
+    #[test]
+    fn an_effort_that_the_model_refuses_is_left_out() {
+        let refusal = r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'none'"}}"#;
+        let answer = || (200, sse(&[json!({ "choices": [{ "delta": { "content": "x" } }] })]));
+        let (url, sent) = serve(vec![(400, refusal.into()), answer(), answer()]);
+        let backend = backend(&url, json!({ "model": "gpt-7", "reasoning_effort": "none" }));
+        for _ in 0..2 {
+            assert_eq!(backend.complete(&prompt(PromptFormat::EditSpan)).unwrap().text, "x");
+        }
+        let efforts: Vec<Value> = sent.iter().map(|sent| sent.body["reasoning_effort"].clone()).collect();
+        assert_eq!(efforts, [json!("none"), Value::Null, Value::Null]);
     }
 
     #[test]

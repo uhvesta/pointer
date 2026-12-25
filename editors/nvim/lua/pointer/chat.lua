@@ -38,7 +38,7 @@ local function send(bufnr, backend)
   local root = project.root
   append(bufnr, { "", "_Thinking…_" })
   local at = vim.api.nvim_buf_line_count(bufnr) - 1
-  rpc.request("pointer/chat", { text = said, goal = sent_with, backend = backend }, function(err, answer)
+  rpc.request("pointer/chat", { text = said, goal = sent_with, backend = backend() }, function(err, answer)
     waiting = false
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
     vim.api.nvim_buf_set_lines(bufnr, at - 1, at + 1, false, {})
@@ -58,7 +58,8 @@ local function send(bufnr, backend)
   end)
 end
 
--- `said` is the first message, for someone who knows it already. `done` is called when the goal is set.
+-- `said` is the first message, for someone who knows it already. `backend` tells which model to talk
+-- with. `done` is called when the goal is set.
 function M.open(said, backend, done)
   goal.refresh(function()
     local bufnr, name = project.buffer(NAME)

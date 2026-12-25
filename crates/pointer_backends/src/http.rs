@@ -36,6 +36,17 @@ impl Http {
         Self { agent, timeout }
     }
 
+    /// GET one JSON object.
+    pub(crate) fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Value> {
+        let mut request = self.agent.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = request.call().with_context(|| format!("request to {url} failed"))?;
+        refuse_errors(url, &mut response)?;
+        response.body_mut().read_json().with_context(|| format!("{url} did not answer with JSON"))
+    }
+
     /// POST `body` and collect the text of the reply, whether it streams or comes as one object.
     /// `read` is called for each JSON message, and says whether to go on.
     pub(crate) fn text(
@@ -54,16 +65,21 @@ impl Http {
             request = request.header(*name, *value);
         }
         let mut response = request.send_json(body).with_context(|| format!("request to {url} failed"))?;
-        let status = response.status().as_u16();
-        if status >= 400 {
-            let detail = response.body_mut().read_to_string().unwrap_or_default();
-            let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-            bail!("{url} answered {status}: {}", detail.chars().take(MAX_ERROR_CHARS).collect::<String>());
-        }
+        refuse_errors(url, &mut response)?;
         let mut reply = Reply::default();
         read_messages(response.into_body().into_reader(), cancel, |message| read(message, &mut reply))?;
         Ok(reply)
     }
+}
+
+fn refuse_errors(url: &str, response: &mut ureq::http::Response<ureq::Body>) -> Result<()> {
+    let status = response.status().as_u16();
+    if status >= 400 {
+        let detail = response.body_mut().read_to_string().unwrap_or_default();
+        let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        bail!("{url} answered {status}: {}", detail.chars().take(MAX_ERROR_CHARS).collect::<String>());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -142,11 +158,14 @@ pub(crate) fn api_key(url: &str, inline: Option<&str>, env: Option<&str>) -> Res
         .map(str::to_owned)
         .or_else(|| env.and_then(|name| std::env::var(name).ok()))
         .filter(|key| !key.is_empty());
-    let is_local = ["//127.", "//localhost", "//[::1]", "//0.0.0.0"].iter().any(|host| url.contains(host));
     match env {
-        Some(name) if key.is_none() && !is_local => bail!("no API key: `{name}` is not set"),
+        Some(name) if key.is_none() && !is_local(url) => bail!("no API key: `{name}` is not set"),
         _ => Ok(key),
     }
+}
+
+pub(crate) fn is_local(url: &str) -> bool {
+    ["//127.", "//localhost", "//[::1]", "//0.0.0.0"].iter().any(|host| url.contains(host))
 }
 
 pub(crate) fn join_url(base: &str, path: &str) -> String {
@@ -201,7 +220,7 @@ pub(crate) mod testing {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let path = first.split(' ').nth(1).unwrap().to_owned();
-                let _ = tx.send(Sent { path, headers, body: serde_json::from_slice(&body).unwrap() });
+                let _ = tx.send(Sent { path, headers, body: serde_json::from_slice(&body).unwrap_or_default() });
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",

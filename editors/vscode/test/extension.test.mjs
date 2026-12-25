@@ -413,6 +413,36 @@ test("choosing a model asks for its key, keeps it out of the settings, and shows
   assert.ok(!JSON.stringify(host.settings).includes("good"));
 });
 
+test("every model that a provider has can be chosen, for the suggestions and for the chat", async () => {
+  const model = (backend, label, can_chat = true) => ({ backend, label, can_chat });
+  const copilot = [model("copilot-sdk", "GPT-6 Luna"), model("copilot/mai", "MAI Code"), model("copilot/fim", "Filler", false)];
+  process.env.FAKE_PROVIDERS = JSON.stringify([
+    { prefix: "copilot", label: "GitHub Copilot", models: copilot },
+    { prefix: "openai", label: "OpenAI", models: [], problem: "refused the key" },
+  ]);
+  cleanups.push(() => delete process.env.FAKE_PROVIDERS);
+  const secrets = keep();
+  await secrets.store("pointer.ANTHROPIC_API_KEY", "good");
+  const { host, handle, messages } = await start({ files: {}, secrets });
+  host.pickLabels("MAI Code");
+  await host.vscode.commands.executeCommand("pointer.setUp");
+  assert.deepEqual(host.listed(), [
+    "Zeta 2.1 on this computer", "Claude Haiku 5.5", "mine",
+    "GitHub Copilot", "GPT-6 Luna", "MAI Code", "Filler",
+    "OpenAI", "$(warning) Not available",
+  ]);
+  assert.equal(host.settings.backend, "copilot/mai");
+  assert.equal((await messages("pointer/initialize")).at(-1).backend, "copilot/mai");
+  assert.match(handle.getStatusBarText(), /MAI Code \(Copilot\)/);
+
+  host.pickLabels("GPT-6 Luna");
+  await host.vscode.commands.executeCommand("pointer.chat");
+  host.panels[0].say({ type: "model" });
+  await waitFor(() => host.settings.chatBackend);
+  assert.ok(!host.listed().includes("Filler"));
+  assert.deepEqual([host.settings.chatBackend, host.settings.backend], ["copilot-sdk", "copilot/mai"]);
+});
+
 test("without a model it offers to choose one, once", async () => {
   process.env.FAKE_NOT_READY = "yes";
   cleanups.push(() => delete process.env.FAKE_NOT_READY);

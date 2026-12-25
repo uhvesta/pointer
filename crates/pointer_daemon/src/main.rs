@@ -1,7 +1,7 @@
 //! `pointerd`: Editor-agnostic Next Edit Prediction daemon.
 //!
 //! Usage:
-//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --test | --init | --trust]
+//!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --models | --test | --init | --trust]
 
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
-use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor, test_backend};
+use pointer_daemon::doctor::{format_doctor_table, format_models, generate_init_config, run_doctor, test_backend};
 use pointer_daemon::protocol::{DaemonState, serve_connection};
 
 fn main() -> Result<()> {
@@ -21,6 +21,7 @@ fn main() -> Result<()> {
     let mut init_mode = false;
     let mut trust_mode = false;
     let mut test_mode = false;
+    let mut models_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -32,9 +33,10 @@ fn main() -> Result<()> {
             "--init" => init_mode = true,
             "--trust" => trust_mode = true,
             "--test" => test_mode = true,
+            "--models" => models_mode = true,
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --test | --init | --trust]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --models | --test | --init | --trust]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -77,7 +79,7 @@ fn main() -> Result<()> {
     let mut cfg = match config_path {
         Some(path) => PointerConfig::load_from_path(&path)?,
         // An editor says itself which project it is in, and that can change.
-        None if !doctor_mode && !test_mode => PointerConfig::load_default(None),
+        None if !doctor_mode && !test_mode && !models_mode => PointerConfig::load_default(None),
         None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
     };
     if let Some(name) = backend_override {
@@ -87,6 +89,11 @@ fn main() -> Result<()> {
     if doctor_mode {
         let report = run_doctor(&cfg, &cfg.active_backend);
         print!("{}", format_doctor_table(&report));
+        return Ok(());
+    }
+
+    if models_mode {
+        print!("{}", format_models(&cfg.offered_models()));
         return Ok(());
     }
 

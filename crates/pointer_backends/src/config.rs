@@ -240,6 +240,7 @@ impl Default for PointerConfig {
                     model: "gpt-6-luna".to_owned(),
                     prompt_format: PromptFormat::EditSpan,
                     timeout_ms: 30_000,
+                    reasoning_effort: None,
                 }),
                 BackendSpec::Mock {
                     name: "mock".to_owned(),
@@ -269,9 +270,14 @@ impl PointerConfig {
         self.find_chat(name, 4)
     }
 
+    /// Whether the backend called `name` can hold a conversation.
+    pub fn can_chat(&self, name: &str) -> bool {
+        self.chat_backend(name).is_some()
+    }
+
     fn find_chat(&self, name: &str, depth: usize) -> Option<Arc<dyn PredictionBackend>> {
         let depth = depth.checked_sub(1)?;
-        let mut spec = self.backends.iter().find(|spec| spec.name() == name)?.clone();
+        let mut spec = self.spec(name)?;
         let only_completes = |format: PromptFormat| matches!(format, PromptFormat::Zeta2_1 | PromptFormat::Fim);
         let timeout = match &mut spec {
             BackendSpec::Router { fast, deep, .. } => {
@@ -290,7 +296,10 @@ impl PointerConfig {
             BackendSpec::Ollama(c) => &mut c.timeout_ms,
             BackendSpec::Gemini(c) => &mut c.timeout_ms,
             BackendSpec::Anthropic(c) => &mut c.timeout_ms,
-            BackendSpec::CopilotSdk(c) => &mut c.timeout_ms,
+            BackendSpec::CopilotSdk(c) => {
+                c.reasoning_effort.get_or_insert_with(|| "default".to_owned());
+                &mut c.timeout_ms
+            }
             BackendSpec::Command(_) | BackendSpec::Mock { .. } => return spec.build_leaf(),
         };
         *timeout = (*timeout).max(CHAT_TIMEOUT_MS);
@@ -343,6 +352,7 @@ impl PointerConfig {
 
 /// Runtime registry of instantiated backends supporting instant hot-swapping.
 pub struct BackendRegistry {
+    config: PointerConfig,
     backends: BTreeMap<String, Arc<dyn PredictionBackend>>,
     active: String,
 }
@@ -354,6 +364,19 @@ impl BackendRegistry {
         for spec in &config.backends {
             if let Some(b) = spec.build_leaf() {
                 backends.insert(spec.name().to_owned(), b);
+            }
+        }
+        // Any model of a provider can be named without a backend of its own.
+        let members = config.backends.iter().flat_map(|spec| match spec {
+            BackendSpec::DualStage { localizer, editor, .. } => vec![localizer, editor],
+            BackendSpec::Fallback { backends, .. } => backends.iter().collect(),
+            BackendSpec::Router { fast, deep, .. } => vec![fast, deep],
+            _ => Vec::new(),
+        });
+        for name in members.chain([&config.active_backend]) {
+            let leaf = || config.spec(name).and_then(|spec| spec.build_leaf());
+            if !backends.contains_key(name) && let Some(leaf) = leaf() {
+                backends.insert(name.clone(), leaf);
             }
         }
         // Pass 2: composite DualStage, Fallback, and Router backends.
@@ -423,6 +446,7 @@ impl BackendRegistry {
             ));
         }
         Ok(Self {
+            config: config.clone(),
             backends,
             active: config.active_backend.clone(),
         })
@@ -443,7 +467,14 @@ impl BackendRegistry {
         self.backends.keys().cloned().collect()
     }
 
+    /// Use the backend called `name`: one from the config, or any model of a provider, such as
+    /// `copilot/gpt-6-luna`.
     pub fn switch(&mut self, name: &str) -> Result<Arc<dyn PredictionBackend>> {
+        if !self.backends.contains_key(name)
+            && let Some(leaf) = self.config.spec(name).and_then(|spec| spec.build_leaf())
+        {
+            self.register(leaf);
+        }
         let backend = self
             .backends
             .get(name)

@@ -94,6 +94,7 @@ fn build_realistic_config(neon_base_url: String) -> PointerConfig {
                 model: "gpt-4.1".to_owned(),
                 prompt_format: PromptFormat::StructuredJson,
                 timeout_ms: 30_000,
+                reasoning_effort: None,
             }),
             BackendSpec::OpenAiCompat(OpenAiCompatConfig {
                 name: "gemini-neon".to_owned(),

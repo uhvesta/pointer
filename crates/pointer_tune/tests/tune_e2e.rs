@@ -36,6 +36,7 @@ fn copilot_sim_backend() -> Arc<CopilotSdkBackend> {
         model: "gpt-4.1".to_owned(),
         prompt_format: PromptFormat::StructuredJson,
         timeout_ms: 30_000,
+        reasoning_effort: None,
     }))
 }
 

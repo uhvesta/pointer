@@ -38,6 +38,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     "pointer/goal": () => ({ result: goal }),
     "pointer/setGoal": () => ({ result: goal }),
     "pointer/chat": () => ({ text: `About ${params.text}: which port?`, goal: `${params.goal}\n- ${params.text}`.trim() }),
+    "pointer/models": () => ({ providers: JSON.parse(process.env.FAKE_PROVIDERS ?? "[]") }),
     "pointer/chatModels": () => ({ active: params.backend ?? active, available: ["claude-haiku", "mine"] }),
     "pointer/trustConfig": () => ({ active_backend: "project", available_backends: ["project"] }),
     "pointer/predict": () => {

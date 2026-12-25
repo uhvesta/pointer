@@ -299,6 +299,15 @@ rl.on("line", async (line) => {
     const req = JSON.parse(trimmed);
     if (req.cancel !== undefined) return;
     if (LATENCY_MS > 0) await sleep(LATENCY_MS);
+    if (req.list === "models") {
+      const models = [
+        { id: "gpt-4.1", name: "GPT-4.1" },
+        { id: "mai-code-sim", name: "MAI Code (stand-in)", billing: { multiplier: 0.25 } },
+        { id: "off-sim", name: "Turned off", policy: { state: "disabled" } },
+      ];
+      process.stdout.write(`${JSON.stringify({ id: req.id, models })}\n`);
+      return;
+    }
     const text = answerInTalk(req.prompt || "") ?? JSON.stringify(inferPrediction(req.prompt || ""));
     process.stdout.write(`${JSON.stringify({ id: req.id, text })}\n`);
   } catch (err) {

@@ -223,11 +223,30 @@ record("nvim_zero_latency_forward_stability", spec_pred and spec_pred.from_cache
 })
 
 -- Switch back to Copilot SDK for power-user Scenarios 9-12
--- Without a name, it asks which one.
-vim.ui.select = function(names, _, choose)
-  choose(vim.tbl_contains(names, "copilot-sdk") and "copilot-sdk" or nil)
+-- Without a name, it asks which one, with every model that the Copilot plan has.
+local function pick_model(command, backend)
+  local offered
+  vim.ui.select = function(items, options, choose)
+    offered = vim.tbl_map(options.format_item, items)
+    choose(vim.tbl_filter(function(item) return item.backend == backend end, items)[1])
+  end
+  vim.cmd(command)
+  wait_for(function() return offered end, 15000, "the list of models")
+  return table.concat(offered, "\n")
 end
-vim.cmd("PointerBackend")
+local function active_backend()
+  local status
+  rpc.request("pointer/status", {}, function(_, res) status = res.status end)
+  wait_for(function() return status end, 2000, "status")
+  return status.active_backend
+end
+local offered_models = pick_model("PointerBackend", "copilot/mai-code-sim")
+local picked_backend = active_backend()
+record("nvim_every_copilot_model_can_be_picked", picked_backend == "copilot/mai-code-sim"
+  and offered_models:find("MAI Code (stand-in) · GitHub Copilot · costs 0.25x the base rate", 1, true) ~= nil
+  and not offered_models:find("Turned off", 1, true), { offered = offered_models, active = picked_backend })
+pick_model("PointerChatModel", "copilot-sdk")
+pick_model("PointerBackend", "copilot-sdk")
 vim.wait(100)
 
 -- === Scenario 9: Multi-hunk surgical rename (line 3 untouched) ===
@@ -592,7 +611,7 @@ record(
 
 -- === Scenario 22: the goal is worked out in a talk, changed by hand, and counts once it is written ===
 local chat_done = false
-require("pointer.chat").open(nil, "copilot-sdk", function() chat_done = true end)
+require("pointer.chat").open(nil, function() return "copilot-sdk" end, function() chat_done = true end)
 wait_for(function() return vim.fn.bufwinid("pointer://chat") ~= -1 and vim.fn.bufwinid("pointer://goal") ~= -1 end, 2000, "the chat")
 local talk = vim.fn.bufnr("pointer://chat")
 local chat_starts_here = vim.api.nvim_get_current_buf() == talk

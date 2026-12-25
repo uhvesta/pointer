@@ -417,6 +417,20 @@ fn read_requests<R: BufRead, W: Write + Send + 'static>(
                     write_shared(&writer, &response, framing);
                 });
             }
+            // This asks the providers.
+            "pointer/models" => {
+                let Some(id) = req.id else { continue };
+                let config = state.lock().expect("daemon mutex").config.clone();
+                let writer = Arc::clone(writer);
+                std::thread::spawn(move || {
+                    let providers = config.offered_models().into_iter().map(|provider| {
+                        let problem = provider.problem.as_deref().map(explain);
+                        json!({ "prefix": provider.prefix, "label": provider.label, "models": provider.models, "problem": problem, "detail": provider.problem })
+                    });
+                    let response = RpcResponse::ok(id, json!({ "providers": providers.collect::<Vec<_>>() }));
+                    write_shared(&writer, &response, framing);
+                });
+            }
             "pointer/chat" => {
                 let Some(id) = req.id else { continue };
                 let (state, writer) = (Arc::clone(state), Arc::clone(writer));
@@ -644,7 +658,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
         // The models that can hold a conversation, and the one that would now.
         "pointer/chatModels" => {
             let names = guard.config.backends.iter().map(|spec| spec.name());
-            let can_chat: Vec<&str> = names.filter(|name| guard.config.chat_backend(name).is_some()).collect();
+            let can_chat: Vec<&str> = names.filter(|name| guard.config.can_chat(name)).collect();
             let active = guard.chat_backend(params["backend"].as_str()).map(|backend| backend.name().to_owned()).ok();
             Ok(json!({ "active": active, "available": can_chat }))
         }

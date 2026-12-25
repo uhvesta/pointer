@@ -235,6 +235,9 @@ export function createPointerExtension(vscode) {
     return vscode.commands.executeCommand("explorer.newFile");
   }
 
+  /** Every model of every provider that can be used now. The daemon asks them, which takes a moment. */
+  const offeredModels = () => client.request("pointer/models", {});
+
   const chatModels = () => client.request("pointer/chatModels", { backend: settings.chatBackend });
 
   const chat = createGoalChat(vscode, {
@@ -248,7 +251,10 @@ export function createPointerExtension(vscode) {
       const title = "Which model should you work out the goal with? A bigger one can take its time here.";
       const keys = async () => JSON.stringify(await storedKeys(context.secrets));
       const before = await keys();
-      const backend = await chooseModel(vscode, { available, active, secrets: context.secrets, title });
+      const offered = offeredModels().then(({ providers }) => ({
+        providers: providers.map((provider) => ({ ...provider, models: provider.models.filter((model) => model.can_chat) })),
+      }));
+      const backend = await chooseModel(vscode, { available, active, offered, secrets: context.secrets, title });
       if (!backend) return false;
       settings.chatBackend = backend;
       await vscode.workspace.getConfiguration("pointer").update("chatBackend", backend, true);
@@ -824,9 +830,13 @@ export function createPointerExtension(vscode) {
   /** Pick a model, start using it, and show that it works. */
   async function setUp() {
     if (!client.running) return offerDaemon("it isn't running");
-    const { available_backends: available } = await client.request("pointer/status", {});
-    const backend = await chooseModel(vscode, { available, active: backendName, secrets: context.secrets });
+    const backend = await pickModel();
     return backend ? useModel(backend) : null;
+  }
+
+  async function pickModel() {
+    const { available_backends: available } = await client.request("pointer/status", {});
+    return chooseModel(vscode, { available, active: backendName, offered: offeredModels(), secrets: context.secrets });
   }
 
   async function useModel(backend) {
@@ -1115,13 +1125,7 @@ export function createPointerExtension(vscode) {
       command("pointer.testModel", tryModel),
       command("pointer.toggle", toggle),
       command("pointer.switchBackend", async (name) => {
-        let target = name;
-        if (!target) {
-          const st = await client.request("pointer/status", {});
-          target = await vscode.window.showQuickPick(st.available_backends, {
-            placeHolder: `Active: ${st.status.active_backend}. Pick a Pointer backend`,
-          });
-        }
+        const target = name || (await pickModel());
         if (!target) return null;
         const res = await client.request("pointer/switchBackend", { name: target });
         backendName = res.active_backend;

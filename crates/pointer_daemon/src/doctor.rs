@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pointer_backends::{BackendSpec, PointerConfig, retirement_notice};
+use pointer_backends::{BackendSpec, PointerConfig, Provider, retirement_notice};
 use pointer_core::{
     EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
 };
@@ -24,8 +24,12 @@ pub struct BackendHealth {
 
 /// Inspect every backend in `config` without making expensive LLM inference calls.
 pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealth> {
-    let mut out = Vec::with_capacity(config.backends.len());
-    for spec in &config.backends {
+    let mut specs = config.backends.clone();
+    if specs.iter().all(|spec| spec.name() != active_name) {
+        specs.extend(config.spec(active_name));
+    }
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in &specs {
         let name = spec.name().to_owned();
         let active = name == active_name;
         let (kind, ready, detail) = match spec {
@@ -79,8 +83,8 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
                 ("command", ok, msg)
             }
             BackendSpec::DualStage { localizer, editor, .. } => {
-                let has_loc = config.backends.iter().any(|b| b.name() == localizer);
-                let has_ed = config.backends.iter().any(|b| b.name() == editor);
+                let has_loc = config.spec(localizer).is_some();
+                let has_ed = config.spec(editor).is_some();
                 let ok = has_loc && has_ed;
                 let msg = if ok {
                     format!("localizer `{localizer}` -> editor `{editor}`")
@@ -92,7 +96,7 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
             BackendSpec::Fallback { backends: members, .. } => {
                 let existing: Vec<&str> = members
                     .iter()
-                    .filter(|m| config.backends.iter().any(|b| b.name() == m.as_str()))
+                    .filter(|m| config.spec(m).is_some())
                     .map(String::as_str)
                     .collect();
                 let all_present = existing.len() == members.len() && !members.is_empty();
@@ -104,8 +108,8 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
                 ("fallback", all_present, msg)
             }
             BackendSpec::Router { fast, deep, complexity_chars, .. } => {
-                let has_fast = config.backends.iter().any(|b| b.name() == fast);
-                let has_deep = config.backends.iter().any(|b| b.name() == deep);
+                let has_fast = config.spec(fast).is_some();
+                let has_deep = config.spec(deep).is_some();
                 let ok = has_fast && has_deep;
                 let msg = if ok {
                     format!("fast `{fast}` / deep `{deep}` (threshold {complexity_chars} chars)")
@@ -193,7 +197,11 @@ pub fn explain(error: &str) -> &'static str {
     let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
     if has(&["only completes code"]) {
         "This model only completes code. Choose another one to talk with, or type the goal yourself."
-    } else if has(&["is not set", "no API key", "No GitHub OAuth token"]) {
+    } else if has(&["not installed", "Cannot find package"]) {
+        "GitHub Copilot needs its SDK. Run `npm install` in tools/copilot-bridge of your Pointer checkout."
+    } else if has(&["Not authenticated", "No GitHub OAuth token"]) {
+        "You aren't signed in to GitHub Copilot on this computer. Run `gh auth login` in a terminal, or `/login` in Copilot CLI."
+    } else if has(&["is not set", "no API key"]) {
         "Pointer has no key for this model yet."
     } else if has(&["answered 401", "answered 403"]) {
         "The model's provider refused the API key."
@@ -293,6 +301,25 @@ pub fn format_doctor_table(report: &[BackendHealth]) -> String {
             "[{marker}] {} ({}){active}: {}\n",
             item.name, item.kind, item.detail
         ));
+    }
+    out
+}
+
+/// Every model that can be used now, by the name to choose it by.
+pub fn format_models(providers: &[Provider]) -> String {
+    let mut out = String::new();
+    for Provider { label, models, problem, .. } in providers {
+        out.push_str(&format!("{label}\n"));
+        for model in models {
+            let note = model.note.as_ref().map(|note| format!(", {note}")).unwrap_or_default();
+            out.push_str(&format!("  {}  ({}{note})\n", model.backend, model.label));
+        }
+        if let Some(problem) = problem {
+            out.push_str(&format!("  {}\n  {problem}\n", explain(problem)));
+        }
+    }
+    if providers.is_empty() {
+        out.push_str("No provider has a model that can be used yet.\n");
     }
     out
 }
@@ -403,6 +430,13 @@ mod tests {
             }
         }
         serves_the_right_model(&config, "zeta")
+    }
+
+    #[test]
+    fn the_active_model_is_looked_at_even_if_only_its_provider_is_configured() {
+        let report = run_doctor(&PointerConfig::default(), "copilot/some-model");
+        let active: Vec<&BackendHealth> = report.iter().filter(|health| health.active).collect();
+        assert_eq!((active.len(), active[0].kind.as_str()), (1, "copilot_sdk"));
     }
 
     #[test]
