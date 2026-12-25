@@ -71,6 +71,8 @@ You can write from the top down as well. Write `main.go` first, with calls to a 
 
 The status bar item is also where you change or test the model, and turn Pointer off everywhere or for one language.
 
+You can also leave code out while you write, and `Tab` leads back to it: a body with nothing in it but a `TODO` comment or a "not implemented" error, or `todo!()` in Rust. This is for what you have just left out. An older one is offered only when you ask, with **Pointer: Write What's Missing** or `:PointerMissing`, and a TODO next to code that works is taken as a note to yourself.
+
 ### Neovim (0.9 or later)
 
 ```sh

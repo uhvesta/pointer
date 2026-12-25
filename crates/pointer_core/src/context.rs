@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::blanks::{Blank, find_blanks};
 use crate::breakage::{Breakage, find_breakages};
 use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
 use crate::manifest::{Manifest, covers, is_manifest};
@@ -219,6 +220,8 @@ pub struct PredictionContext {
     pub goal: Option<Arc<str>>,
     /// What this file lacks that other code uses already.
     pub to_write: Option<ToWrite>,
+    /// Where the cursor is they left code out, and now they want it.
+    pub blank: Option<Blank>,
     /// What the project is called and depends on.
     pub manifest: Option<String>,
 }
@@ -778,6 +781,8 @@ impl WorkspaceContext {
             let at = jump_candidates.iter().take_while(|c| c.broken_by_edit).count();
             let is_here = |m: &&Missing| m.uri == uri && to_write.as_ref().is_some_and(|w| w.is_here);
             let new = missing.iter().filter(|m| !is_here(m)).take(MOST_MISSING).map(offer);
+            let blanks = self.blanks(uri, clamped_cursor.line, is_asked);
+            let new = new.chain(blanks.iter().take(MOST_MISSING).map(|(uri, blank)| self.offer_blank(uri, blank)));
             jump_candidates.splice(at..at, new.collect::<Vec<_>>());
             jump_candidates.truncate(config.max_jump_candidates);
         }
@@ -846,6 +851,7 @@ impl WorkspaceContext {
             git: self.git.clone(),
             goal: self.goal.clone(),
             to_write,
+            blank: self.blank_at(uri, clamped_cursor.line),
             manifest: self.manifest_for(uri).map(|(at, manifest)| manifest.describe(at)),
         })
     }
@@ -880,6 +886,59 @@ impl WorkspaceContext {
             }
         }
         found
+    }
+
+    /// Where the user left code out, that in file `uri` first, apart from where the cursor is. Unless
+    /// they asked, only what they have written since they opened the file counts. One from before may
+    /// be there for a reason, and people leave most of those alone.
+    fn blanks(&self, uri: &str, cursor_line: usize, is_asked: bool) -> Vec<(DocumentUri, Blank)> {
+        const MOST_FILES: usize = 5;
+        let mut sources: Vec<&DocumentState> =
+            self.documents.values().filter(|doc| is_asked || doc.lines != doc.opened).collect();
+        sources.sort_by_key(|doc| (doc.uri != uri, std::cmp::Reverse(doc.last_touched)));
+        let mut found = Vec::new();
+        for doc in sources.into_iter().take(MOST_FILES) {
+            for blank in find_blanks(&doc.lines, doc.code(), &doc.uri) {
+                let is_here = doc.uri == uri && blank.line == cursor_line;
+                if !is_here && (is_asked || !doc.opened.contains(&doc.lines[blank.line])) {
+                    found.push((doc.uri.clone(), blank));
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn blank_at(&self, uri: &str, line: usize) -> Option<Blank> {
+        let doc = self.documents.get(uri)?;
+        // Most lines hold none of these, and looking at a whole long file takes a moment.
+        let text = doc.lines.get(line)?.to_lowercase();
+        if !["todo", "fixme", "implemented"].iter().any(|word| text.contains(word)) {
+            return None;
+        }
+        find_blanks(&doc.lines, doc.code(), uri).into_iter().find(|blank| blank.line == line)
+    }
+
+    /// A jump to `blank` in `uri`.
+    fn offer_blank(&self, uri: &str, blank: &Blank) -> JumpCandidate {
+        let text = self.lines_of(uri).and_then(|lines| lines.get(blank.line)).cloned().unwrap_or_default();
+        let reason = match (&blank.says, &blank.name) {
+            (Some(says), _) => format!("fill in: {says}"),
+            (None, Some(name)) => format!("fill in `{name}`"),
+            (None, None) => "fill in what is left out".to_owned(),
+        };
+        JumpCandidate {
+            target: JumpTarget {
+                uri: uri.to_owned(),
+                position: Position::new(blank.line, text.trim_end().chars().count()),
+                reason: Some(reason),
+                preview: Some(text),
+                is_new: false,
+                cause: Cause::Blank,
+            },
+            score: 90,
+            broken_by_edit: false,
+            is_missing: true,
+        }
     }
 
     /// Whether something is still to be written in `uri`, for someone in `from`.
