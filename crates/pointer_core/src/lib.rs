@@ -13,6 +13,7 @@ pub mod project;
 pub mod prompt;
 pub mod prose;
 pub mod rebase;
+pub mod repeats;
 pub mod spans;
 pub mod speculative;
 pub mod types;

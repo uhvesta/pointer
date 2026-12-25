@@ -3,10 +3,12 @@
 //!
 //! The cases in `bench/cases.txt` were written for Pointer. These were not, so they say more, and
 //! run on one's own project they say what to expect there. A commit doesn't tell in which order its
-//! changes were typed. They are taken from top to bottom, file by file.
+//! changes were typed. They are taken from top to bottom, file by file, but the imports of a file
+//! come last: few people write those before the code that needs them.
 //!
 //! - **line**: a line that the commit adds is typed for two fifths. What is the rest?
-//! - **next**: a change has just been made. Where and what is the next one in that file?
+//! - **next**: a change has just been made. Where and what is the next one in that file? Going to
+//!   any place that the commit changes, in this file or another, counts as close.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use pointer_backends::MockBackend;
 use pointer_core::{
-    EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
+    words::is_import_line, EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
 };
 
 use crate::bench::{Outcome, language_of};
@@ -58,6 +60,8 @@ struct Case {
     wanted: Vec<String>,
     /// Lines of this file where changes are still to come, as they are counted now.
     places: Vec<usize>,
+    /// The same for the files after this one.
+    elsewhere: Vec<(String, usize)>,
 }
 
 /// The files of one commit, in a folder of their own.
@@ -122,14 +126,31 @@ fn parse_diff(diff: &str) -> Vec<(String, Vec<Hunk>)> {
     files
 }
 
+/// Put changes to imports behind all others.
+fn in_likely_order(text: &[String], hunks: &mut [Hunk]) {
+    hunks.sort_by_key(|hunk| {
+        let old = text.iter().skip(hunk.start).take(hunk.old);
+        old.chain(&hunk.new).all(|line| line.trim().is_empty() || is_import_line(line))
+    });
+}
+
 /// `text` with the first `count` hunks made.
 fn after(text: &[String], hunks: &[Hunk], count: usize) -> Vec<String> {
     let mut lines = text.to_vec();
-    for hunk in hunks[..count].iter().rev() {
+    let mut made: Vec<&Hunk> = hunks[..count].iter().collect();
+    made.sort_by_key(|hunk| hunk.start);
+    for hunk in made.into_iter().rev() {
         let end = (hunk.start + hunk.old).min(lines.len());
         lines.splice(hunk.start.min(end)..end, hunk.new.iter().cloned());
     }
     lines
+}
+
+/// Where `hunk` starts once `made` have been made.
+fn start_after(made: &[Hunk], hunk: &Hunk) -> usize {
+    let above = made.iter().filter(|other| other.start < hunk.start);
+    let shift: isize = above.map(|other| other.new.len() as isize - other.old as isize).sum();
+    hunk.start.saturating_add_signed(shift)
 }
 
 fn join(lines: &[String]) -> String {
@@ -145,14 +166,18 @@ fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
     let project = Arc::new(check_out(repo, &parent)?);
     let mut cases = Vec::new();
     let mut history: Vec<(String, String)> = Vec::new();
-    for (path, hunks) in &files {
+    for (at, (path, hunks)) in files.iter().enumerate() {
+        let others = files[at + 1..].iter().flat_map(|(path, hunks)| hunks.iter().map(|h| (path.clone(), h.start)));
+        let elsewhere: Vec<(String, usize)> = others.collect();
         let Ok(text) = std::fs::read_to_string(project.0.join(path)) else { continue };
         let text: Vec<String> = text.lines().map(str::to_owned).collect();
         history.push((path.clone(), join(&text)));
-        let mut shift = 0_isize;
+        let mut hunks = hunks.clone();
+        in_likely_order(&text, &mut hunks);
+        let hunks = &hunks[..];
         for (k, hunk) in hunks.iter().enumerate() {
             let now = after(&text, hunks, k);
-            let start = hunk.start.saturating_add_signed(shift);
+            let start = start_after(&hunks[..k], hunk);
             let case = |kind, lines: &[String], cursor, wanted, places| Case {
                 commit: commit[..commit.len().min(10)].to_owned(),
                 project: Arc::clone(&project),
@@ -162,6 +187,7 @@ fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
                 cursor,
                 wanted,
                 places,
+                elsewhere: elsewhere.clone(),
             };
             let is_small = hunk.old.max(hunk.new.len()) <= MOST_LINES;
             let is_code = |line: &String| {
@@ -185,15 +211,14 @@ fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
             }
             if is_small && k > 0 {
                 let last = &hunks[k - 1];
-                let last_start = last.start.saturating_add_signed(shift - (last.new.len() as isize - last.old as isize));
+                let last_start = start_after(&hunks[..k - 1], last);
                 let at = (last_start + last.new.len().max(1) - 1).min(now.len().saturating_sub(1));
                 let cursor = Position::new(at, now.get(at).map_or(0, |line| line.chars().count()));
                 let wanted = (k + 1..=hunks.len().min(k + 6)).map(|n| join(&after(&text, hunks, n))).collect();
-                let places = hunks[k..].iter().map(|h| h.start.saturating_add_signed(shift)).collect();
+                let places = hunks[k..].iter().map(|h| start_after(&hunks[..k], h)).collect();
                 cases.push(case(Kind::Next, &now, cursor, wanted, places));
             }
             history.push((path.clone(), join(&after(&text, hunks, k + 1))));
-            shift += hunk.new.len() as isize - hunk.old as isize;
         }
     }
     // A few from all over a large commit.
@@ -234,15 +259,21 @@ fn set_up(backend: &Arc<dyn PredictionBackend>, case: &Case) -> PointerEngine {
     engine
 }
 
+/// Whether the commit still has a change to make around there.
+fn is_due(case: &Case, uri: &str, line: usize) -> bool {
+    (uri == case.path && case.places.iter().any(|place| place.abs_diff(line) <= 2))
+        || case.elsewhere.iter().any(|(path, place)| path == uri && place.abs_diff(line) <= 2)
+}
+
 fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
     let now = &case.history[case.history.len() - 1].1;
     match action {
         PredictionAction::Keep => (Outcome::Silent, String::new()),
         PredictionAction::Jump { target } => {
             let line = target.position.line;
-            let is_there = target.uri == case.path && case.places.iter().any(|place| place.abs_diff(line) <= 2);
-            let outcome = if is_there { Outcome::Close } else { Outcome::Wrong };
-            (outcome, format!("jump to {}:{}", target.uri, line + 1))
+            let outcome = if is_due(case, &target.uri, line) { Outcome::Close } else { Outcome::Wrong };
+            let reason = target.reason.as_deref().unwrap_or_default();
+            (outcome, format!("jump to {}:{} ({reason})", target.uri, line + 1))
         }
         PredictionAction::Edit { edits, .. } => {
             let got = apply_text_edits(now, edits);
@@ -316,7 +347,8 @@ pub fn missing_names(repo: &Path, limit: usize, show: bool) -> Result<String> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let (mut needed, mut held, mut complete, mut lines) = (0, 0, 0, 0);
     let mut details = String::new();
-    for case in collect(repo, limit)?.iter().filter(|case| case.kind == Kind::Line) {
+    let cases = collect(repo, limit)?;
+    for case in cases.iter().filter(|case| case.kind == Kind::Line) {
         let engine = set_up(&backend, case);
         let Some(line) = case.wanted[0].lines().nth(case.cursor.line) else { continue };
         let chars: Vec<char> = line.chars().collect();
@@ -338,9 +370,21 @@ pub fn missing_names(repo: &Path, limit: usize, show: bool) -> Result<String> {
             details.push_str(&format!("{} {}:{} lacks {}: {}\n", case.commit, case.path, case.cursor.line + 1, lacking.join(", "), line.trim()));
         }
     }
+    // For the next change: can the model get to where it is?
+    let (mut nexts, mut here, mut listed) = (0, 0, 0);
+    for case in cases.iter().filter(|case| case.kind == Kind::Next) {
+        let engine = set_up(&backend, case);
+        let Some(ctx) = engine.build_context(&case.path, case.cursor, TriggerKind::Automatic) else { continue };
+        let is_here = case.places.iter().any(|place| (ctx.editable_start_line..ctx.editable_end_line).contains(place));
+        let is_listed = ctx.jump_candidates.iter().any(|c| is_due(case, &c.target.uri, c.target.position.line));
+        nexts += 1;
+        here += usize::from(is_here);
+        listed += usize::from(is_listed && !is_here);
+    }
     let share = |part: usize, whole: usize| part as f32 * 100.0 / whole.max(1) as f32;
     Ok(format!(
-        "{complete} of {lines} prompts ({:.0}%) hold every known name that the rest of the line needs, {held} of {needed} names ({:.0}%)\n{details}",
+        "{complete} of {lines} prompts ({:.0}%) hold every known name that the rest of the line needs, {held} of {needed} names ({:.0}%)\n\
+         {nexts} next changes: {here} where the model can edit, {listed} more on its list of other places\n{details}",
         share(complete, lines),
         share(held, needed)
     ))

@@ -1623,4 +1623,29 @@ mod tests {
         assert_eq!(jump(&engine.predict("main.go", Position::new(10, 27), TriggerKind::Diagnostics).unwrap()), None);
         assert!(jump(&ask(&mut engine, TriggerKind::Missing)).is_some());
     }
+
+    #[test]
+    fn a_change_is_offered_where_the_same_code_is_left() {
+        let mut engine = engine("never asked", "fn save_all() {}\nfn a() {\n    save_all(user_id, first_name);\n}\n");
+        engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n    if ready {\n        save_all(user_id, first_name);\n    }\n}\n", 1);
+        engine.did_change("a.rs", "fn save_all() {}\nfn a() {\n    save_all(user_id, first_name, now);\n}\n", 2);
+        let offered = engine.predict("a.rs", Position::new(2, 39), TriggerKind::Diagnostics).unwrap();
+        let PredictionAction::Jump { target } = &offered.action else { panic!("{offered:?}") };
+        assert_eq!((target.uri.as_str(), target.position), ("b.rs", Position::new(2, 8)));
+        // Once it is done there, that was it.
+        engine.did_change("b.rs", "fn b() {\n    if ready {\n        save_all(user_id, first_name, now);\n    }\n}\n", 2);
+        let done = engine.predict("b.rs", Position::new(2, 43), TriggerKind::Diagnostics).unwrap();
+        assert_eq!(done.action, PredictionAction::Keep);
+    }
+
+    #[test]
+    fn a_variable_that_is_gone_matters_only_where_it_was() {
+        let before = "fn a() {\n    let entry = one();\n    two(entry);\n}\n\nfn b(entry: u8) {\n    three(entry);\n}\n";
+        let filler = "\nfn filler() {}".repeat(60);
+        let mut engine = engine("never asked", &(before.to_owned() + &filler + "\nfn c(entry: u8) {\n    four(entry);\n}\n"));
+        let now = before.replace("let entry", "let found").replace("two(entry)", "two(found)");
+        engine.did_change("a.rs", &(now + &filler + "\nfn c(entry: u8) {\n    four(entry);\n}\n"), 2);
+        let action = engine.predict("a.rs", Position::new(2, 15), TriggerKind::Diagnostics).unwrap().action;
+        assert_eq!(action, PredictionAction::Keep);
+    }
 }

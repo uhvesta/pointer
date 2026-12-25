@@ -130,6 +130,16 @@ To see how a model does on edits that people really made, point it at any git re
 It sends parts of that project to the model, as Pointer does. A public project may have been in the
 model's training data, so your own recent commits say more.
 
+Imports of a file come after its other changes, since few people write those first. Until Dec 25,
+2026 they came in the order of the lines, so scores from before then don't compare.
+
+With a model that never suggests anything, only the places that Pointer finds by itself are left. On
+539 changes from the six public libraries it used to offer 131 of them, and 25 needed a change. Now
+it offers 109, and 56 do. Most of the gain comes from code that still reads the way the
+user's did before they changed it, and from no longer taking a variable for something that other
+files know. A commit doesn't show everything that was worth looking at, so the real share is higher.
+These changes were looked at while working on it, so expect less elsewhere.
+
 `pointer-tune eval` is older and answers a different question: its 12 cases are also written into
 the test simulators, so 100% there says that the plumbing works and nothing about a model.
 
