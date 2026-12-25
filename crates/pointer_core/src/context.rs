@@ -364,6 +364,37 @@ impl WorkspaceContext {
         self.may_create = Arc::default();
     }
 
+    /// The project in a few words: what it depends on, its files, and what the user has open, that
+    /// which they worked on last first.
+    pub fn overview(&self, most_chars: usize) -> String {
+        const MOST_FILES: usize = 120;
+        const MOST_LINES: usize = 120;
+        let mut out = String::new();
+        for (uri, manifest) in self.manifests.iter().take(3) {
+            out.push_str(&manifest.describe(uri));
+        }
+        let mut files: Vec<&str> = self.index.uris().map(String::as_str).collect();
+        files.sort_unstable();
+        if files.is_empty() {
+            out.push_str("There is no code yet.\n");
+        } else {
+            let more = files.len().saturating_sub(MOST_FILES);
+            files.truncate(MOST_FILES);
+            let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+            out.push_str(&format!("Files: {}{more}\n", files.join(", ")));
+        }
+        let mut open: Vec<&DocumentState> = self.documents.values().collect();
+        open.sort_by_key(|doc| (std::cmp::Reverse(doc.last_touched), &doc.uri));
+        for doc in open {
+            let text = doc.lines[..doc.lines.len().min(MOST_LINES)].join("\n");
+            let part = format!("Open file {}:\n```\n{text}\n```\n", doc.uri);
+            if !text.trim().is_empty() && out.len() + part.len() <= most_chars {
+                out.push_str(&part);
+            }
+        }
+        out
+    }
+
     pub fn has_file(&self, uri: &str) -> bool {
         self.documents.contains_key(uri) || self.index.file(uri).is_some()
     }

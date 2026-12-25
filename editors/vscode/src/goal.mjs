@@ -81,6 +81,7 @@ export function createGoal(vscode, { request, changed }) {
     askIfStill,
     edit,
     refresh,
+    set,
     take,
     text: () => goal?.text ?? "",
     register: () => vscode.workspace.registerFileSystemProvider(SCHEME, files, { isCaseSensitive: true }),

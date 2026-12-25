@@ -174,6 +174,49 @@ async function aGoalGetsTheProgramWritten(_, model) {
   assert.deepEqual(readdirSync(editor.folder).sort(), ["go.mod", "main.go", "store"], "nothing about the goal is in the project");
 }
 
+/** Work the goal out with a model, change it by hand, and only then use it. */
+async function aChatWritesTheGoal(_, model) {
+  model.rules = [];
+  model.drafts = { "main.go": "package main\n\nfunc main() {}" };
+  model.answers = [
+    "Which database? I would take SQLite.\n\n<goal>\nA todo server in Go.\n</goal>",
+    "Then nothing is open.\n\n<goal>\nA todo server in Go.\n- SQLite <in> dev\n</goal>",
+  ];
+  const files = { "go.mod": "module todo\n", "main.go": "", "AGENTS.md": "Wrap every error.\n", ".env": "KEY=hunter2\n" };
+  const editor = await openWindow({ files, settings: { "pointer.configPath": model.config } });
+  await editor.open("main.go");
+  await until(async () => /Pointer \(/.test(await editor.status()), "Pointer to be ready");
+  await editor.page.click('.statusbar-item:has-text("Pointer")');
+  await until(async () => (await editor.choices())[1]?.includes("in a chat"), "the chat in the menu");
+  await editor.type("in a chat", 5);
+  await editor.press("Enter");
+  const panel = await until(async () => {
+    for (const frame of editor.page.frames()) if (await frame.$("#say").catch(() => null)) return frame;
+  }, "the chat");
+  const said = () => panel.$$eval(".said", (all) => all.map((one) => one.textContent));
+  const goal = () => panel.$eval("#goal", (field) => field.value);
+  await until(async () => /stand-in/.test(await panel.textContent("#model")), "the name of the model");
+  await editor.type("a todo server", 5);
+  await editor.press("Enter");
+  await until(async () => (await goal()) === "A todo server in Go.", "the first goal");
+  assert.deepEqual(await said(), ["a todo server", "Which database? I would take SQLite."]);
+  const [first] = model.prompts.slice(-1);
+  assert.ok(first.includes("Wrap every error.") && first.includes("go.mod (todo)") && !first.includes("hunter2"), first);
+  await panel.fill("#say", "yes");
+  await panel.press("#say", "Enter");
+  await until(async () => (await goal()).endsWith("- SQLite <in> dev"), "the goal to grow");
+  assert.ok(model.prompts.at(-1).includes("You: Which database? I would take SQLite.\n\nDeveloper: yes"));
+  assert.equal(await panel.textContent("#state"), "Not in use yet.");
+  await panel.fill("#goal", `${await goal()}\n- port 8080`);
+  await panel.click("#use");
+  // The keyboard is back in the file, where Tab takes the draft.
+  await until(async () => (await editor.ghost()).includes("func main() {}"), "the draft of main.go");
+  assert.ok(model.prompts.at(-1).includes("<goal>\nA todo server in Go.\n- SQLite <in> dev\n- port 8080\n</goal>"));
+  assert.ok(!model.prompts.at(-1).includes("Which database"), "the talk stays out of it");
+  await editor.press("Tab");
+  await until(async () => (await editor.lines())[0] === "package main" && !(await editor.ghost()), "Tab to take it");
+}
+
 async function theFirstRunLeadsToAModel() {
   const editor = await openWindow({ files: { "a.ts": "let a = 1;\n" } });
   await until(async () => (await editor.messages()).some((text) => /needs a model/.test(text)), "the offer to choose a model");
@@ -187,7 +230,7 @@ try {
   installExtension();
   const model = await startModel();
   const editor = await openWindow({ files: PROJECT, settings: { "pointer.configPath": model.config } });
-  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, aGoalGetsTheProgramWritten, theFirstRunLeadsToAModel];
+  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, aGoalGetsTheProgramWritten, aChatWritesTheGoal, theFirstRunLeadsToAModel];
   for (const step of steps) {
     await step(editor, model);
     console.log(`ok   ${step.name.replaceAll(/([A-Z])/g, " $1").toLowerCase()}`);

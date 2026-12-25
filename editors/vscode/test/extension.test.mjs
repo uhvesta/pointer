@@ -19,8 +19,8 @@ afterEach(async () => {
 });
 
 async function waitFor(condition) {
-  for (let i = 0; i < 200 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.ok(condition());
+  for (let i = 0; i < 200 && !(await condition()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(await condition());
 }
 
 const at = (line, column) => ({ line, column });
@@ -446,6 +446,43 @@ test("a longer goal is edited as text", async () => {
   assert.equal(String(await host.fileSystem().readFile()), "A todo server.\nSQLite in dev.");
   await host.fileSystem().writeFile(sheet.uri, Buffer.from("A todo page."));
   assert.deepEqual(await messages("pointer/setGoal"), [{ text: "A todo page." }]);
+});
+
+test("a goal from the chat counts only once the user says so", async () => {
+  const { host, messages } = await start({ files: { "main.go": "" } });
+  await host.open("main.go");
+  await host.vscode.commands.executeCommand("pointer.chat");
+  const [panel] = host.panels;
+  const last = async (type) => {
+    await waitFor(() => panel.posted.at(-1)?.type === type);
+    return panel.posted.pop();
+  };
+  panel.say({ type: "ready" });
+  assert.deepEqual(await last("draw"), { type: "draw", talk: [], goal: "", inUse: "", model: "fake" });
+  panel.say({ type: "say", text: "a todo server", goal: "" });
+  assert.equal((await last("answer")).goal, "- a todo server");
+  // What they change by hand goes along.
+  panel.say({ type: "say", text: "SQLite", goal: "A todo server, by hand." });
+  assert.equal((await last("answer")).goal, "A todo server, by hand.\n- SQLite");
+  panel.say({ type: "say", text: "fail", goal: "A todo server." });
+  assert.deepEqual(await last("failed"), { type: "failed", text: "fail", problem: "The model's provider refused the API key." });
+  assert.deepEqual(await messages("pointer/setGoal"), []);
+  panel.say({ type: "use", goal: "A todo server." });
+  assert.equal((await last("inUse")).goal, "A todo server.");
+  await waitFor(async () => (await messages("pointer/predict")).length === 1);
+
+  // Closed and opened again, it goes on where it was. Another model can be picked for it.
+  panel.close();
+  await host.vscode.commands.executeCommand("pointer.chat");
+  host.panels[1].say({ type: "ready" });
+  await waitFor(() => host.panels[1].posted.length === 1);
+  const [drawn] = host.panels[1].posted;
+  assert.deepEqual(drawn.talk.map((said) => said.who), ["you", "pointer", "you", "pointer"]);
+  assert.deepEqual([drawn.goal, drawn.inUse], ["A todo server.", "A todo server."]);
+  host.pickLabels("mine");
+  host.panels[1].say({ type: "model" });
+  await waitFor(() => host.panels[1].posted.length === 2);
+  assert.deepEqual([host.panels[1].posted[1].model, host.settings.chatBackend, host.settings.backend], ["mine", "mine", undefined]);
 });
 
 test("whether an old goal still holds is asked once", async () => {

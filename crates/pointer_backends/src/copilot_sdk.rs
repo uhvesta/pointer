@@ -35,6 +35,9 @@ pub struct CopilotSdkConfig {
     pub model: String,
     #[serde(default = "default_format")]
     pub prompt_format: PromptFormat,
+    /// A bridge that says nothing for this long is taken to be stuck, and is started again.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 fn default_runtime() -> String {
@@ -60,8 +63,9 @@ fn default_format() -> PromptFormat {
     PromptFormat::StructuredJson
 }
 
-/// A bridge that says nothing for this long is taken to be stuck, and is started again.
-const PATIENCE: Duration = Duration::from_secs(30);
+fn default_timeout_ms() -> u64 {
+    30_000
+}
 
 type Answer = Result<String, String>;
 
@@ -205,11 +209,11 @@ impl PredictionBackend for CopilotSdkBackend {
                     let _ = self.with_bridge(|bridge| bridge.write(&json!({ "cancel": id })));
                     return Err(anyhow!("prediction cancelled"));
                 }
-                Err(RecvTimeoutError::Timeout) if started.elapsed() > PATIENCE => {
+                Err(RecvTimeoutError::Timeout) if started.elapsed() > Duration::from_millis(self.config.timeout_ms) => {
                     if let Ok(mut slot) = self.process.lock() {
                         *slot = None;
                     }
-                    return Err(anyhow!("the Copilot SDK bridge did not answer within {} s", PATIENCE.as_secs()));
+                    return Err(anyhow!("the Copilot SDK bridge did not answer within {} s", self.config.timeout_ms / 1000));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }

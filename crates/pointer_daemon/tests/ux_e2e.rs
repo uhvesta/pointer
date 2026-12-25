@@ -85,6 +85,7 @@ fn build_realistic_config(neon_base_url: String) -> PointerConfig {
         .into_owned();
     PointerConfig {
         active_backend: "copilot-sdk".to_owned(),
+        chat_backend: None,
         backends: vec![
             BackendSpec::CopilotSdk(CopilotSdkConfig {
                 name: "copilot-sdk".to_owned(),
@@ -856,6 +857,7 @@ fn ux_e2e_sse_streaming_and_midstream_cancellation() {
 fn ux_e2e_fallback_circuit_breaker_and_router_backend() {
     let cfg = PointerConfig {
         active_backend: "resilient".to_owned(),
+        chat_backend: None,
         backends: vec![
             BackendSpec::OpenAiCompat(OpenAiCompatConfig {
                 name: "dead-primary".to_owned(),

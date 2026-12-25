@@ -28,6 +28,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     }),
     "pointer/goal": () => ({ result: goal }),
     "pointer/setGoal": () => ({ result: goal }),
+    "pointer/chat": () => ({ text: `About ${params.text}: which port?`, goal: `${params.goal}\n- ${params.text}`.trim() }),
+    "pointer/chatModels": () => ({ active: params.backend ?? active, available: ["claude-haiku", "mine"] }),
     "pointer/trustConfig": () => ({ active_backend: "project", available_backends: ["project"] }),
     "pointer/predict": () => ({
       id: `p${served + 1}`,
@@ -45,6 +47,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         : { ok: false, problem: "The model's provider refused the API key.", detail: "answered 401" },
     "test/messages": () => seen,
   };
+  if (method === "pointer/chat" && params.text === "fail") {
+    const error = { code: -32000, message: "answered 401", data: { problem: "The model's provider refused the API key." } };
+    return void process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error })}\n`);
+  }
   const result = results[method]?.() ?? { ok: true };
   // `null` is an answer too.
   const answer = method === "pointer/goal" || method === "pointer/setGoal" ? result : { result };

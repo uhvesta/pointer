@@ -191,7 +191,9 @@ pub fn test_backend(backend: &Arc<dyn PredictionBackend>) -> TestResult {
 /// Say what to do about a model error, in words that don't take knowing how pointer works.
 pub fn explain(error: &str) -> &'static str {
     let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
-    if has(&["is not set", "no API key", "No GitHub OAuth token"]) {
+    if has(&["only completes code"]) {
+        "This model only completes code. Choose another one to talk with, or type the goal yourself."
+    } else if has(&["is not set", "no API key", "No GitHub OAuth token"]) {
         "Pointer has no key for this model yet."
     } else if has(&["answered 401", "answered 403"]) {
         "The model's provider refused the API key."
