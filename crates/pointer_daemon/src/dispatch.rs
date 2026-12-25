@@ -473,6 +473,15 @@ mod tests {
         after
     }
 
+    /// A busy machine takes its time, so wait for what should happen rather than for a while.
+    fn wait_for(what: &str, is_so: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is_so() {
+            assert!(started.elapsed() < Duration::from_secs(20), "waited 20 s for {what}");
+            pause(5);
+        }
+    }
+
     fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -515,16 +524,15 @@ mod tests {
 
     #[test]
     fn a_request_nobody_repeats_is_stopped() {
-        let mut editor = Editor::start(1_000, &[]);
+        let mut editor = Editor::start(60_000, &[]);
         editor.set_text("a.rs", "let ");
         editor.ask(1, "a.rs", 0, 4, 0);
-        pause(50);
+        wait_for("the model to be asked", || editor.asked() == 1);
         let cancelled = Instant::now();
         editor.cancel(1);
         assert_eq!(editor.answer_to(1)["kind"], "keep");
-        assert!(cancelled.elapsed() < Duration::from_millis(60));
-        pause(250);
-        assert_eq!(editor.model.stopped.load(Ordering::SeqCst), 1);
+        assert!(cancelled.elapsed() < GRACE, "the editor needn't wait for the model to stop");
+        wait_for("the model to be stopped", || editor.model.stopped.load(Ordering::SeqCst) == 1);
     }
 
     #[test]
