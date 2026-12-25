@@ -398,6 +398,7 @@ mod tests {
             });
             let config = PointerConfig {
                 active_backend: "unused".into(),
+                chat_backend: None,
                 backends: vec![BackendSpec::Mock {
                     name: "unused".into(),
                     prompt_format: PromptFormat::EditSpan,

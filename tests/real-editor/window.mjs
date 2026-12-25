@@ -39,10 +39,10 @@ export function installExtension() {
 /**
  * A stand-in for a model. `rules` is `[[pattern, replacement], ..]`: it rewrites the region around
  * the cursor by the first one that matches, and otherwise wants to keep it. `drafts` has what to
- * write in files that are empty, by name.
+ * write in files that are empty, by name. `answers` are what it says in the chat, one after another.
  */
 export async function startModel() {
-  const model = { rules: [], drafts: {}, prompts: [] };
+  const model = { rules: [], drafts: {}, answers: [], prompts: [] };
   const server = http.createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
@@ -52,7 +52,8 @@ export async function startModel() {
     const region = marked.replace("<|user_cursor_is_here|>", "");
     const rule = model.rules.find(([pattern]) => pattern.test(region));
     const draft = region.trim() ? null : model.drafts[prompt.match(/### Active File: (\S+)/)?.[1]];
-    const content = draft ?? (rule ? region.replace(...rule) : "<|keep|>");
+    const said = prompt.includes("### The talk") ? model.answers.shift() : null;
+    const content = said ?? draft ?? (rule ? region.replace(...rule) : "<|keep|>");
     await pause(100);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\ndata: [DONE]\n\n`);

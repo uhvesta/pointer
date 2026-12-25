@@ -1,5 +1,6 @@
 import path from "node:path";
 import { PointerClient } from "./client.mjs";
+import { createGoalChat } from "./chat.mjs";
 import { createGoal } from "./goal.mjs";
 import { askForKey, chooseModel, findDaemon, keyOfModel, modelLabel, storedKeys } from "./setup.mjs";
 import {
@@ -181,8 +182,16 @@ export function createPointerExtension(vscode) {
     } catch (err) {
       return vscode.window.showWarningMessage(`Pointer: ${err.message}`);
     }
-    const editor = vscode.window.activeTextEditor;
+    return startOnGoal();
+  }
+
+  /** The goal is set, so on to the code. */
+  async function startOnGoal() {
+    // The chat may be what is active.
+    const beside = vscode.window.visibleTextEditors.find((other) => isTracked(other.document));
+    const editor = vscode.window.activeTextEditor ?? beside;
     if (editor && isTracked(editor.document)) {
+      if (editor !== vscode.window.activeTextEditor) await vscode.window.showTextDocument(editor.document, editor.viewColumn);
       // Someone who came here from the status bar would press Tab there.
       await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
       vscode.window.setStatusBarMessage("Pointer: suggestions go by your goal now", 4000);
@@ -192,6 +201,40 @@ export function createPointerExtension(vscode) {
     const how = "Suggestions go by your goal now. Make a file, such as main.go, and Tab writes a first version of it.";
     if ((await vscode.window.showInformationMessage(how, make)) !== make) return null;
     return vscode.commands.executeCommand("explorer.newFile");
+  }
+
+  const chatModels = () => client.request("pointer/chatModels", { backend: settings.chatBackend });
+
+  const chat = createGoalChat(vscode, {
+    request: (method, params) => client.request(method, params),
+    async model() {
+      const { active } = await chatModels();
+      return active ? { backend: active, label: modelLabel(active) } : {};
+    },
+    async chooseModel() {
+      const { active, available } = await chatModels();
+      const title = "Which model should you work out the goal with? A bigger one can take its time here.";
+      const keys = async () => JSON.stringify(await storedKeys(context.secrets));
+      const before = await keys();
+      const backend = await chooseModel(vscode, { available, active, secrets: context.secrets, title });
+      if (!backend) return false;
+      settings.chatBackend = backend;
+      await vscode.workspace.getConfiguration("pointer").update("chatBackend", backend, true);
+      // The daemon reads its keys when it starts.
+      if ((await keys()) !== before) await restart();
+      return true;
+    },
+    goalNow: () => goal.text(),
+    async use(text) {
+      await goal.set(text);
+      void startOnGoal();
+    },
+  });
+
+  async function openChat() {
+    if (!client.running) return offerDaemon("it isn't running");
+    await goal.refresh();
+    return chat.open();
   }
 
   /** A file with nothing in it is there to be written, and the goal says what for. */
@@ -669,6 +712,7 @@ export function createPointerExtension(vscode) {
     settings = {
       daemonPath: cfg.get("daemonPath") || findDaemon(),
       backend: cfg.get("backend") || undefined,
+      chatBackend: cfg.get("chatBackend") || undefined,
       configPath: cfg.get("configPath") || undefined,
       calibratorPath: cfg.get("calibratorPath") || undefined,
       enabled: cfg.get("enabled") ?? true,
@@ -784,6 +828,7 @@ export function createPointerExtension(vscode) {
       : [...settings.disabledLanguages, language];
     const items = [
       { label: "$(target) Goal", description: shorten(goal.text()) || "say what you're building, and suggestions go by it", run: setGoal },
+      { label: "$(comment-discussion) Work out the goal in a chat", description: "a model asks what is unclear and writes it down", run: openChat },
       { label: `$(sparkle) Change model`, description: modelLabel(backendName), run: setUp },
       { label: "$(arrow-right) Write what's missing", description: "go to the next thing your code uses that isn't there yet", run: goToMissing },
       { label: "$(play) Test the model", description: problem?.split("\n")[0], run: tryModel },
@@ -1001,6 +1046,7 @@ export function createPointerExtension(vscode) {
       command("pointer.menu", openMenu),
       command("pointer.setGoal", setGoal),
       command("pointer.editGoal", goal.edit),
+      command("pointer.chat", openChat),
       command("pointer.setUp", setUp),
       command("pointer.testModel", tryModel),
       command("pointer.toggle", toggle),

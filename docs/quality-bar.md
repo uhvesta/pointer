@@ -177,3 +177,7 @@ latest edit has to win. No real model has run them yet, so whether a goal helps 
 The real editor test sets a goal, and lets Tab write an empty `main.go` and then the file that it
 needs. The model there is a stand-in, so this shows that the goal arrives, not what a model makes of
 it.
+
+The chat that works the goal out has run only against stand-ins: through the real extension in VS Code,
+and through the Copilot bridge's protocol in Neovim. No Copilot account has been tried, and no real
+model has shown whether it asks good questions.

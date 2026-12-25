@@ -72,6 +72,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let ghost = null;
   let quickPick = null;
   let fileSystem = null;
+  const panels = [];
   const pressed = [];
   const answers = new Map();
   const answerFor = (kind) => async (uri, position) => {
@@ -222,6 +223,14 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
         return { dispose() {} };
       },
       showInputBox: async () => typed.shift(),
+      createWebviewPanel(viewType, title) {
+        const [toUs, closed] = [new Emitter(), new Emitter()];
+        const posted = [];
+        const webview = { html: "", onDidReceiveMessage: toUs.event, postMessage: (message) => posted.push(message) };
+        const panel = { viewType, title, webview, posted, reveal() {}, onDidDispose: closed.event };
+        panels.push({ ...panel, webview, posted, say: (message) => toUs.fire(message), close: () => closed.fire() });
+        return panel;
+      },
       showOpenDialog: async () => undefined,
       withProgress: async (_options, task) => task(),
       showQuickPick: async (items) => {
@@ -294,6 +303,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     said,
     settings,
     fileSystem: () => fileSystem,
+    panels,
     /** Choose the items with these labels, one per list that comes up. */
     pickLabels: (...labels) => picks.push(...labels),
     typeNext: (...texts) => typed.push(...texts),

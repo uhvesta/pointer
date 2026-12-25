@@ -27,6 +27,7 @@
       "description": "A project's own choice of backend and of files to leave out counts only once you trust it.",
       "restrictedConfigurations": [
         "pointer.backend",
+        "pointer.chatBackend",
         "pointer.disabledFiles"
       ]
     }
@@ -53,6 +54,10 @@
       {
         "command": "pointer.editGoal",
         "title": "Pointer: Edit the Goal as Text"
+      },
+      {
+        "command": "pointer.chat",
+        "title": "Pointer: Work Out the Goal in a Chat"
       },
       {
         "command": "pointer.trigger",
@@ -143,6 +148,11 @@
           "type": "string",
           "default": "",
           "description": "Backend to use, by its name in the Pointer config. Empty uses the config's active backend."
+        },
+        "pointer.chatBackend": {
+          "type": "string",
+          "default": "",
+          "description": "The model to work out the goal with in a chat. Leave it empty for the one that writes the suggestions."
         },
         "pointer.configPath": {
           "type": "string",

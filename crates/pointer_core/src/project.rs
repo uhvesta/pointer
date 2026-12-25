@@ -202,6 +202,28 @@ pub(crate) fn read_source(root: &Path, uri: &str) -> Option<String> {
     (is_small && is_source_file(uri)).then(|| std::fs::read_to_string(path).ok())?
 }
 
+/// What the project says to the people and programs that work on it, as `(name, text)`.
+pub fn read_notes(root: &Path, ignored: &[String], most_chars: usize) -> Vec<(String, String)> {
+    const NOTES: [&str; 5] = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "README.md", "README"];
+    let mut left = most_chars;
+    let mut found = Vec::new();
+    for name in NOTES {
+        let path = root.join(name);
+        let is_small = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES);
+        if left == 0 || !is_small || is_ignored(name, ignored) || git(root, &["check-ignore", "--", name]).is_some() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        // One long file must not crowd out the others.
+        let text = truncate_at_line_boundary(text.trim(), left.min(most_chars / 2));
+        left -= text.len();
+        if !text.is_empty() {
+            found.push((name.to_owned(), text));
+        }
+    }
+    found
+}
+
 /// Read a file that the language server pointed to, which can be part of a library. The answer also
 /// holds a name for it that says nothing about this computer. `None` for a file of the project that
 /// the index leaves out, for one that is too large, and for a language's own library, which every
@@ -354,6 +376,20 @@ mod tests {
         assert_eq!(branch.as_deref(), Some("add-rate-limit"));
         let diff = diff.unwrap();
         assert!(diff.contains("+two") && !diff.contains("hunter2"), "{diff}");
+    }
+
+    #[test]
+    fn notes_are_read_unless_they_are_left_out() {
+        let folder = Folder::new("notes");
+        folder.git(&["init", "-q"]);
+        folder.write(".gitignore", "CLAUDE.md\n");
+        folder.write("CLAUDE.md", "mine alone\n");
+        folder.write("AGENTS.md", &"Use tabs.\n".repeat(30));
+        folder.write("README.md", "# Todo\n");
+        folder.write("CONTRIBUTING.md", "secret plans\n");
+        let notes = read_notes(&folder.0, &["contributing*".to_owned()], 200);
+        assert_eq!(notes.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["AGENTS.md", "README.md"]);
+        assert!(notes[0].1.len() <= 100 && notes[1].1 == "# Todo", "{notes:?}");
     }
 
     #[test]

@@ -9,15 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_core::{
     Diagnostic, EngineConfig, FeedbackOutcome, Head, PartialAcceptGranularity, PointerEngine, Position, Prediction,
-    SECRET_FILES, TriggerKind, TuningPatch, read_declaring_file,
+    PredictionBackend, SECRET_FILES, TriggerKind, TuningPatch, read_declaring_file, read_notes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::chat::{Chat, read_answer};
 use crate::dispatch::{Dispatcher, Event, Request};
 use crate::doctor::{explain, run_doctor, test_backend};
 use crate::goals::Goals;
@@ -105,6 +106,8 @@ pub struct DaemonState {
     ignored: Vec<String>,
     /// What the user said they are working on in this project.
     goals: Option<Goals>,
+    /// How they came to it.
+    chat: Chat,
     pub shutdown: bool,
 }
 
@@ -124,6 +127,7 @@ impl DaemonState {
             root: None,
             ignored: SECRET_FILES.map(str::to_owned).into(),
             goals: None,
+            chat: Chat::default(),
             shutdown: false,
         })
     }
@@ -151,6 +155,14 @@ impl DaemonState {
             let _ = goals.follow(head);
             self.engine.set_goal(goals.text().as_deref());
         }
+    }
+
+    /// The model to talk with: the one that was asked for, or else the one that writes suggestions.
+    fn chat_backend(&self, asked: Option<&str>) -> Result<Arc<dyn PredictionBackend>> {
+        let name = asked.or(self.config.chat_backend.as_deref()).unwrap_or(self.registry.active_name());
+        self.config.chat_backend(name).with_context(|| {
+            format!("`{name}` only completes code. Choose another model to talk with, or type the goal yourself")
+        })
     }
 
     /// The goal as the editor shows it.
@@ -349,6 +361,17 @@ fn read_requests<R: BufRead, W: Write + Send + 'static>(
                     write_shared(&writer, &response, framing);
                 });
             }
+            "pointer/chat" => {
+                let Some(id) = req.id else { continue };
+                let (state, writer) = (Arc::clone(state), Arc::clone(writer));
+                std::thread::spawn(move || {
+                    let response = match talk(&state, &req.params) {
+                        Ok(result) => RpcResponse::ok(id, result),
+                        Err(error) => RpcResponse::model_error(id, &error),
+                    };
+                    write_shared(&writer, &response, framing);
+                });
+            }
             method => {
                 let is_shutdown = method == "pointer/shutdown";
                 if let Some(resp) = handle_request(state, req) {
@@ -361,6 +384,29 @@ fn read_requests<R: BufRead, W: Write + Send + 'static>(
         }
     }
     Ok(false)
+}
+
+/// Go on with the talk about the goal. `goal` is the one on the user's screen, which they may have
+/// changed, and the answer holds the next one. Neither is in use until `pointer/setGoal`.
+fn talk(state: &Arc<Mutex<DaemonState>>, params: &Value) -> Result<Value> {
+    const MOST_PROJECT_CHARS: usize = 6_000;
+    const MOST_NOTES_CHARS: usize = 3_000;
+    let said = req_str(params, "text")?;
+    let goal = params["goal"].as_str().unwrap_or_default();
+    let (prompt, backend, round) = {
+        let guard = state.lock().expect("daemon mutex");
+        let notes = guard.root.as_ref().map(|root| read_notes(root, &guard.ignored, MOST_NOTES_CHARS));
+        let project = guard.engine.workspace().overview(MOST_PROJECT_CHARS);
+        let prompt = guard.chat.prompt(&said, goal, &project, &notes.unwrap_or_default());
+        (prompt, guard.chat_backend(params["backend"].as_str())?, guard.chat.round())
+    };
+    let answer = read_answer(&backend.complete(&prompt)?.text);
+    anyhow::ensure!(!answer.text.is_empty() || answer.goal.is_some(), "the model gave an empty answer");
+    let mut guard = state.lock().expect("daemon mutex");
+    if guard.chat.round() == round {
+        guard.chat.add(&said, &answer);
+    }
+    Ok(json!({ "text": answer.text, "goal": answer.goal, "backend": backend.name() }))
 }
 
 /// Answer `pointer/predict` from the cache, or say what to ask the model.
@@ -426,6 +472,7 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 let goals = Goals::of(Path::new(root), Head::of(Path::new(root)));
                 guard.engine.set_goal(goals.text().as_deref());
                 guard.goals = Some(goals);
+                guard.chat.start_over();
                 let ignored = guard.ignored.clone();
                 guard.engine.workspace_mut().start_project(Path::new(root));
                 guard.engine.workspace_mut().set_ignored(ignored);
@@ -536,6 +583,18 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             }
             guard.engine.set_goal(Some(&text));
             Ok(guard.goal())
+        }
+        // The models that can hold a conversation, and the one that would now.
+        "pointer/chatModels" => {
+            let names = guard.config.backends.iter().map(|spec| spec.name());
+            let can_chat: Vec<&str> = names.filter(|name| guard.config.chat_backend(name).is_some()).collect();
+            let active = guard.chat_backend(params["backend"].as_str()).map(|backend| backend.name().to_owned()).ok();
+            Ok(json!({ "active": active, "available": can_chat }))
+        }
+        // The goal stays, so the next talk goes on from there.
+        "pointer/resetChat" => {
+            guard.chat.start_over();
+            Ok(json!({ "ok": true }))
         }
         "pointer/telemetry" => Ok(serde_json::to_value(guard.engine.telemetry())?),
         "pointer/didMoveCursor" => {

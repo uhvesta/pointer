@@ -197,8 +197,8 @@ async function main() {
       throw new Error(`Neovim E2E did not emit JSON result:\n${nvimOut}`);
     }
     const nvimResult = JSON.parse(nvimOut.slice(idx + marker.length).trim());
-    if (nvimResult.scenarios.length !== 21) {
-      throw new Error(`Expected 21 Neovim scenarios, got ${nvimResult.scenarios.length}`);
+    if (nvimResult.scenarios.length !== 22) {
+      throw new Error(`Expected 22 Neovim scenarios, got ${nvimResult.scenarios.length}`);
     }
     console.log(`Neovim v${nvimResult.nvim_version}: ${nvimResult.scenarios.length}/${nvimResult.scenarios.length} UX scenarios passed`);
 

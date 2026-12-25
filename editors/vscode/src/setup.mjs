@@ -55,7 +55,7 @@ export function findDaemon(exists = existsSync) {
 }
 
 /** Let the user pick a model, and ask for its key if there is none. Returns the backend's name. */
-export async function chooseModel(vscode, { available, active, secrets, env = process.env }) {
+export async function chooseModel(vscode, { available, active, secrets, env = process.env, title = "Which model should Pointer use?" }) {
   const known = MODELS.filter((model) => available.includes(model.backend));
   const others = available
     .filter((name) => name !== "mock" && !MODELS.some((model) => model.backend === name))
@@ -65,7 +65,7 @@ export async function chooseModel(vscode, { available, active, secrets, env = pr
     label: model.backend === active ? `$(check) ${model.label}` : model.label,
   }));
   const picked = await vscode.window.showQuickPick(items, {
-    title: "Which model should Pointer use?",
+    title,
     placeHolder: "You can change this at any time",
     ignoreFocusOut: true,
   });

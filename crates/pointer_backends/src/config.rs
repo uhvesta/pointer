@@ -116,6 +116,9 @@ impl BackendSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PointerConfig {
     pub active_backend: String,
+    /// The model to talk the goal through with. By default the one that writes the suggestions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_backend: Option<String>,
     pub backends: Vec<BackendSpec>,
 }
 
@@ -152,6 +155,7 @@ impl Default for PointerConfig {
     fn default() -> Self {
         Self {
             active_backend: "ollama-qwen".to_owned(),
+            chat_backend: None,
             backends: vec![
                 // Zed's open model for exactly this job. `vllm serve zed-industries/zeta-2.1`.
                 BackendSpec::OpenAiCompat(OpenAiCompatConfig {
@@ -235,6 +239,7 @@ impl Default for PointerConfig {
                     bridge_script: default_bridge_script(),
                     model: "gpt-6-luna".to_owned(),
                     prompt_format: PromptFormat::EditSpan,
+                    timeout_ms: 30_000,
                 }),
                 BackendSpec::Mock {
                     name: "mock".to_owned(),
@@ -246,14 +251,52 @@ impl Default for PointerConfig {
     }
 }
 
-/// Where the user's own settings are, on every system: `~/.config/pointer`.
-/// Where pointer keeps what belongs to the user and not to a project.
+/// Where pointer keeps what belongs to the user and not to a project, on every system:
+/// `~/.config/pointer`.
 pub fn user_folder() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".config/pointer"))
 }
 
+/// A person who asked a question waits longer than one who types.
+const CHAT_TIMEOUT_MS: u64 = 120_000;
+
 impl PointerConfig {
+    /// The model called `name` to hold a conversation with. One that passes requests on answers with
+    /// its best model that can. `None` for a model that only completes code.
+    pub fn chat_backend(&self, name: &str) -> Option<Arc<dyn PredictionBackend>> {
+        // A config can't make this go round in circles for long.
+        self.find_chat(name, 4)
+    }
+
+    fn find_chat(&self, name: &str, depth: usize) -> Option<Arc<dyn PredictionBackend>> {
+        let depth = depth.checked_sub(1)?;
+        let mut spec = self.backends.iter().find(|spec| spec.name() == name)?.clone();
+        let only_completes = |format: PromptFormat| matches!(format, PromptFormat::Zeta2_1 | PromptFormat::Fim);
+        let timeout = match &mut spec {
+            BackendSpec::Router { fast, deep, .. } => {
+                return self.find_chat(deep, depth).or_else(|| self.find_chat(fast, depth));
+            }
+            BackendSpec::DualStage { editor, localizer, .. } => {
+                return self.find_chat(editor, depth).or_else(|| self.find_chat(localizer, depth));
+            }
+            BackendSpec::Fallback { backends, .. } => {
+                return backends.iter().find_map(|name| self.find_chat(name, depth));
+            }
+            BackendSpec::OpenAiCompat(c) if only_completes(c.prompt_format) => return None,
+            // Models for code that are served there chat as well, whatever they are asked for here.
+            BackendSpec::Ollama(c) if c.prompt_format == PromptFormat::Zeta2_1 => return None,
+            BackendSpec::OpenAiCompat(c) => &mut c.timeout_ms,
+            BackendSpec::Ollama(c) => &mut c.timeout_ms,
+            BackendSpec::Gemini(c) => &mut c.timeout_ms,
+            BackendSpec::Anthropic(c) => &mut c.timeout_ms,
+            BackendSpec::CopilotSdk(c) => &mut c.timeout_ms,
+            BackendSpec::Command(_) | BackendSpec::Mock { .. } => return spec.build_leaf(),
+        };
+        *timeout = (*timeout).max(CHAT_TIMEOUT_MS);
+        spec.build_leaf()
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read Pointer config at {}", path.display()))?;
@@ -433,6 +476,28 @@ mod tests {
         let copilot = reg.switch("copilot-sdk").unwrap();
         assert_eq!(copilot.name(), "copilot-sdk");
         assert_eq!(reg.active_name(), "copilot-sdk");
+    }
+
+    #[test]
+    fn models_that_only_complete_code_are_not_talked_to() {
+        let mut config = PointerConfig::default();
+        config.backends.push(BackendSpec::Router {
+            name: "auto".into(),
+            fast: "claude-haiku".into(),
+            deep: "zeta".into(),
+            complexity_chars: 1,
+        });
+        config.backends.push(BackendSpec::Fallback {
+            name: "round".into(),
+            backends: vec!["round".into()],
+            failure_threshold: 1,
+            cooldown_secs: 1,
+        });
+        let chat = |name: &str| config.chat_backend(name).map(|backend| backend.name().to_owned());
+        assert_eq!(chat("claude-sonnet").as_deref(), Some("claude-sonnet"));
+        assert_eq!(chat("ollama-qwen").as_deref(), Some("ollama-qwen"));
+        assert_eq!(chat("auto").as_deref(), Some("claude-haiku"));
+        assert_eq!((chat("zeta"), chat("round"), chat("nobody")), (None, None, None));
     }
 
     #[test]

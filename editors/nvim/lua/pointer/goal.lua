@@ -37,34 +37,59 @@ function M.set(new, cb)
   end)
 end
 
+local function buffer(cb)
+  local bufnr = vim.fn.bufnr(NAME)
+  if bufnr ~= -1 then return bufnr end
+  bufnr = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(bufnr, NAME)
+  vim.bo[bufnr].buftype = "acwrite"
+  vim.bo[bufnr].bufhidden = "wipe"
+  vim.api.nvim_create_autocmd("BufWriteCmd", {
+    buffer = bufnr,
+    callback = function()
+      local new = M.draft()
+      vim.bo[bufnr].modified = false
+      M.set(new, cb)
+    end,
+  })
+  return bufnr
+end
+
+-- The goal as it reads in its window, in use or not.
+function M.draft()
+  local bufnr = vim.fn.bufnr(NAME)
+  if bufnr == -1 then return text or "" end
+  return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+end
+
+-- Put `new` in the window, where it waits to be written.
+function M.show_draft(new)
+  local bufnr = vim.fn.bufnr(NAME)
+  if bufnr == -1 then return end
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, vim.split(new, "\n", { plain = true }))
+  vim.bo[bufnr].modified = new ~= (text or "")
+end
+
+local function show(split, cb)
+  local bufnr = buffer(cb)
+  local window = vim.fn.bufwinid(bufnr)
+  if window ~= -1 then return vim.api.nvim_set_current_win(window) end
+  vim.cmd(split)
+  vim.api.nvim_win_set_buf(0, bufnr)
+  vim.wo.wrap = true
+  vim.wo.linebreak = true
+  vim.wo.winbar = "What are you building or changing? :w uses it, and empty means no goal"
+  M.show_draft(text or "")
+end
+
 -- The goal in a small window of its own. Writing it sets it.
 function M.open(cb)
-  M.refresh(function()
-    local bufnr = vim.fn.bufnr(NAME)
-    if bufnr == -1 then
-      bufnr = vim.api.nvim_create_buf(false, true)
-      vim.api.nvim_buf_set_name(bufnr, NAME)
-      vim.bo[bufnr].buftype = "acwrite"
-      vim.bo[bufnr].bufhidden = "wipe"
-      vim.api.nvim_create_autocmd("BufWriteCmd", {
-        buffer = bufnr,
-        callback = function()
-          local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-          vim.bo[bufnr].modified = false
-          M.set(table.concat(lines, "\n"), cb)
-        end,
-      })
-    end
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, vim.split(text or "", "\n", { plain = true }))
-    vim.bo[bufnr].modified = false
-    local window = vim.fn.bufwinid(bufnr)
-    if window ~= -1 then return vim.api.nvim_set_current_win(window) end
-    vim.cmd("botright 8split")
-    vim.api.nvim_win_set_buf(0, bufnr)
-    vim.wo.wrap = true
-    vim.wo.linebreak = true
-    vim.wo.winbar = "What are you building or changing? :wq sets it, and empty means no goal"
-  end)
+  M.refresh(function() show("botright 8split", cb) end)
+end
+
+function M.open_below(window, cb)
+  vim.api.nvim_set_current_win(window)
+  show("belowright 10split", cb)
 end
 
 return M

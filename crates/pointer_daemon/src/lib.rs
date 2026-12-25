@@ -1,3 +1,4 @@
+mod chat;
 mod dispatch;
 pub mod doctor;
 mod goals;
