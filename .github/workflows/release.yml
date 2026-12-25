@@ -191,10 +191,13 @@ jobs:
     if: ${{ !failure() && !cancelled() && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      has-key: ${{ steps.tap.outputs.has-key }}
     steps:
       - uses: actions/checkout@v7
       # A deploy key for the tap alone, as uh and knowledge-base use one.
       - name: Update uhvesta/homebrew-tap
+        id: tap
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
@@ -204,6 +207,7 @@ jobs:
             echo "::warning::HOMEBREW_TAP_DEPLOY_KEY isn't set, so the Homebrew tap still has the version before."
             exit 0
           fi
+          echo "has-key=true" >> "$GITHUB_OUTPUT"
           private=$(mktemp -d)
           trap 'rm -rf "$private"' EXIT
           (umask 077 && printf '%s\n' "$KEY" > "$private/key")
@@ -221,6 +225,13 @@ jobs:
           git commit -m "chore: bump pointer to v$VERSION"
           # Another project may have pushed to the tap in the meantime.
           git push origin HEAD:main || { git pull --rebase origin main && git push origin HEAD:main; }
+
+  install-from-tap:
+    needs: [plan, homebrew]
+    if: ${{ !failure() && !cancelled() && needs.homebrew.outputs.has-key == 'true' }}
+    uses: ./.github/workflows/tap.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
 
   # Needs no stored token: the Marketplace trusts this file in this repository (docs/releasing.md).
   vscode-marketplace:

@@ -1,0 +1,35 @@
+# Installs the released pointer from uhvesta/homebrew-tap, with the command that the README gives.
+name: Install from the tap
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: The version that has to come out. Any will do when it is left out.
+        type: string
+  pull_request:
+    paths: [.github/workflows/tap.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      VERSION: ${{ inputs.version }}
+    steps:
+      - if: runner.os == 'Linux'
+        run: echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+      - run: brew install uhvesta/tap/pointer
+      - run: brew test uhvesta/tap/pointer
+      - run: pointerd --version | tee version.txt | grep -F "pointerd ${VERSION}"
+      - run: test -s "$(brew --prefix pointer)/share/pointer/pointer.vsix"
