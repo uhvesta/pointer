@@ -25,6 +25,7 @@ const LOOK_UP_AFTER_MS = 150;
 /** A language server reports file after file, and mistakes while a line is still being typed. */
 const ERRORS_REST_MS = 200;
 const TYPING_REST_MS = 600;
+const SAY_WRITING_AFTER_MS = 300;
 /** Only a recent edit makes the next cursor position worth a request. */
 const EDIT_SESSION_MS = 30_000;
 
@@ -324,11 +325,11 @@ export function createPointerExtension(vscode) {
     editor.setDecorations(decorations.added, added);
   }
 
-  function drawHint(editor, text) {
+  function drawHint(editor, text, sign = "⇥ ") {
     const line = editor.selection.active.line;
     const eol = new vscode.Position(line, lineText(editor.document, line).length);
     editor.setDecorations(decorations.hint, [
-      { range: new vscode.Range(eol, eol), renderOptions: { after: { contentText: `  ⇥ ${text}` } } },
+      { range: new vscode.Range(eol, eol), renderOptions: { after: { contentText: `  ${sign}${text}` } } },
     ]);
   }
 
@@ -420,13 +421,30 @@ export function createPointerExtension(vscode) {
     }
   }
 
+  /** A whole file takes a model several seconds. Say what is going on, unless it is there at once. */
+  function sayIfWriting(editor) {
+    const { document } = editor;
+    const { version } = document;
+    const isWanted = goal.text() || created.has(String(document.uri));
+    if (!isWanted || !isBlank(document)) return () => {};
+    const draws = () => !shown && document.version === version && vscode.window.activeTextEditor === editor;
+    const timer = setTimeout(() => {
+      if (draws()) drawHint(editor, `Pointer is writing ${path.basename(document.uri.fsPath)}…`, "");
+    }, SAY_WRITING_AFTER_MS);
+    return () => {
+      clearTimeout(timer);
+      if (!shown) editor.setDecorations(decorations.hint, []);
+    };
+  }
+
   /** Ask for a prediction and draw it, unless the user has moved on by the time it arrives. */
   async function predictAndShow(editor, trigger, { mayMove = false } = {}) {
     const { document } = editor;
     if (!isEnabledFor(document)) return null;
     const { version } = document;
     let cursor = editor.selection.active;
-    const pred = await predict(document, cursor, trigger);
+    const done = sayIfWriting(editor);
+    const pred = await predict(document, cursor, trigger).finally(done);
     const now = editor.selection.active;
     if (document.version !== version || now.line !== cursor.line || now.character !== cursor.character) {
       return null;

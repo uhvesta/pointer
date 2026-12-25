@@ -64,6 +64,15 @@ function M.in_whole_words(line, from, to, text)
   return start, stop, vim.fn.strcharpart(line, start, from - start) .. text .. vim.fn.strcharpart(line, to, stop - to)
 end
 
+-- A note at the end of a line that isn't about pressing anything.
+function M.say(bufnr, line, text)
+  M.clear(bufnr)
+  vim.api.nvim_buf_set_extmark(bufnr, ns, line, 0, {
+    virt_text = { { "  " .. text, "PointerJumpHint" } },
+    virt_text_pos = "eol",
+  })
+end
+
 function M.render_prediction(bufnr, pred)
   M.clear(bufnr)
   if type(pred) ~= "table" or type(pred.action) ~= "table" then return end
