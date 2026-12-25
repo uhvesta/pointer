@@ -28,7 +28,7 @@ const PLATFORMS = {
 const read = (file) => readFileSync(path.join(root, file), "utf8");
 const VERSION = /^version = "(\d+\.\d+\.\d+)"$/m;
 
-export function currentVersion() {
+function currentVersion() {
   const [, version] = VERSION.exec(read("Cargo.toml"));
   const extension = JSON.parse(read("editors/vscode/package.json")).version;
   if (extension !== version) throw new Error(`Cargo.toml says ${version}, and VS Code's package.json says ${extension}`);
@@ -41,6 +41,10 @@ function setVersion(version) {
   write("Cargo.toml", read("Cargo.toml").replace(VERSION, `version = "${version}"`));
   write("editors/vscode/package.json", read("editors/vscode/package.json").replace(/("version": )"[^"]*"/, `$1"${version}"`));
   execFileSync("cargo", ["update", "--workspace"], { cwd: root, stdio: "inherit" });
+}
+
+function sum(file) {
+  return createHash("sha256").update(readFileSync(file)).digest("hex");
 }
 
 function pack(binaries) {
@@ -70,73 +74,22 @@ function pack(binaries) {
     execFileSync("tar", ["-czf", `${name}.tar.gz`, name], { cwd: out });
     rmSync(folder, { recursive: true });
   }
-  const sum = (file) => createHash("sha256").update(readFileSync(path.join(out, file))).digest("hex");
-  const sums = readdirSync(out).sort().map((file) => `${sum(file)}  ${file}\n`);
+  const sums = readdirSync(out).sort().map((file) => `${sum(path.join(out, file))}  ${file}\n`);
   writeFileSync(path.join(out, "SHA256SUMS"), sums.join(""));
   process.stdout.write(sums.join(""));
 }
 
-export function formula(sums, url = `${HOME}/releases/download/v${currentVersion()}`) {
+function formula(sums, url = `${HOME}/releases/download/v${currentVersion()}`) {
   const version = currentVersion();
-  const archive = (triple) => {
-    const file = `pointer-${version}-${triple}.tar.gz`;
-    const line = sums.split("\n").find((one) => one.endsWith(`  ${file}`));
-    if (!line) throw new Error(`${file} has no checksum`);
-    return `url "${url}/${file}"\n      sha256 "${line.split(" ")[0]}"`;
-  };
-  return `class Pointer < Formula
-  desc "Suggests your next edit in VS Code and Neovim, with the model you choose"
-  homepage "${HOME}"
-  version "${version}"
-  license "Apache-2.0"
-
-  # Runs the bridge to GitHub Copilot.
-  depends_on "node"
-
-  on_macos do
-    on_arm do
-      ${archive("aarch64-apple-darwin")}
-    end
-
-    on_intel do
-      ${archive("x86_64-apple-darwin")}
-    end
-  end
-
-  on_linux do
-    on_arm do
-      ${archive("aarch64-unknown-linux-gnu")}
-    end
-
-    on_intel do
-      ${archive("x86_64-unknown-linux-gnu")}
-    end
-  end
-
-  def install
-    bin.install "bin/pointerd", "bin/pointer-tune"
-    pkgshare.install Dir["share/pointer/*"]
-    prefix.install "LICENSES-OF-CRATES.txt"
-  end
-
-  def caveats
-    <<~EOS
-      To set pointer up in VS Code and Neovim, run:
-        pointerd --install
-      Run it again after an upgrade, so that the editors match.
-      To use GitHub Copilot as the model, also run:
-        pointerd --install copilot
-    EOS
-  end
-
-  test do
-    assert_match "pointerd #{version}", shell_output("#{bin}/pointerd --version")
-    system bin/"pointerd", "--init"
-    assert_path_exists testpath/".pointer.json"
-    assert_path_exists pkgshare/"pointer.vsix"
-  end
-end
-`;
+  const fills = { HOME, URL: url, VERSION: version };
+  for (const line of sums.trim().split("\n")) {
+    const [digest, file] = line.split("  ");
+    fills[file.replace(`pointer-${version}-`, "").replace(".tar.gz", "")] = digest;
+  }
+  return read("tools/pointer.rb.in").replace(/@([\w-]+)@/g, (_, name) => {
+    if (!fills[name]) throw new Error(`there is no checksum for ${name}`);
+    return fills[name];
+  });
 }
 
 const [command, ...args] = process.argv.slice(2);

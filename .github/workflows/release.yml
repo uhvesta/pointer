@@ -13,6 +13,7 @@ on:
       - editors/vscode/package.json
       - editors/vscode/package.mjs
       - tools/*.mjs
+      - tools/pointer.rb.in
   workflow_dispatch:
     inputs:
       publish:
