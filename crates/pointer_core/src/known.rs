@@ -103,17 +103,28 @@ const PYTHON_BUILTINS: &[&str] = &[
     "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
 ];
 
+/// Functions and types of Go that need no import, as `go doc builtin` lists them.
+const GO_BUILTINS: &[&str] = &[
+    "any", "append", "bool", "byte", "cap", "clear", "close", "comparable", "complex", "complex128",
+    "complex64", "copy", "delete", "error", "float32", "float64", "imag", "int", "int16", "int32",
+    "int64", "int8", "len", "make", "max", "min", "new", "panic", "print", "println", "real",
+    "recover", "rune", "string", "uint", "uint16", "uint32", "uint64", "uint8", "uintptr",
+];
+
 /// Functions that browsers, Node, test runners and frameworks put in reach of any file.
 const SCRIPT_GLOBALS: &[&str] = &[
-    "$derived", "$effect", "$props", "$state", "after", "afterAll", "afterEach", "alert", "atob",
-    "before", "beforeAll", "beforeEach", "btoa", "cancelAnimationFrame", "cancelIdleCallback",
-    "clearImmediate", "clearInterval", "clearTimeout", "confirm", "context", "cy", "decodeURI",
-    "decodeURIComponent", "defineConfig", "defineEmits", "defineExpose", "defineProps",
-    "defineSlots", "describe", "encodeURI", "encodeURIComponent", "escape", "eval", "expect",
-    "fetch", "getComputedStyle", "google", "gtag", "importScripts", "isFinite", "isNaN", "it",
-    "jQuery", "jest", "matchMedia", "parseFloat", "parseInt", "postMessage", "prompt",
-    "queueMicrotask", "reportError", "requestAnimationFrame", "requestIdleCallback", "require",
-    "scroll", "scrollBy", "scrollTo", "setImmediate", "setInterval", "setTimeout",
+    "$derived", "$effect", "$props", "$state", "addEventListener", "after", "afterAll", "afterEach",
+    "alert", "assertType", "atob", "before", "beforeAll", "beforeEach", "bench", "btoa",
+    "cancelAnimationFrame", "cancelIdleCallback", "clearImmediate", "clearInterval", "clearTimeout",
+    "confirm", "context", "createImageBitmap", "cy", "decodeURI", "decodeURIComponent",
+    "defineConfig", "defineEmits", "defineExpose", "defineProps", "defineSlots", "describe",
+    "dispatchEvent", "encodeURI", "encodeURIComponent", "escape", "eval", "expect", "expectTypeOf",
+    "fetch", "getComputedStyle", "getSelection", "google", "gtag", "importScripts", "isFinite",
+    "isNaN", "it", "jest", "jQuery", "matchMedia", "moveBy", "moveTo", "onTestFailed",
+    "onTestFinished", "parseFloat", "parseInt", "postMessage", "prompt", "queueMicrotask",
+    "removeEventListener", "reportError", "requestAnimationFrame", "requestIdleCallback", "require",
+    "resizeBy", "resizeTo", "scroll", "scrollBy", "scrollTo", "setImmediate", "setInterval",
+    "setTimeout", "showDirectoryPicker", "showOpenFilePicker", "showSaveFilePicker",
     "structuredClone", "suite", "test", "unescape", "useAsyncData", "useFetch", "useHead",
     "useRoute", "useRouter", "useState", "vi", "withDefaults",
 ];
@@ -138,9 +149,25 @@ pub fn is_python_library(name: &str) -> bool {
 /// Whether `name(…)` works in any file with this extension.
 pub fn is_function_everywhere(name: &str, extension: &str) -> bool {
     match extension {
-        "py" => PYTHON_BUILTINS.contains(&name) || ["Error", "Exception", "Warning"].iter().any(|end| name.ends_with(end)),
+        "py" => PYTHON_BUILTINS.contains(&name) || ["Error", "Exception", "ExceptionGroup", "Exit", "Interrupt", "Iteration", "Warning"].iter().any(|end| name.ends_with(end)),
         "rs" => RUST_PRELUDE.contains(&name),
-        "go" => ["clear", "imag", "max", "min", "print", "println", "real"].contains(&name),
+        "go" => GO_BUILTINS.contains(&name),
         _ => SCRIPT_GLOBALS.contains(&name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_language_brings_along_is_known() {
+        let known = [("go", "len cap uintptr error"), ("py", "len SystemExit ExceptionGroup"), ("ts", "addEventListener fetch")];
+        for (extension, names) in known {
+            for name in names.split(' ') {
+                assert!(is_function_everywhere(name, extension), "{name} in {extension}");
+            }
+        }
+        assert!(!is_function_everywhere("lenient", "go"));
     }
 }
