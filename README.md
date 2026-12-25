@@ -38,19 +38,19 @@ It ships as a standalone Rust workspace containing `pointer_core`, pluggable res
 
 ## Quickstart
 
-You need [Rust](https://rustup.rs), plus Node.js for VS Code.
+On a Mac or on Linux:
+
+```sh
+brew install uhvesta/tap/pointer
+pointerd --install                          # sets up VS Code and Neovim, whichever are here
+pointerd --install copilot                  # only to use GitHub Copilot as the model
+```
+
+After `brew upgrade`, run `pointerd --install` again, so that the editors match. `pointerd --uninstall` takes it all out. On Windows, download `pointer-win32-x64.vsix` from the [latest release](https://github.com/uhvesta/pointer/releases/latest) and run `code --install-extension pointer-win32-x64.vsix`.
 
 ### VS Code and VSCodium (1.100 or later)
 
-```sh
-cd editors/vscode
-npm run package                             # builds pointerd and puts it in the extension
-code --install-extension pointer-*.vsix
-```
-
-GitHub Actions also keeps a ready-made `.vsix` for Linux, Macs and Windows under each run on `main`.
-
-Then click **Pointer** in the status bar and choose a model. Pointer asks for an API key if that model needs one, keeps it in your system's password store, and tries the model at once.
+Click **Pointer** in the status bar and choose a model. Pointer asks for an API key if that model needs one, keeps it in your system's password store, and tries the model at once.
 
 | Key | What it does |
 | --- | --- |
@@ -77,11 +77,7 @@ You can also leave code out while you write, and `Tab` leads back to it: a body 
 
 ### Neovim (0.9 or later)
 
-```sh
-cargo build --release --workspace
-```
-
-Then add `editors/nvim`, for example with `lazy.nvim`:
+`pointerd --install` says what to add to your config. From a checkout, run `cargo build --release --workspace` and add `editors/nvim`, for example with `lazy.nvim`:
 
 ```lua
 {
@@ -132,7 +128,12 @@ A `fim` model behind a server that takes no `suffix` field (vLLM, for one) also 
 
 ### Work on pointer itself
 
+You need [Rust](https://rustup.rs), plus Node.js for VS Code.
+
 ```sh
+(cd editors/vscode && npm run package)   # builds pointerd and puts it in the extension
+code --install-extension editors/vscode/pointer-*.vsix
+
 cargo test --workspace
 node tests/e2e/run_all.mjs           # Rust, headless Neovim and the VS Code extension against stand-in models
 node tests/bench/typing.mjs          # do suggestions come in time while someone types?
