@@ -3,6 +3,7 @@
 pub mod anthropic;
 pub mod command;
 pub mod config;
+pub mod copilot_bridge;
 pub mod copilot_sdk;
 pub mod dual_stage;
 pub mod gemini;

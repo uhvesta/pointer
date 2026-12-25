@@ -1,6 +1,6 @@
 [package]
 name = "pointer_backends"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Pluggable LLM, local model, and Copilot SDK backends for Pointer"

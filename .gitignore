@@ -6,5 +6,7 @@ node_modules/
 .DS_Store
 /editors/vscode/bin
 /editors/vscode/LICENSE.txt
+/editors/vscode/LICENSES-OF-CRATES.txt
 *.vsix
+/release
 /tests/real-editor/pictures

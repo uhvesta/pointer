@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -588,4 +588,10 @@ test("the daemon is restarted after a crash and the open files are sent again", 
   }
   assert.equal((await messages("pointer/didOpen")).length, 1);
   assert.deepEqual(host.warnings, []);
+});
+
+test("the extension has the same version as pointerd", () => {
+  const read = (file) => readFileSync(new URL(file, import.meta.url), "utf8");
+  const [, version] = /^version = "(.*)"$/m.exec(read("../../../Cargo.toml"));
+  assert.equal(JSON.parse(read("../package.json")).version, version);
 });

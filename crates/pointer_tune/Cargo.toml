@@ -1,6 +1,6 @@
 [package]
 name = "pointer_tune"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Model tuning, SFT/DPO/DAPO dataset exporter, LoRA/MLX recipe generator, and NEP benchmark evaluator for Pointer"

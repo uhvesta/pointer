@@ -1,10 +1,17 @@
 {
   "name": "pointer-vscode",
-  "displayName": "Pointer — Next Edit Prediction",
-  "description": "Cursor-Tab-style Next Edit Prediction & Cross-File Intent Inference powered by pointerd with pluggable backends (Copilot SDK, Gemini, Claude, Ollama, OpenAI, llama.cpp).",
+  "displayName": "Pointer: Next Edit Suggestions",
+  "description": "Suggests your next edit as you type, across files, with the model you choose: Copilot, Claude, GPT, Gemini, or one on your own computer.",
   "version": "0.1.0",
   "publisher": "uhvesta",
   "license": "Apache-2.0",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#262c5c",
+    "theme": "dark"
+  },
+  "homepage": "https://github.com/uhvesta/pointer#readme",
+  "bugs": "https://github.com/uhvesta/pointer/issues",
   "repository": {
     "type": "git",
     "url": "https://github.com/uhvesta/pointer.git",
@@ -14,8 +21,16 @@
     "vscode": "^1.100.0"
   },
   "categories": [
+    "AI",
     "Machine Learning",
-    "Other"
+    "Programming Languages"
+  ],
+  "keywords": [
+    "completion",
+    "copilot",
+    "next edit",
+    "refactoring",
+    "tab"
   ],
   "activationEvents": [
     "onStartupFinished"

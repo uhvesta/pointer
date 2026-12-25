@@ -39,7 +39,7 @@ pub fn run_doctor(config: &PointerConfig, active_name: &str) -> Vec<BackendHealt
                 if !runtime_ok {
                     ("copilot_sdk", false, format!("runtime `{}` not found on PATH", c.runtime))
                 } else if !script_ok {
-                    ("copilot_sdk", false, format!("bridge script missing: {}", c.bridge_script))
+                    ("copilot_sdk", false, format!("not set up, run `pointerd --install copilot` ({} is missing)", c.bridge_script))
                 } else if needs_npm {
                     (
                         "copilot_sdk",
