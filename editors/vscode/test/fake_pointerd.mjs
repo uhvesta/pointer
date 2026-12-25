@@ -10,10 +10,18 @@ const seen = [];
 let served = 0;
 let active = "fake";
 let goal = JSON.parse(process.env.FAKE_GOAL ?? "null");
+const goals = new Map();
+let root;
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === "pointer/initialize") active = params.backend ?? "fake";
+  if (method === "pointer/initialize") root = params.workspace_root;
+  if (method === "pointer/changeProject") {
+    goals.set(root, goal);
+    root = params.workspace_root;
+    goal = goals.get(root) ?? null;
+  }
   if (method === "test/crash") process.exit(3);
   if (method === "pointer/setGoal") goal = params.text.trim() ? { text: params.text.trim(), days: 0 } : null;
   seen.push({ method, params });
@@ -26,6 +34,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       goal,
       untrusted_config: JSON.parse(process.env.FAKE_UNTRUSTED ?? "null"),
     }),
+    "pointer/changeProject": () => ({ active_backend: active, goal }),
     "pointer/goal": () => ({ result: goal }),
     "pointer/setGoal": () => ({ result: goal }),
     "pointer/chat": () => ({ text: `About ${params.text}: which port?`, goal: `${params.goal}\n- ${params.text}`.trim() }),

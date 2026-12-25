@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::OnlineCalibrator;
-use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
+use crate::context::{ContextConfig, PredictionContext, WorkspaceContext, name_from};
 use crate::history::{EditHistory, EditHistoryConfig};
 use crate::prompt::{compile_prompt, idle_jump, missing_place, parse_reply};
 use crate::rebase::{apply_all, carry_position, moved_by, text_between};
@@ -325,7 +325,21 @@ impl PointerEngine {
     }
 
     pub fn index_workspace(&mut self, root: &Path) {
+        self.start_project(root);
         self.workspace.index_workspace(root);
+    }
+
+    /// Turn to the project at `root`. The latest edits still count, also those in the one before.
+    pub fn start_project(&mut self, root: &Path) {
+        let before = self.workspace.root().map(Path::to_path_buf);
+        self.history.rename_files(|uri| name_from(uri, before.as_deref(), root));
+        self.workspace.start_project(root);
+        self.cache.clear();
+        (self.dismissed_at, self.removed, self.quiet, self.set_aside) = (None, None, None, None);
+        self.turned_down.clear();
+        self.taken.clear();
+        self.visited.clear();
+        self.declined.clear();
     }
 
     /// The open files and the project's files.
@@ -759,7 +773,7 @@ impl PointerEngine {
         completion: BackendCompletion,
     ) -> bool {
         let mut action = prepared.parse(&completion);
-        if matches!(action, PredictionAction::Keep) {
+        if matches!(action, PredictionAction::Keep) || self.is_outdated(&prepared) {
             return false;
         }
         if let PredictionAction::Edit { next_jump, .. } = &mut action {
@@ -950,6 +964,11 @@ impl PointerEngine {
         self.workspace.document(&prepared.ctx.uri).is_some_and(|document| document.lines == prepared.ctx.document)
     }
 
+    /// Whether `prepared` is from before the user turned to another goal or project.
+    pub fn is_outdated(&self, prepared: &PreparedPrediction) -> bool {
+        prepared.ctx.era != self.workspace.era()
+    }
+
     fn compile(&self, ctx: &PredictionContext) -> (PromptFormat, CompiledPrompt) {
         let format = self.backend.prompt_format();
         let mut prompt = compile_prompt(ctx, format);
@@ -1019,6 +1038,9 @@ impl PointerEngine {
             bstat.requests += 1;
             bstat.total_latency_ms += latency_ms;
             bstat.avg_latency_ms = bstat.total_latency_ms / bstat.requests;
+        }
+        if self.is_outdated(&prepared) {
+            return Prediction { backend: completion.backend_name, ..self.keep_prediction(0, latency_ms) };
         }
 
         let mut action = prepared.parse(&completion);
@@ -1722,6 +1744,35 @@ mod tests {
             PredictionAction::Jump { target } => Some((target.uri.as_str(), target.is_new)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn another_project_keeps_the_latest_edits_under_new_names() {
+        let folder = std::env::temp_dir().join(format!("pointer-two-projects-{}", std::process::id()));
+        let (api, web) = (folder.join("api"), folder.join("web"));
+        for root in [&api, &web] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::write(web.join("a.ts"), "export const port = 1;\n").unwrap();
+        let mut engine = engine("<|marker_1|><|marker_1|>", "let total = c");
+        engine.start_project(&api);
+        let left_over = engine.prepare_prediction("a.rs", Position::new(0, 0), TriggerKind::Automatic).unwrap();
+        engine.did_open("main.go".into(), "go".into(), "package main\n", 1);
+        engine.did_change("main.go", "package main\n\nfunc main() { store.Open() }\n", 2);
+
+        engine.index_workspace(&web);
+        assert!(engine.is_outdated(&left_over));
+        engine.did_open("a.ts".into(), "typescript".into(), "export const port = 1;\n", 1);
+        let there = api.join("main.go").to_string_lossy().into_owned();
+        let prepared = engine.prepare_prediction("a.ts", Position::new(0, 0), TriggerKind::Automatic).unwrap();
+        assert_eq!(prepared.ctx.recent_edits[0].uri, there);
+        // Its own files are out of sight now, so nothing says that `store` is missing.
+        assert!(engine.workspace().missing("a.ts", true, &engine.history).is_empty());
+
+        engine.start_project(&api);
+        let back = engine.prepare_prediction("main.go", Position::new(2, 0), TriggerKind::Automatic).unwrap();
+        assert_eq!(back.ctx.recent_edits[0].uri, "main.go");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

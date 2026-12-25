@@ -204,6 +204,13 @@ impl EditHistory {
         }
     }
 
+    /// The files have other names now.
+    pub fn rename_files(&mut self, name: impl Fn(&str) -> DocumentUri) {
+        for hunk in self.history.iter_mut().chain(&mut self.active) {
+            hunk.uri = name(&hunk.uri);
+        }
+    }
+
     /// Record a transition from `pre_lines` to `post_lines` in `uri`.
     pub fn record_edit(&mut self, uri: &str, pre_lines: &[String], post_lines: &[String]) {
         let Some(delta) = compute_localized_hunk(uri, pre_lines, post_lines, self.config.context_lines, self.next_seq) else {

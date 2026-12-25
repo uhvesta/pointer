@@ -3,6 +3,7 @@
 -- window below, where it can be changed. It is in use once that one is written too.
 local rpc = require("pointer.rpc")
 local goal = require("pointer.goal")
+local project = require("pointer.project")
 
 local M = {}
 
@@ -13,11 +14,6 @@ local HINT = "Talk the goal through: :w sends what is under the last \"## You\".
 local waiting = false
 -- The goal as it read when the last message was sent.
 local sent_with = nil
-
-local function buffer()
-  local bufnr = vim.fn.bufnr(NAME)
-  return bufnr ~= -1 and bufnr or nil
-end
 
 local function append(bufnr, lines)
   vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, lines)
@@ -39,6 +35,7 @@ local function send(bufnr, backend)
   if said == "" or waiting then return end
   waiting = true
   sent_with = goal.draft()
+  local root = project.root
   append(bufnr, { "", "_Thinking…_" })
   local at = vim.api.nvim_buf_line_count(bufnr) - 1
   rpc.request("pointer/chat", { text = said, goal = sent_with, backend = backend }, function(err, answer)
@@ -57,21 +54,28 @@ local function send(bufnr, backend)
     append(bufnr, lines)
     vim.bo[bufnr].modified = false
     -- What they have changed meanwhile counts.
-    if type(answer.goal) == "string" and goal.draft() == sent_with then goal.show_draft(answer.goal) end
+    if type(answer.goal) == "string" and project.root == root and goal.draft() == sent_with then goal.show_draft(answer.goal) end
   end)
 end
 
 -- `said` is the first message, for someone who knows it already. `done` is called when the goal is set.
 function M.open(said, backend, done)
   goal.refresh(function()
-    local bufnr = buffer()
+    local bufnr, name = project.buffer(NAME)
     if not bufnr then
       bufnr = vim.api.nvim_create_buf(false, true)
-      vim.api.nvim_buf_set_name(bufnr, NAME)
+      vim.api.nvim_buf_set_name(bufnr, name)
+      local root = project.root
       vim.bo[bufnr].buftype = "acwrite"
       vim.bo[bufnr].bufhidden = "hide"
       vim.bo[bufnr].filetype = "markdown"
-      vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = bufnr, callback = function() send(bufnr, backend) end })
+      vim.api.nvim_create_autocmd("BufWriteCmd", {
+        buffer = bufnr,
+        callback = function()
+          project.enter(root)
+          send(bufnr, backend)
+        end,
+      })
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { YOU, "" })
       vim.bo[bufnr].modified = false
     end
@@ -96,7 +100,7 @@ function M.open(said, backend, done)
 end
 
 function M.start_over()
-  local bufnr = buffer()
+  local bufnr = project.buffer(NAME)
   if bufnr then vim.api.nvim_buf_delete(bufnr, { force = true }) end
   waiting = false
   rpc.request("pointer/resetChat", {})

@@ -76,6 +76,8 @@ fn main() -> Result<()> {
     let has_chosen_config = config_path.is_some();
     let mut cfg = match config_path {
         Some(path) => PointerConfig::load_from_path(&path)?,
+        // An editor says itself which project it is in, and that can change.
+        None if !doctor_mode && !test_mode => PointerConfig::load_default(None),
         None => PointerConfig::load_default(std::env::current_dir().ok().as_deref()),
     };
     if let Some(name) = backend_override {

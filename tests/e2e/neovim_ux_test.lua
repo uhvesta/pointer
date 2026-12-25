@@ -621,6 +621,59 @@ record(
 )
 vim.cmd("PointerGoal!")
 
+-- === Scenario 23: files belong to the project around them, wherever Neovim was started ===
+local project = require("pointer.project")
+local first_root = project.root
+local other = vim.fs.normalize(vim.fn.fnamemodify(work_dir, ":p:h")) .. "-other"
+vim.fn.mkdir(other .. "/cmd/tool", "p")
+vim.fn.mkdir(other .. "/web", "p")
+vim.fn.writefile({ "module other" }, other .. "/go.mod")
+vim.fn.writefile({ "{}" }, other .. "/web/package.json")
+vim.fn.writefile({ "package main", "" }, other .. "/cmd/tool/main.go")
+local home = vim.env.HOME
+local function root_from(cwd, file)
+  vim.cmd.cd(cwd)
+  local root = project.root_of(file)
+  vim.cmd.cd(work_dir)
+  return root
+end
+local roots = {
+  from_elsewhere = root_from("/", other .. "/cmd/tool/main.go") == other,
+  from_a_part = root_from(other .. "/cmd", "tool/main.go") == other,
+  from_a_part_that_is_one = root_from(other .. "/web", "a.ts") == other .. "/web",
+  from_home = root_from(home, home .. "/notes.py") == nil,
+}
+goal.set("the first project")
+wait_for(function() return goal.text() == "the first project" end, 2000, "the first goal")
+vim.cmd.edit(other .. "/cmd/tool/main.go")
+local after_a_look = project.root
+vim.api.nvim_buf_set_lines(0, 1, 2, false, { "func main() {}" })
+vim.api.nvim_exec_autocmds("TextChanged", { buffer = 0 })
+wait_for(function() return goal.text() == nil end, 2000, "the other project")
+local known_as = project.uri(vim.api.nvim_buf_get_name(0))
+local jump_goes_to = vim.fn.fnamemodify(project.path("web/new.ts"), ":p")
+local indexed = 0
+wait_for(function()
+  rpc.request("pointer/status", {}, function(_, res) indexed = res.status.indexed_files end)
+  return indexed > 0
+end, 3000, "its files")
+vim.api.nvim_set_current_buf(types_buf)
+goal.open()
+wait_for(function() return vim.bo.buftype == "acwrite" end, 2000, "the goal's window")
+vim.cmd("quit!")
+vim.api.nvim_set_current_buf(types_buf)
+project.enter_project_of(types_buf)
+wait_for(function() return goal.text() == "the first project" end, 2000, "the first project again")
+goal.set("")
+vim.cmd("bwipeout! " .. vim.fn.fnameescape(other .. "/cmd/tool/main.go"))
+vim.fn.delete(other, "rf")
+record(
+  "nvim_files_belong_to_the_project_around_them",
+  roots.from_elsewhere and roots.from_a_part and roots.from_a_part_that_is_one and roots.from_home
+    and after_a_look == first_root and known_as == "cmd/tool/main.go" and jump_goes_to == other .. "/web/new.ts",
+  { roots = roots, first_root = first_root, after_a_look = after_a_look, known_as = known_as, jump_goes_to = jump_goes_to }
+)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

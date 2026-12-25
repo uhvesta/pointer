@@ -73,6 +73,34 @@ export function createPointerExtension(vscode) {
   /** Set while the next step is on its way after an accept that is known to have one. */
   let nextStep = null;
 
+  // --- Projects --------------------------------------------------------------------------------
+
+  /**
+   * A window can hold several folders, and each is a project with its own files, settings and goal.
+   * The daemon knows one at a time: the one that the user last worked in.
+   */
+  const offeredConfigOf = new Set();
+  const hasSeveral = () => (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+
+  /** From the message to the daemon on, files go by the names that they have in the new folder. */
+  async function enterFolder(folder) {
+    if (!folder || folder === root || !client?.running) return;
+    clearShown({ outcome: "ignored" });
+    root = folder;
+    const now = await client.request("pointer/changeProject", { workspace_root: folder, backend: settings.backend });
+    if (root !== folder) return;
+    backendName = now.active_backend;
+    goal.take(now.goal);
+    renderStatus();
+    void chat.projectChanged();
+    if (now.untrusted_config && !offeredConfigOf.has(folder)) void offerProjectConfig(now.untrusted_config);
+  }
+
+  async function enterProjectOf(document) {
+    if (!hasSeveral() || document?.uri.scheme !== "file") return;
+    await enterFolder(vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath).catch((err) => setProblem(err.message));
+  }
+
   // --- Documents -------------------------------------------------------------------------------
 
   const keyOf = (uri) =>
@@ -157,7 +185,7 @@ export function createPointerExtension(vscode) {
         const target = found?.targetUri ?? found?.uri;
         if (target?.scheme !== "file") return;
         const { start } = found.targetSelectionRange ?? found.targetRange ?? found.range;
-        client.notify("pointer/didResolve", { uri: params.uri, name, path: target.fsPath, line: start.line });
+        client.notify("pointer/didResolve", { uri: keyOf(document.uri), name, path: target.fsPath, line: start.line });
       })
     ).catch(() => {}); // A language server that fails is no reason to bother anyone.
   }
@@ -172,12 +200,15 @@ export function createPointerExtension(vscode) {
   const goal = createGoal(vscode, {
     request: (method, params) => client.request(method, params),
     changed: () => renderStatus(),
+    project: () => (hasSeveral() ? root : ""),
+    enter: enterFolder,
   });
 
   const isBlank = (document) => !document.getText().trim();
 
   async function setGoal() {
     if (!client.running) return offerDaemon("it isn't running");
+    await enterProjectOf(vscode.window.activeTextEditor?.document);
     try {
       if (!(await goal.ask())) return null;
     } catch (err) {
@@ -226,6 +257,7 @@ export function createPointerExtension(vscode) {
       return true;
     },
     goalNow: () => goal.text(),
+    project: () => root,
     async use(text) {
       await goal.set(text);
       void startOnGoal();
@@ -234,14 +266,17 @@ export function createPointerExtension(vscode) {
 
   async function openChat() {
     if (!client.running) return offerDaemon("it isn't running");
+    await enterProjectOf(vscode.window.activeTextEditor?.document);
     await goal.refresh();
     return chat.open();
   }
 
   /** A file with nothing in it is there to be written, and the goal says what for. */
   async function writeFirstDraft(editor) {
-    if (!editor || !goal.text() || !client?.running || !isReady) return null;
+    if (!editor || !client?.running || !isReady) return null;
     if (!isEnabledFor(editor.document) || !isBlank(editor.document)) return null;
+    await enterProjectOf(editor.document);
+    if (!goal.text() || vscode.window.activeTextEditor !== editor || !isBlank(editor.document)) return null;
     return predictAndShow(editor, "automatic");
   }
 
@@ -400,6 +435,7 @@ export function createPointerExtension(vscode) {
   // --- Requests --------------------------------------------------------------------------------
 
   async function predict(document, position, trigger, token = null) {
+    if (hasSeveral()) await enterProjectOf(document);
     asking += 1;
     try {
       const pred = await client.requestWithCancel(
@@ -884,6 +920,7 @@ export function createPointerExtension(vscode) {
 
   /** A project can bring settings that run programs, so the user sees what they do and decides. */
   async function offerProjectConfig({ path: file, effects }) {
+    offeredConfigOf.add(root);
     const look = "See What They Do";
     const use = "Use Them";
     const question = "This project has its own Pointer settings, which are not in use.";
@@ -892,7 +929,7 @@ export function createPointerExtension(vscode) {
     const title = "Use this project's Pointer settings?";
     if ((await vscode.window.showWarningMessage(title, { modal: true, detail }, use)) !== use) return;
     try {
-      const init = await client.request("pointer/trustConfig", { backend: settings.backend });
+      const init = await client.request("pointer/trustConfig", { path: file, backend: settings.backend });
       backendName = init.active_backend;
       renderStatus();
     } catch (err) {
@@ -936,7 +973,8 @@ export function createPointerExtension(vscode) {
   async function activate(extensionContext) {
     context = extensionContext;
     readSettings();
-    root = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
+    const open = vscode.window.activeTextEditor?.document.uri;
+    root = ((open && vscode.workspace.getWorkspaceFolder(open)) ?? vscode.workspace.workspaceFolders?.[0])?.uri.fsPath;
     const output = vscode.window.createOutputChannel("Pointer");
     const color = (id) => new vscode.ThemeColor(id);
     decorations = {
@@ -989,6 +1027,7 @@ export function createPointerExtension(vscode) {
       vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
         if (!isTracked(document) || contentChanges.length === 0) return;
         if (!applyingEdit) lastEditAt = Date.now();
+        void enterProjectOf(document);
         if (shown?.document === document && shown.pred.action.kind === "jump") {
           // Tab types again until there is an answer for the new text, so nothing may promise more.
           clearShown({ outcome: "ignored" });
@@ -1063,7 +1102,10 @@ export function createPointerExtension(vscode) {
       command("pointer.nextMissing", goToMissing),
       command("pointer.menu", openMenu),
       command("pointer.setGoal", setGoal),
-      command("pointer.editGoal", goal.edit),
+      command("pointer.editGoal", async () => {
+        await enterProjectOf(vscode.window.activeTextEditor?.document);
+        return goal.edit();
+      }),
       command("pointer.chat", openChat),
       command("pointer.setUp", setUp),
       command("pointer.testModel", tryModel),

@@ -8,9 +8,10 @@ const LONGEST_IN_A_BOX = 200;
 
 /**
  * What the user says they are working on, which every suggestion goes by. The daemon keeps it, and
- * `request` asks the daemon. `changed` is called whenever the goal is another than before.
+ * `request` asks the daemon. `changed` is called whenever the goal is another than before. Where a
+ * window holds several projects, `project` names the one in use and `enter` turns to another.
  */
-export function createGoal(vscode, { request, changed }) {
+export function createGoal(vscode, { request, changed, project = () => "", enter = async () => {} }) {
   /** `{ text, days }`, or null for none. */
   let goal = null;
 
@@ -32,15 +33,21 @@ export function createGoal(vscode, { request, changed }) {
     watch: () => ({ dispose() {} }),
     stat: () => ({ type: 1, ctime: 0, mtime: Date.now(), size: Buffer.byteLength(goal?.text ?? "") }),
     readDirectory: () => [],
-    readFile: async () => Buffer.from((await refresh())?.text ?? ""),
-    writeFile: (_uri, content) => set(Buffer.from(content).toString("utf8")),
+    async readFile(uri) {
+      await enter(uri?.query);
+      return Buffer.from((await refresh())?.text ?? "");
+    },
+    async writeFile(uri, content) {
+      await enter(uri?.query);
+      return set(Buffer.from(content).toString("utf8"));
+    },
     createDirectory() {},
     delete() {},
     rename() {},
   };
 
   async function edit() {
-    const sheet = vscode.Uri.parse(`${SCHEME}:/Goal.md`);
+    const sheet = vscode.Uri.from({ scheme: SCHEME, path: "/Goal.md", query: project() });
     return vscode.window.showTextDocument(await vscode.workspace.openTextDocument(sheet), { preview: false });
   }
 

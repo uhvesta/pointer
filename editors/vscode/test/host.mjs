@@ -44,6 +44,7 @@ class Uri {
     Object.assign(this, { scheme, fsPath, path: fsPath });
   }
   static file = (p) => new Uri("file", p);
+  static from = ({ scheme, path, query }) => Object.assign(new Uri(scheme, path), { query });
   static parse = (s) => new Uri(s.slice(0, s.indexOf(":")), s.slice(s.indexOf(":") + 1));
   toString() {
     return `${this.scheme}:${this.fsPath}`;
@@ -58,7 +59,7 @@ function replaceRange(text, { start, end }, newText) {
   return lines.join("\n");
 }
 
-export function createHost({ root, settings = {}, visibleLines = 40 }) {
+export function createHost({ root, folders = [root], settings = {}, visibleLines = 40 }) {
   const events = Object.fromEntries(
     ["open", "close", "change", "willSave", "save", "config", "select", "visible", "active", "diagnostics", "tabs", "focus"].map((n) => [n, new Emitter()])
   );
@@ -72,6 +73,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let ghost = null;
   let quickPick = null;
   let fileSystem = null;
+  let statusBarItem = null;
   const panels = [];
   const pressed = [];
   const answers = new Map();
@@ -161,7 +163,8 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     StatusBarAlignment: { Left: 1, Right: 2 },
     InlineCompletionTriggerKind: { Invoke: 0, Automatic: 1 },
     workspace: {
-      workspaceFolders: [{ uri: Uri.file(root) }],
+      workspaceFolders: folders.map((folder) => ({ uri: Uri.file(folder) })),
+      getWorkspaceFolder: (uri) => vscode.workspace.workspaceFolders.find((folder) => uri.fsPath.startsWith(`${folder.uri.fsPath}/`)),
       get textDocuments() {
         return [...documents.values()];
       },
@@ -214,7 +217,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       onDidChangeTextEditorSelection: events.select.event,
       onDidChangeTextEditorVisibleRanges: events.visible.event,
       createOutputChannel: () => ({ append() {}, appendLine() {}, show() {}, dispose() {} }),
-      createStatusBarItem: () => ({ text: "", show() {}, dispose() {} }),
+      createStatusBarItem: () => (statusBarItem = { text: "", show() {}, dispose() {} }),
       createTextEditorDecorationType: () => ({ dispose() {} }),
       showWarningMessage: async (message, ...rest) => answer(warnings, message, rest),
       showInformationMessage: async (message, ...rest) => answer(informed, message, rest),
@@ -303,6 +306,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     said,
     settings,
     fileSystem: () => fileSystem,
+    statusTooltip: () => statusBarItem.tooltip,
     panels,
     /** Choose the items with these labels, one per list that comes up. */
     pickLabels: (...labels) => picks.push(...labels),
