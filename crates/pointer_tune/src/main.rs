@@ -127,7 +127,7 @@ fn main() -> Result<()> {
             }
             if let Some(repo) = &commits {
                 for name in names {
-                    println!("{name}: {}", run_commits(&registry.switch(&name)?, repo, cases, show)?);
+                    println!("{name}: {}", run_commits(&registry.switch(&name)?, repo, cases, show, only_goals)?);
                 }
                 return Ok(());
             }
@@ -219,6 +219,7 @@ fn print_help() {
          \x20 recipe  --target unsloth-sft|unsloth-dpo|mlx-lora|ollama-modelfile [--base-model MODEL] [--dataset PATH] [--out-dir DIR]\n\
          \x20 bench   [--config PATH] [--backends a,b] [--repeat N] [--show] [--json]   accuracy and speed on realistic edits\n\
          \x20 bench   --goals [--backends a,b] [--repeat N]   edits that depend on the user's goal, without it and with it\n\
+         \x20         With --commits REPO, each real edit runs twice too, the second time with the commit's message as the goal\n\
          \x20 eval    [--config PATH] [--backend NAME]   the 12 cases that the simulators also know\n\
          \x20 compare [--config PATH] [--backends a,b] [--json]\n\
          \x20 replay  --trajectories <path.jsonl> [--config PATH] [--backend NAME]",

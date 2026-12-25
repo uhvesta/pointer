@@ -601,3 +601,17 @@ func Open(url string) (*Store, error) {
 --- needs
 A todo server in Go.
 It runs with nothing set, on SQLite.
+
+=== definitions-of-what-the-goal-names | src/report.ts
+--- goal
+Print amounts with formatMoney, and take `rounding` from the settings.
+--- disk src/money.ts
+export function formatMoney(cents: number, currency: string): string {
+  return new Intl.NumberFormat("en", { style: "currency", currency }).format(cents / 100);
+}
+--- now
+export function line(name: string, amount: number): string {
+  ‸
+}
+--- needs
+export function formatMoney(cents: number, currency: string): string {
