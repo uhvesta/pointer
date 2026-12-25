@@ -256,16 +256,23 @@ vim.wait(60)
 pointer.trigger("automatic")
 wait_for(function() return pointer.has_prediction() end, 4000, "multi-hunk rename prediction")
 local rename_marks = ns_extmarks(user_buf)
-local rename_mark_count = #rename_marks
+-- The new name stands right behind the old one, or below it where Neovim can't draw within a line.
+local drawn = {}
+for _, mark in ipairs(rename_marks) do
+  for _, chunk in ipairs(mark[4].virt_text or {}) do table.insert(drawn, chunk[1]) end
+  for _, line in ipairs(mark[4].virt_lines or {}) do table.insert(drawn, line[1][1]) end
+end
+local wanted_drawn = vim.fn.has("nvim-0.10") == 1 and { "accountId", "accountId" }
+  or { "+   const cached = cache.get(accountId);", "+   return cached ?? fetch(accountId);" }
 press("<Tab>")
 local user_after = vim.api.nvim_buf_get_lines(user_buf, 0, -1, false)
 record(
   "nvim_multi_hunk_surgical_rename",
-  rename_mark_count == 2
+  vim.deep_equal(drawn, wanted_drawn)
     and user_after[2] == "  const cached = cache.get(accountId);"
     and user_after[3] == '  const url = "/users/";'
     and user_after[4] == "  return cached ?? fetch(accountId);",
-  { marks = rename_mark_count, lines = user_after }
+  { drawn = drawn, lines = user_after }
 )
 
 -- === Scenario 10: UTF-8 multibyte inline completion (emoji prefix) ===
