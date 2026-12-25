@@ -619,7 +619,7 @@ impl PointerEngine {
                 }
                 if let Some((Prediction { action: PredictionAction::Jump { target }, .. }, _)) =
                     self.cache.shown_as(prediction_id)
-                    && self.workspace.is_missing(&target.uri, &self.history)
+                    && self.workspace.is_offer(target, &self.history)
                 {
                     self.quiet_about_missing_until = self.request_epoch + EDITS_UNTIL_FORGIVEN;
                 }

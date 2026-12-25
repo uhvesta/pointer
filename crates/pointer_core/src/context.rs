@@ -767,9 +767,10 @@ impl WorkspaceContext {
         found
     }
 
-    /// Whether something that code uses is yet to be written in `uri`.
-    pub(crate) fn is_missing(&self, uri: &str, history: &EditHistory) -> bool {
-        self.missing(uri, true, history).iter().any(|missing| missing.uri == uri)
+    /// Whether `target` leads to something that is yet to be written, rather than to an error there.
+    pub(crate) fn is_offer(&self, target: &JumpTarget, history: &EditHistory) -> bool {
+        let missing = self.missing(&target.uri, true, history);
+        missing.iter().any(|m| m.uri == target.uri && offer(m).target.reason == target.reason)
     }
 
     /// The user follows a jump to `uri`.
