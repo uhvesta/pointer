@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_core::{
-    Diagnostic, EngineConfig, FeedbackOutcome, PartialAcceptGranularity, PointerEngine, Position, Prediction,
+    Diagnostic, EngineConfig, FeedbackOutcome, Head, PartialAcceptGranularity, PointerEngine, Position, Prediction,
     SECRET_FILES, TriggerKind, TuningPatch, read_declaring_file,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::dispatch::{Dispatcher, Event, Request};
 use crate::doctor::{explain, run_doctor, test_backend};
+use crate::goals::Goals;
 use crate::watch::{Watch, watch};
 
 /// A small project is ready for the first suggestion if we wait for it. A large one is read while
@@ -102,6 +103,8 @@ pub struct DaemonState {
     /// The project's folder, and patterns for the files in it to leave alone.
     root: Option<PathBuf>,
     ignored: Vec<String>,
+    /// What the user said they are working on in this project.
+    goals: Option<Goals>,
     pub shutdown: bool,
 }
 
@@ -120,6 +123,7 @@ impl DaemonState {
             watch: None,
             root: None,
             ignored: SECRET_FILES.map(str::to_owned).into(),
+            goals: None,
             shutdown: false,
         })
     }
@@ -140,12 +144,30 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Go by the goal for where git is at now.
+    pub(crate) fn follow_goal(&mut self, head: Head) {
+        if let Some(goals) = &mut self.goals {
+            // A goal that can't be kept is still there on the branch before.
+            let _ = goals.follow(head);
+            self.engine.set_goal(goals.text().as_deref());
+        }
+    }
+
+    /// The goal as the editor shows it.
+    fn goal(&self) -> Value {
+        match &self.goals {
+            Some(goals) => goals.describe(),
+            None => self.engine.workspace().goal().map_or(Value::Null, |text| json!({ "text": text, "days": 0 })),
+        }
+    }
+
     fn summary(&self) -> Value {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "active_backend": self.registry.active_name(),
             "available_backends": self.registry.list(),
             "indexed_files": self.engine.status().indexed_files,
+            "goal": self.goal(),
             // The editor shows this and asks. After a yes it calls `pointer/trustConfig`.
             "untrusted_config": self.untrusted.as_ref().map(|project| {
                 json!({ "path": project.path, "effects": project.effects() })
@@ -401,6 +423,9 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                     guard.ignored = ignored;
                 }
                 guard.root = Some(PathBuf::from(root));
+                let goals = Goals::of(Path::new(root), Head::of(Path::new(root)));
+                guard.engine.set_goal(goals.text().as_deref());
+                guard.goals = Some(goals);
                 let ignored = guard.ignored.clone();
                 guard.engine.workspace_mut().start_project(Path::new(root));
                 guard.engine.workspace_mut().set_ignored(ignored);
@@ -493,6 +518,24 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                 watch.look_now();
             }
             Ok(json!({ "ok": true, "indexed_files": guard.engine.status().indexed_files }))
+        }
+        "pointer/goal" => {
+            if let Some(root) = guard.root.clone() {
+                guard.follow_goal(Head::of(&root));
+            }
+            Ok(guard.goal())
+        }
+        // Only for what the user themselves wrote or agreed to. Nothing but space clears it.
+        "pointer/setGoal" => {
+            let text = req_str(&params, "text")?;
+            if let Some(root) = guard.root.clone() {
+                guard.follow_goal(Head::of(&root));
+            }
+            if let Some(goals) = &guard.goals {
+                goals.set(&text)?;
+            }
+            guard.engine.set_goal(Some(&text));
+            Ok(guard.goal())
         }
         "pointer/telemetry" => Ok(serde_json::to_value(guard.engine.telemetry())?),
         "pointer/didMoveCursor" => {

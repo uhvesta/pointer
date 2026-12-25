@@ -406,6 +406,60 @@ test("the menu turns suggestions off for one language", async () => {
   assert.deepEqual(await messages("pointer/predict"), []);
 });
 
+test("the goal is asked for in one line, shown, and gets an empty file written", async () => {
+  const draft = editAction("main.go", [edit(at(0, 0), at(0, 0), "package main\n")]);
+  const { host, messages } = await start({ files: { "main.go": "", "a.rs": "x\n" }, actions: [draft, draft] });
+  const setGoal = (text) => {
+    host.typeNext(text);
+    return host.vscode.commands.executeCommand("pointer.setGoal");
+  };
+  const asked = async () => (await messages("pointer/predict")).map((p) => p.uri);
+  await host.open("main.go");
+  assert.deepEqual(await asked(), []);
+  await setGoal("a todo server in Go");
+  assert.equal(host.ghost(), "package main\n");
+  assert.deepEqual(await asked(), ["main.go"]);
+
+  // A file with something in it is left alone, and an empty one is written when they get to it.
+  await host.open("a.rs");
+  await host.open("main.go");
+  await waitFor(() => host.ghost());
+  assert.deepEqual(await asked(), ["main.go", "main.go"]);
+
+  // Changing nothing, or thinking better of it, sets nothing.
+  await setGoal("a todo server in Go");
+  await setGoal(undefined);
+  assert.deepEqual(await messages("pointer/setGoal"), [{ text: "a todo server in Go" }]);
+  await setGoal("");
+  await host.open("a.rs");
+  await host.open("main.go");
+  assert.equal((await asked()).length, 2);
+});
+
+test("a longer goal is edited as text", async () => {
+  process.env.FAKE_GOAL = JSON.stringify({ text: "A todo server.\nSQLite in dev.", days: 1 });
+  cleanups.push(() => delete process.env.FAKE_GOAL);
+  const { host, messages } = await start({ files: {} });
+  const sheet = host.addDocument("/Goal.md", "markdown", "", "pointer-goal");
+  await host.vscode.commands.executeCommand("pointer.setGoal");
+  assert.equal(host.editor().document, sheet);
+  assert.equal(String(await host.fileSystem().readFile()), "A todo server.\nSQLite in dev.");
+  await host.fileSystem().writeFile(sheet.uri, Buffer.from("A todo page."));
+  assert.deepEqual(await messages("pointer/setGoal"), [{ text: "A todo page." }]);
+});
+
+test("whether an old goal still holds is asked once", async () => {
+  process.env.FAKE_GOAL = JSON.stringify({ text: "A todo server", days: 9 });
+  cleanups.push(() => delete process.env.FAKE_GOAL);
+  const globalState = keep();
+  for (const times of [1, 0]) {
+    const { host, messages } = await start({ files: {}, globalState, press: ["No Goal"] });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(host.informed.length, times);
+    assert.equal((await messages("pointer/setGoal")).length, times);
+  }
+});
+
 test("a missing daemon is reported in the status bar instead of throwing", async () => {
   const { host, handle } = await start({ files: {}, settings: { daemonPath: "/nope/pointerd" } });
   assert.match(handle.getStatusBarText(), /warning/);

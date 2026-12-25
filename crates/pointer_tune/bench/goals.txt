@@ -1,0 +1,240 @@
+# Edits that depend on what the user said they are working on, for `pointer-tune bench --goals`,
+# which runs them with the goal and without it. Laid out like cases.txt, with one more section:
+#
+# --- goal                        what they said
+#
+# In some the goal must change nothing: the place has no part in it, or the work has moved on.
+
+=== flag-that-the-goal-names | report.py
+--- goal
+Add a --json flag that prints the report as JSON.
+--- before
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--verbose", action="store_true")
+args = parser.parse_args()
+--- now
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--verbose", action="store_true")
+parser.add_‸
+args = parser.parse_args()
+--- want
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--verbose", action="store_true")
+parser.add_argument("--json", action="store_true")
+args = parser.parse_args()
+
+=== limit-that-holds-everywhere | client.py
+--- goal
+Every request to the API gives up after 5 seconds.
+--- before
+import requests
+
+
+def fetch(url):
+    return requests.get(url)
+--- now
+import requests
+
+
+def fetch(url):
+    return requests.get(url, ‸)
+--- want
+import requests
+
+
+def fetch(url):
+    return requests.get(url, timeout=5)
+
+=== status-code | queue.go
+--- goal
+When the queue is full the server answers 503, so that clients try again later.
+--- before
+package main
+
+import "net/http"
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request) {
+	if s.queue.Full() {
+	}
+	s.queue.Add(read(r))
+}
+--- now
+package main
+
+import "net/http"
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request) {
+	if s.queue.Full() {
+		http.Error(w, "the queue is full", ‸)
+	}
+	s.queue.Add(read(r))
+}
+--- want
+package main
+
+import "net/http"
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request) {
+	if s.queue.Full() {
+		http.Error(w, "the queue is full", http.StatusServiceUnavailable)
+	}
+	s.queue.Add(read(r))
+}
+--- want
+package main
+
+import "net/http"
+
+func (s *Server) push(w http.ResponseWriter, r *http.Request) {
+	if s.queue.Full() {
+		http.Error(w, "the queue is full", http.StatusServiceUnavailable)
+		return
+	}
+	s.queue.Add(read(r))
+}
+
+=== default-that-was-decided | config/config.go
+--- goal
+A todo server in Go. It has to start with nothing set: port 8080 and SQLite in todo.db.
+--- before
+package config
+
+type Config struct{ Port, Database string }
+
+func Load() Config {
+	return Config{
+		Port: env("PORT", "8080"),
+	}
+}
+--- now
+package config
+
+type Config struct{ Port, Database string }
+
+func Load() Config {
+	return Config{
+		Port: env("PORT", "8080"),
+		Database: env("DATABASE", ‸),
+	}
+}
+--- want
+package config
+
+type Config struct{ Port, Database string }
+
+func Load() Config {
+	return Config{
+		Port: env("PORT", "8080"),
+		Database: env("DATABASE", "todo.db"),
+	}
+}
+--- want
+package config
+
+type Config struct{ Port, Database string }
+
+func Load() Config {
+	return Config{
+		Port: env("PORT", "8080"),
+		Database: env("DATABASE", "./todo.db"),
+	}
+}
+
+=== type-that-was-decided | src/order.rs
+--- goal
+Money is a whole number of cents everywhere, as an i64, and never a float.
+--- before
+pub struct Line {
+    pub name: String,
+}
+--- now
+pub struct Line {
+    pub name: String,
+    pub price: ‸
+}
+--- want
+pub struct Line {
+    pub name: String,
+    pub price: i64,
+}
+
+=== rename-as-the-goal-says | src/invoice.ts
+--- goal
+We call a customer a client from now on, in the whole code.
+--- before
+export function heading(customer: Customer): string {
+  return customer.name;
+}
+--- now
+export function heading(‸customer: Customer): string {
+  return customer.name;
+}
+--- want
+export function heading(client: Client): string {
+  return client.name;
+}
+
+=== nothing-to-do-with-the-goal | src/slug.py
+--- goal
+Add a --json flag that prints the report as JSON.
+--- before
+def slug(title):
+    return title.lower().replace(" ", "_")
+--- now
+def slug(title):
+    return title.lower().replace(" ", "-")‸
+--- quiet
+
+=== a-step-that-is-finished | store/store.go
+--- goal
+A todo server in Go with due dates, search and a page for the browser.
+--- before
+package store
+
+type Todo struct {
+	ID   int64
+	Text string
+}
+
+func (s *Store) Count() (n int, err error) {
+	err = s.db.QueryRow(`SELECT count(*) FROM todos`).Scan()
+	return n, err
+}
+--- now
+package store
+
+type Todo struct {
+	ID   int64
+	Text string
+}
+
+func (s *Store) Count() (n int, err error) {
+	err = s.db.QueryRow(`SELECT count(*) FROM todos`).Scan(&n)‸
+	return n, err
+}
+--- quiet
+
+=== work-that-has-moved-on | src/invoice.ts
+--- goal
+We call a customer a client from now on, in the whole code.
+--- before
+export interface Invoice {
+  client: string;
+  clientEmail: string;
+}
+--- now
+export interface Invoice {
+  customer‸: string;
+  clientEmail: string;
+}
+--- want
+export interface Invoice {
+  customer: string;
+  customerEmail: string;
+}

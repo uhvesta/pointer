@@ -163,3 +163,17 @@ elsewhere.
 
 The real editor test writes a `main.go`, and lets Tab create and draft the two files that it needs.
 The model there is a stand-in, so this says nothing about how good a draft is.
+
+## Going by what the user said
+
+The goal comes first in every prompt, where it changes least, so models that keep the start of a
+prompt still do. Without a goal the prompts are the same as before, to the letter.
+
+`pointer-tune bench --goals` runs nine edits twice, without the goal and with it. In six the goal
+settles what is right, such as a status code or a default that was decided. In two the place has no
+part in the goal or is finished, and nothing should be shown. In one the work has moved on, and the
+latest edit has to win. No real model has run them yet, so whether a goal helps is still open.
+
+The real editor test sets a goal, and lets Tab write an empty `main.go` and then the file that it
+needs. The model there is a stand-in, so this shows that the goal arrives, not what a model makes of
+it.

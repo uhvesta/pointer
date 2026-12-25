@@ -2,6 +2,7 @@
 local rpc = require("pointer.rpc")
 local ui = require("pointer.ui")
 local names = require("pointer.names")
+local goal = require("pointer.goal")
 
 local M = {}
 
@@ -246,6 +247,22 @@ local function errors_changed()
     local shows_edit = active_prediction and active_prediction.action.kind ~= "jump"
     if not shows_edit and (mode == "n" or mode == "i") then M.trigger("diagnostics") end
   end))
+end
+
+-- A file with nothing in it is there to be written, and the goal says what for.
+local function write_first_draft()
+  if not goal.text() or not config.auto_trigger then return end
+  local bufnr = vim.api.nvim_get_current_buf()
+  if is_tracked(bufnr) and vim.api.nvim_buf_get_name(bufnr) ~= "" and not buf_text(bufnr):find("%S") then
+    M.trigger("automatic")
+  end
+end
+
+-- Say what you are working on, or without `text` see it and change it.
+function M.goal(text)
+  if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
+  if text then return goal.set(text, write_first_draft) end
+  goal.open(write_first_draft)
 end
 
 function M.has_prediction()
@@ -541,6 +558,7 @@ function M.setup(opts)
       backend = config.backend,
     }, function(err, res)
       if not err and res then
+        goal.take(res.goal)
         active_backend_name = res.active_backend or active_backend_name
         available_backends = res.available_backends or {}
         if type(res.untrusted_config) == "table" then
@@ -564,6 +582,7 @@ function M.setup(opts)
       if active_bufnr and active_bufnr ~= ev.buf then
         clear_active("ignored")
       end
+      vim.schedule(write_first_draft)
       -- Opening it again would make the daemon forget where the cursor and the errors are.
       local tick = vim.api.nvim_buf_get_changedtick(ev.buf)
       if buf_versions[ev.buf] and last_synced_tick[ev.buf] == tick then return end
@@ -745,6 +764,10 @@ function M.setup(opts)
     desc = "Switch active Pointer backend",
   })
 
+  vim.api.nvim_create_user_command("PointerGoal", function(args)
+    if args.bang then return M.goal("") end
+    M.goal(args.args ~= "" and args.args or nil)
+  end, { nargs = "*", bang = true, desc = "Say what you are working on. Alone it shows the goal, and with ! clears it" })
   vim.api.nvim_create_user_command("PointerToggle", M.toggle, { desc = "Turn Pointer's suggestions on or off" })
   vim.api.nvim_create_user_command("PointerTrust", M.trust_project, { desc = "Use this project's own Pointer settings" })
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })

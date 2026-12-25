@@ -567,6 +567,29 @@ record(
   { offer = offer, created = created, wrote = wrote }
 )
 
+-- === Scenario 21: the goal is set in a line or as text, kept outside the project, and cleared ===
+local goal = require("pointer.goal")
+vim.cmd("PointerGoal a todo server in Go, \"SQLite\" in dev")
+wait_for(function() return goal.text() ~= nil end, 2000, "a goal")
+local in_a_line = goal.text()
+vim.cmd("PointerGoal")
+wait_for(function() return vim.bo.buftype == "acwrite" end, 2000, "the goal's window")
+local seen_again = vim.api.nvim_get_current_line()
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "A todo server in Go.", "PostgreSQL in prod." })
+vim.cmd("wq")
+wait_for(function() return goal.text() ~= in_a_line end, 2000, "the longer goal")
+local as_text = goal.text()
+local kept = table.concat(vim.fn.readfile(vim.env.HOME .. "/.config/pointer/goals.json"), "")
+vim.cmd("PointerGoal!")
+wait_for(function() return goal.text() == nil end, 2000, "no goal")
+record(
+  "nvim_goal_is_set_seen_changed_and_cleared",
+  in_a_line == 'a todo server in Go, "SQLite" in dev' and seen_again == in_a_line
+    and as_text == "A todo server in Go.\nPostgreSQL in prod." and kept:find("PostgreSQL in prod.", 1, true) ~= nil
+    and vim.bo.buftype == "",
+  { in_a_line = in_a_line, seen_again = seen_again, as_text = as_text, buftype = vim.bo.buftype }
+)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

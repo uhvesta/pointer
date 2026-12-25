@@ -18,6 +18,7 @@ use crate::eval::apply_text_edits;
 
 const CASES: &str = include_str!("../bench/cases.txt");
 const CONTEXT_CASES: &str = include_str!("../bench/context.txt");
+const GOAL_CASES: &str = include_str!("../bench/goals.txt");
 const CURSOR: char = '‸';
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +41,8 @@ struct Case {
     declared: Vec<(String, String, usize)>,
     /// What the prompt has to hold.
     needs: Vec<String>,
+    /// What the user said they are working on.
+    goal: Option<String>,
     before: Option<String>,
     now: String,
     cursor: Position,
@@ -99,11 +102,12 @@ fn parse_cases(text: &str) -> Result<Vec<Case>> {
 
 fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
     let (mut before, mut now, mut others, mut wanted, mut want) = (None, None, Vec::new(), Vec::new(), None);
-    let (mut on_disk, mut declared, mut needs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut on_disk, mut declared, mut needs, mut goal) = (Vec::new(), Vec::new(), Vec::new(), None);
     for section in format!("\n{body}").split("\n--- ").skip(1) {
         let (heading, content) = section.split_once('\n').unwrap_or((section, ""));
         let content = format!("{}\n", content.trim_end_matches('\n'));
         match heading.trim().split_once(' ').unwrap_or((heading.trim(), "")) {
+            ("goal", _) => goal = Some(content),
             ("before", _) => before = Some(content),
             ("now", _) => now = Some(content),
             ("file", other) => others.push((other.to_owned(), content)),
@@ -140,6 +144,7 @@ fn parse_case(name: &str, path: &str, body: &str) -> Result<Case> {
         on_disk,
         declared,
         needs,
+        goal,
         before,
         now: format!("{head}{tail}"),
         cursor,
@@ -200,6 +205,7 @@ fn set_up(backend: &Arc<dyn PredictionBackend>, case: &Case) -> PointerEngine {
     // The confidence gate learns from one person's habits, so it says nothing about the model.
     let config = EngineConfig { enable_calibration_gate: false, ..EngineConfig::default() };
     let mut engine = PointerEngine::new(Arc::clone(backend), config);
+    engine.set_goal(case.goal.as_deref());
     for (path, text) in &case.others {
         engine.did_open(path.clone(), language_of(path).into(), text, 1);
     }
@@ -268,7 +274,24 @@ fn run_case(backend: &Arc<dyn PredictionBackend>, case: &Case) -> CaseResult {
 
 /// Run every case `repeat` times against `backend`.
 pub fn run_bench(backend: &Arc<dyn PredictionBackend>, repeat: usize) -> Result<BenchReport> {
-    let cases = parse_cases(CASES)?;
+    run_cases(backend, &parse_cases(CASES)?, repeat)
+}
+
+/// Run the cases that depend on what the user said they are working on, without that and with it.
+pub fn run_goals(backend: &Arc<dyn PredictionBackend>, repeat: usize) -> Result<[BenchReport; 2]> {
+    let cases = parse_cases(GOAL_CASES)?;
+    let untold: Vec<Case> = cases.iter().map(|case| Case { goal: None, ..case.clone() }).collect();
+    let named = |mut report: BenchReport, what: &str| {
+        report.backend = format!("{} {what}", report.backend);
+        report
+    };
+    Ok([
+        named(run_cases(backend, &untold, repeat)?, "without goal"),
+        named(run_cases(backend, &cases, repeat)?, "with goal"),
+    ])
+}
+
+fn run_cases(backend: &Arc<dyn PredictionBackend>, cases: &[Case], repeat: usize) -> Result<BenchReport> {
     let mut results = Vec::new();
     // Out of how many, and how many of them were right.
     let (mut edits, mut jumps, mut quiet) = ((0, 0), (0, 0), (0, 0));
@@ -312,13 +335,13 @@ pub fn baseline() -> Result<BenchReport> {
 
 pub fn format_bench(reports: &[BenchReport], show: bool) -> String {
     let mut out = format!(
-        "{:<20} {:>7} {:>10} {:>7} {:>7} {:>8} {:>8} {:>7}\n",
+        "{:<32} {:>7} {:>10} {:>7} {:>7} {:>8} {:>8} {:>7}\n",
         "backend", "right", "precision", "quiet", "jumps", "p50", "p90", "failed"
     );
     for report in reports {
         let failed = report.cases.iter().filter(|c| c.outcome == Outcome::Failed).count();
         out.push_str(&format!(
-            "{:<20} {:>6.0}% {:>9.0}% {:>6.0}% {:>6.0}% {:>5} ms {:>5} ms {:>7}\n",
+            "{:<32} {:>6.0}% {:>9.0}% {:>6.0}% {:>6.0}% {:>5} ms {:>5} ms {:>7}\n",
             report.backend,
             report.right * 100.0,
             report.precision * 100.0,
@@ -415,11 +438,13 @@ mod tests {
     #[test]
     fn a_perfect_model_scores_full_marks() {
         for format in [PromptFormat::EditSpan, PromptFormat::Zeta2_1] {
-            let cases = parse_cases(CASES).unwrap();
+            let mut cases = parse_cases(CASES).unwrap();
             assert!(cases.len() >= 30);
+            cases.extend(parse_cases(GOAL_CASES).unwrap());
             let oracle: Arc<dyn PredictionBackend> = Arc::new(Oracle { cases, format });
-            let report = run_bench(&oracle, 1).unwrap();
-            let missed: Vec<_> = report.cases.iter().filter(|c| c.outcome != Outcome::Right).collect();
+            let mut reports = vec![run_bench(&oracle, 1).unwrap()];
+            reports.extend(run_goals(&oracle, 1).unwrap());
+            let missed: Vec<_> = reports.iter().flat_map(|report| &report.cases).filter(|c| c.outcome != Outcome::Right).collect();
             assert!(missed.is_empty(), "{format:?}: {missed:#?}");
         }
     }

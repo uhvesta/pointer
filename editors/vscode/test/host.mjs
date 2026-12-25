@@ -60,7 +60,7 @@ function replaceRange(text, { start, end }, newText) {
 
 export function createHost({ root, settings = {}, visibleLines = 40 }) {
   const events = Object.fromEntries(
-    ["open", "close", "change", "willSave", "save", "config", "select", "visible", "active", "diagnostics", "tabs"].map((n) => [n, new Emitter()])
+    ["open", "close", "change", "willSave", "save", "config", "select", "visible", "active", "diagnostics", "tabs", "focus"].map((n) => [n, new Emitter()])
   );
   const documents = new Map();
   const diagnostics = new Map();
@@ -71,6 +71,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
   let activeEditor = null;
   let ghost = null;
   let quickPick = null;
+  let fileSystem = null;
   const pressed = [];
   const answers = new Map();
   const answerFor = (kind) => async (uri, position) => {
@@ -170,6 +171,10 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
           events.config.fire({ affectsConfiguration: () => true });
         },
       }),
+      registerFileSystemProvider(_scheme, files) {
+        fileSystem = files;
+        return { dispose() {} };
+      },
       onDidOpenTextDocument: events.open.event,
       onDidCloseTextDocument: events.close.event,
       onDidChangeTextDocument: events.change.event,
@@ -203,6 +208,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       get visibleTextEditors() {
         return activeEditor ? [activeEditor] : [];
       },
+      onDidChangeWindowState: events.focus.event,
       onDidChangeActiveTextEditor: events.active.event,
       onDidChangeTextEditorSelection: events.select.event,
       onDidChangeTextEditorVisibleRanges: events.visible.event,
@@ -249,6 +255,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
         if (name === "vscode.executeTypeDefinitionProvider") return answerFor("type")(...args);
         if (name === "vscode.executeDefinitionProvider") return answerFor("definition")(...args);
         if (name === "editor.action.inlineSuggest.trigger") return requestGhost(0);
+        if (name === "workbench.action.focusActiveEditorGroup") return undefined;
         if (name === "editor.action.inlineSuggest.hide") return void (ghost = null);
         if (!commands.has(name)) throw new Error(`command not found: ${name}`);
         return commands.get(name)(...args);
@@ -286,6 +293,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     informed,
     said,
     settings,
+    fileSystem: () => fileSystem,
     /** Choose the items with these labels, one per list that comes up. */
     pickLabels: (...labels) => picks.push(...labels),
     typeNext: (...texts) => typed.push(...texts),

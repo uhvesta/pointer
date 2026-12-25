@@ -247,7 +247,8 @@ impl Default for PointerConfig {
 }
 
 /// Where the user's own settings are, on every system: `~/.config/pointer`.
-pub(crate) fn user_folder() -> Option<PathBuf> {
+/// Where pointer keeps what belongs to the user and not to a project.
+pub fn user_folder() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".config/pointer"))
 }

@@ -9,11 +9,13 @@ const actions = JSON.parse(process.env.FAKE_PREDICTIONS ?? "[]");
 const seen = [];
 let served = 0;
 let active = "fake";
+let goal = JSON.parse(process.env.FAKE_GOAL ?? "null");
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (method === "pointer/initialize") active = params.backend ?? "fake";
   if (method === "test/crash") process.exit(3);
+  if (method === "pointer/setGoal") goal = params.text.trim() ? { text: params.text.trim(), days: 0 } : null;
   seen.push({ method, params });
   if (id === undefined) return;
   const parts = JSON.parse(process.env.FAKE_PARTS ?? "[]");
@@ -21,8 +23,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     "pointer/initialize": () => ({
       active_backend: active,
       available_backends: ["fake"],
+      goal,
       untrusted_config: JSON.parse(process.env.FAKE_UNTRUSTED ?? "null"),
     }),
+    "pointer/goal": () => ({ result: goal }),
+    "pointer/setGoal": () => ({ result: goal }),
     "pointer/trustConfig": () => ({ active_backend: "project", available_backends: ["project"] }),
     "pointer/predict": () => ({
       id: `p${served + 1}`,
@@ -41,6 +46,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     "test/messages": () => seen,
   };
   const result = results[method]?.() ?? { ok: true };
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  // `null` is an answer too.
+  const answer = method === "pointer/goal" || method === "pointer/setGoal" ? result : { result };
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
   if (method === "pointer/shutdown") process.exit(0);
 });

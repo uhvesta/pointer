@@ -10,7 +10,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { installExtension, openWindow, pause, startModel, stop, takePictures, until } from "./window.mjs";
 
@@ -127,6 +127,53 @@ async function tabWritesTheFilesThatMainNeeds(_, model) {
   assert.doesNotMatch(await editor.status(), /Tab ->/, "what they didn't want is not offered again");
 }
 
+/** Say what to build, make an empty `main.go`, and let Tab do the rest. */
+async function aGoalGetsTheProgramWritten(_, model) {
+  model.rules = [];
+  model.drafts = {
+    "main.go": 'package main\n\nimport "todo/store"\n\nfunc main() {\n\tstore.Open("todo.db")\n}',
+    "store/store.go": "package store\n\nfunc Open(path string) error {\n\treturn nil\n}",
+  };
+  model.prompts.length = 0;
+  const files = { "go.mod": "module todo\n", "main.go": "" };
+  const editor = await openWindow({ files, settings: { "pointer.configPath": model.config } });
+  const told = (text) => model.prompts.at(-1)?.startsWith(`### Goal\n`) && model.prompts.at(-1).includes(`<goal>\n${text}\n</goal>`);
+  await editor.open("main.go");
+  await until(async () => /Pointer \(/.test(await editor.status()), "Pointer to be ready");
+  await editor.page.click('.statusbar-item:has-text("Pointer")');
+  await until(async () => (await editor.choices())[0]?.includes("Goal"), "the goal in the menu");
+  await editor.press("Enter");
+  await editor.page.waitForSelector('.quick-input-title:has-text("What are you building")');
+  await editor.type("a todo server in Go", 5);
+  await editor.press("Enter");
+  await until(async () => (await editor.ghost()).includes('store.Open("todo.db")'), "the draft of main.go");
+  assert.ok(told("a todo server in Go"), model.prompts.at(-1));
+  await editor.press("Tab");
+  await until(async () => /Tab -> new file store\/store\.go/.test(await editor.status()), "the offer to create store.go");
+  await editor.press("Tab");
+  await until(async () => (await editor.ghost()).includes("func Open(path string) error"), "the draft of store.go");
+  assert.ok(told("a todo server in Go"));
+  await editor.press("Tab");
+
+  // A longer one is written as text.
+  await editor.press("F1");
+  await editor.type("Pointer: Edit the Goal as Text", 5);
+  await until(async () => (await editor.choices())[0]?.includes("Edit the Goal"), "the command");
+  await editor.press("Enter");
+  await until(async () => (await editor.lines()).join("\n") === "a todo server in Go", "the goal as text");
+  await editor.page.click(".editor-instance .view-lines");
+  await editor.press("Control+A");
+  await editor.type("A todo server in Go.\nPostgreSQL in prod.", 5);
+  await editor.press("Control+S");
+  await until(async () => !(await editor.page.$(".tab.active.dirty")), "the goal to be saved");
+  await editor.open("main.go");
+  await editor.goTo(6, 1);
+  await editor.press("End");
+  await editor.press("Enter");
+  await until(async () => told("A todo server in Go.\nPostgreSQL in prod."), "a prompt with the new goal");
+  assert.deepEqual(readdirSync(editor.folder).sort(), ["go.mod", "main.go", "store"], "nothing about the goal is in the project");
+}
+
 async function theFirstRunLeadsToAModel() {
   const editor = await openWindow({ files: { "a.ts": "let a = 1;\n" } });
   await until(async () => (await editor.messages()).some((text) => /needs a model/.test(text)), "the offer to choose a model");
@@ -140,7 +187,7 @@ try {
   installExtension();
   const model = await startModel();
   const editor = await openWindow({ files: PROJECT, settings: { "pointer.configPath": model.config } });
-  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, theFirstRunLeadsToAModel];
+  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, aGoalGetsTheProgramWritten, theFirstRunLeadsToAModel];
   for (const step of steps) {
     await step(editor, model);
     console.log(`ok   ${step.name.replaceAll(/([A-Z])/g, " $1").toLowerCase()}`);

@@ -937,6 +937,7 @@ fn ux_e2e_git_diff_and_imported_outline_context() {
     ws.set_git_state(GitState {
         branch: Some("limit-session-length".into()),
         diff: Some("diff --git a/src/auth.rs b/src/auth.rs\n+pub const MAX_TTL: u64 = 3600;\n".into()),
+        ..GitState::default()
     });
     ws.open_document(
         "src/handler.rs".into(),

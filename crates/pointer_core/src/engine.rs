@@ -351,6 +351,17 @@ impl PointerEngine {
         self.cache.clear();
     }
 
+    /// What the user says they are working on. It is part of every prompt, so what was predicted
+    /// without it no longer counts.
+    pub fn set_goal(&mut self, goal: Option<&str>) {
+        let goal = goal.map(str::trim).filter(|goal| !goal.is_empty());
+        if goal != self.workspace.goal() {
+            self.workspace.set_goal(goal);
+            self.cache.clear();
+            self.quiet = None;
+        }
+    }
+
     pub fn backend(&self) -> &Arc<dyn PredictionBackend> {
         &self.backend
     }
@@ -1829,6 +1840,33 @@ mod tests {
         assert_eq!(jump(&offered), Some(("store/store.go", true)));
         write_there(&mut engine, &offered, "package store\n\nfunc Open(path string) *Store {}");
         assert_eq!(jump(&ask(&mut engine, 11, 15)), Some(("config/config.go", true)));
+    }
+
+    #[test]
+    fn a_goal_is_in_every_prompt_and_gets_a_new_file_written() {
+        let mut engine = engine("<|marker_1|>\npackage main\n\nfunc main() {}\n<|marker_2|>", "let total = c");
+        let prompt = |engine: &mut PointerEngine, uri: &str| {
+            engine.prepare_prediction(uri, Position::new(0, 0), TriggerKind::Automatic).unwrap().prompt.prompt
+        };
+        engine.did_open("main.go".into(), "go".into(), "", 1);
+        let before = prompt(&mut engine, "main.go");
+        assert!(!before.contains("Goal") && !before.contains("To Write"), "{before}");
+
+        engine.set_goal(Some(" A todo server in Go.\n"));
+        assert!(prompt(&mut engine, "a.rs").starts_with("### Goal\n"));
+        let told = prompt(&mut engine, "main.go");
+        assert!(told.contains("<goal>\nA todo server in Go.\n</goal>") && told.contains("main.go is new and empty"), "{told}");
+        let draft = engine.predict("main.go", Position::new(0, 0), TriggerKind::Automatic).unwrap();
+        assert_eq!(inserted(&draft), Some("package main\n\nfunc main() {}\n"));
+
+        // An answer that was made for another goal is not used again.
+        assert!(engine.try_fast_predict("main.go", Position::new(0, 0), TriggerKind::Automatic).is_some());
+        engine.set_goal(Some("A todo page in the browser."));
+        assert!(engine.try_fast_predict("main.go", Position::new(0, 0), TriggerKind::Automatic).is_none());
+        engine.did_open("notes.txt".into(), "plaintext".into(), "", 1);
+        assert!(!prompt(&mut engine, "notes.txt").contains("To Write"));
+        engine.set_goal(Some(" "));
+        assert_eq!(prompt(&mut engine, "main.go"), before);
     }
 
     #[test]

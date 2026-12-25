@@ -50,6 +50,24 @@ pub struct GitState {
     pub branch: Option<String>,
     /// Uncommitted changes, those in the latest files first.
     pub diff: Option<String>,
+    pub head: Head,
+}
+
+/// Where the project's git is at. Nothing without git, and no branch in the middle of a rebase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Head {
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+}
+
+impl Head {
+    pub fn of(root: &Path) -> Self {
+        let read = |args: &[&str]| git(root, args).map(|out| out.trim().to_owned()).filter(|out| !out.is_empty());
+        Self {
+            branch: read(&["symbolic-ref", "--short", "-q", "HEAD"]),
+            commit: read(&["rev-parse", "-q", "--verify", "HEAD"]),
+        }
+    }
 }
 
 pub struct ProjectFiles {
@@ -139,9 +157,9 @@ impl ProjectFiles {
     }
 
     pub fn git_state(&self) -> GitState {
-        let branch = git(&self.root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        let head = Head::of(&self.root);
         let is_telling = |name: &String| {
-            !["main", "master", "trunk", "develop", "development", "dev"].contains(&name.as_str()) && !name.is_empty()
+            !["main", "master", "trunk", "develop", "development", "dev"].contains(&name.as_str())
         };
         let mut args: Vec<String> =
             ["diff", "HEAD", "--unified=2", "--no-color", "--no-ext-diff", "--no-textconv", "--relative", "--", "."]
@@ -150,8 +168,9 @@ impl ProjectFiles {
         args.extend(self.ignored.iter().map(|pattern| format!(":(exclude,icase,glob)**/{pattern}")));
         let diff = git(&self.root, &args.iter().map(String::as_str).collect::<Vec<_>>());
         GitState {
-            branch: branch.map(|name| name.trim().to_owned()).filter(is_telling),
+            branch: head.branch.clone().filter(is_telling),
             diff: diff.and_then(|diff| self.latest_first(&diff)),
+            head,
         }
     }
 
@@ -230,7 +249,7 @@ fn is_skipped_folder(name: &str) -> bool {
     name.starts_with('.') || SKIP_DIRS.contains(&name)
 }
 
-fn is_source_file(name: &str) -> bool {
+pub(crate) fn is_source_file(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, extension)| SOURCE_EXTS.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
@@ -324,12 +343,14 @@ mod tests {
         folder.write("credentials.rs", "one\n");
         folder.git(&["add", "."]);
         folder.git(&["commit", "-q", "-m", "x"]);
-        assert_eq!(folder.files().git_state(), GitState::default());
+        let GitState { branch, diff, head } = folder.files().git_state();
+        assert_eq!((branch, diff, head.branch.as_deref()), (None, None, Some("main")));
+        assert!(head.commit.is_some());
         folder.git(&["checkout", "-q", "-b", "add-rate-limit"]);
         folder.write("a.rs", "one\ntwo\n");
         folder.write("credentials.rs", "hunter2\n");
         folder.git(&["add", "."]);
-        let GitState { branch, diff } = folder.files().git_state();
+        let GitState { branch, diff, .. } = folder.files().git_state();
         assert_eq!(branch.as_deref(), Some("add-rate-limit"));
         let diff = diff.unwrap();
         assert!(diff.contains("+two") && !diff.contains("hunter2"), "{diff}");
