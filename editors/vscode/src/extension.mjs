@@ -248,21 +248,37 @@ export function createPointerExtension(vscode) {
     ]);
   }
 
+  function drawJump(editor, target) {
+    drawHint(editor, `Tab -> ${placeOf(target)}${target.reason ? ` (${shorten(target.reason)})` : ""}`);
+    renderStatus();
+  }
+
+  function isSameJump(pred, document) {
+    const [now, next] = [shown?.pred.action, pred?.action];
+    if (now?.kind !== "jump" || next?.kind !== "jump" || shown.version !== document.version) return false;
+    return now.target.uri === next.target.uri && now.target.position.line === next.target.position.line;
+  }
+
   /** Put a prediction on screen. Returns the items VS Code should draw as ghost text. */
   function show(pred, document, cursor) {
+    const editor = vscode.window.activeTextEditor;
+    if (isSameJump(pred, document) && editor?.document === document) {
+      // Taking it down for a moment would let a Tab through to the text.
+      client.notify("pointer/feedback", { id: shown.pred.id, outcome: "ignored" });
+      shown.pred = pred;
+      drawJump(editor, pred.action.target);
+      return [];
+    }
     const superseded = shown && shown.pred.id !== pred?.id;
     clearShown({ outcome: superseded ? "ignored" : undefined });
     const { action } = pred ?? {};
-    const editor = vscode.window.activeTextEditor;
     if (!action || action.kind === "keep" || editor?.document !== document) return [];
 
     if (action.kind === "jump") {
       shown = { pred, document, version: document.version, edits: [], cursorLine: cursor.line };
-      const { reason } = action.target;
-      drawHint(editor, `Tab -> ${placeOf(action.target)}${reason ? ` (${shorten(reason)})` : ""}`);
       setContext("pointer.hasPrediction", true);
       setContext("pointer.hasJumpOrMultiEdit", true);
-      renderStatus();
+      drawJump(editor, action.target);
       return [];
     }
 
@@ -853,7 +869,10 @@ export function createPointerExtension(vscode) {
       vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
         if (!isTracked(document) || contentChanges.length === 0) return;
         if (!applyingEdit) lastEditAt = Date.now();
-        if (shown?.document === document) {
+        if (shown?.document === document && shown.pred.action.kind === "jump") {
+          // Tab types again until there is an answer for the new text, so nothing may promise more.
+          clearShown({ outcome: "ignored" });
+        } else if (shown?.document === document) {
           // Offsets are stale now. Ghost text redraws itself through the provider.
           for (const editor of vscode.window.visibleTextEditors) {
             for (const type of Object.values(decorations)) editor.setDecorations(type, []);

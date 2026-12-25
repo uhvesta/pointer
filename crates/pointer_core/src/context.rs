@@ -24,6 +24,7 @@ use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
+use crate::repeats::Repeat;
 use crate::words::{code_only, is_everyday, is_import_line, names_in_code};
 use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
@@ -613,7 +614,7 @@ impl WorkspaceContext {
         let broken = Broken {
             latest,
             affected: history.recent_affected_names(config.history_hunks),
-            names: history.recent_removed_declarations(config.history_hunks),
+            gone: self.gone_names(history, config.history_hunks),
             breakages,
             written: history.lines_with_later_changes(config.history_hunks),
         };
@@ -641,6 +642,25 @@ impl WorkspaceContext {
             &imports,
             config,
         );
+
+        for candidate in self.repeats(doc, history, config.history_hunks) {
+            let is_same = |c: &JumpCandidate| {
+                let (a, b) = (&c.target, &candidate.target);
+                a.uri == b.uri && a.position.line == b.position.line
+            };
+            // Nearby it is there for the model to edit.
+            let is_in_view = candidate.target.uri == doc.uri
+                && (editable_start..editable_end).contains(&candidate.target.position.line);
+            if !is_in_view {
+                jump_candidates.retain(|c| !is_same(c));
+                let comes_first = |c: &&JumpCandidate| {
+                    (c.broken_by_edit, c.score) >= (candidate.broken_by_edit, candidate.score)
+                };
+                let at = jump_candidates.iter().take_while(comes_first).count();
+                jump_candidates.insert(at, candidate);
+            }
+        }
+        jump_candidates.truncate(config.max_jump_candidates);
 
         let is_asked = matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing);
         // In the middle of a line this would change nothing, and in a long file it takes a while.
@@ -787,11 +807,13 @@ impl WorkspaceContext {
         is_blank.then(Position::default)
     }
 
-    /// Whether a line that the user has just written needs `missing`.
+    /// Whether the user has just begun to use something from `missing`. What was used before they
+    /// opened the file may be there in a way that we don't see.
     fn is_for_new_code(&self, missing: &Missing) -> bool {
-        missing.uses.iter().any(|(uri, line)| {
-            let document = self.documents.get(uri);
-            document.is_some_and(|doc| doc.lines.get(*line).is_some_and(|line| !doc.opened.contains(line)))
+        let mut users: Vec<&DocumentUri> = missing.uses.iter().map(|(uri, _)| uri).collect();
+        users.dedup();
+        users.iter().filter_map(|uri| self.documents.get(*uri)).any(|doc| {
+            missing.names.iter().any(|name| !doc.opened.iter().any(|line| line.contains(name.as_str())))
         })
     }
 
@@ -840,6 +862,78 @@ impl WorkspaceContext {
             beside: beside.iter().filter_map(|uri| take(uri)).collect(),
             users,
         }
+    }
+
+    /// Where the user's last edits are due again, closest first.
+    fn repeats(&self, doc: &DocumentState, history: &EditHistory, limit: usize) -> Vec<JumpCandidate> {
+        /// Code that is in more places than this is common, and changing it in one says little.
+        const MOST_PLACES: usize = 8;
+        let mut found = Vec::new();
+        for (age, hunk) in history.recent_hunks(limit).into_iter().rev().enumerate() {
+            let Some(repeat) = Repeat::of(hunk) else { continue };
+            // The rarest of its names leads there without reading the whole project.
+            let names = repeat.names(&hunk.uri);
+            let Some(hits) = names.iter().map(|name| self.index.places_of(name)).min_by_key(|hits| hits.len()) else {
+                continue;
+            };
+            let is_place = |hit: &&SymbolHit| {
+                related(&extension_of(&hit.uri), &extension_of(&hunk.uri))
+                    && repeat.is_at(self.lines_of(&hit.uri).unwrap_or_default(), hit.line)
+            };
+            let mut places: Vec<(&String, usize)> = hits.iter().filter(is_place).map(|hit| (&hit.uri, hit.line)).collect();
+            if places.len() > MOST_PLACES {
+                continue;
+            }
+            places.sort_by_key(|(uri, at)| (**uri != doc.uri, **uri != hunk.uri, uri.as_str(), at.abs_diff(hunk.start_line)));
+            let is_only_place = places.len() == 1;
+            found.extend(places.into_iter().map(|(uri, at)| {
+                // In the file where they were, they have seen it if they went on to something else.
+                // In another file, one place is a loose end, and several are a pattern.
+                let is_due = if *uri == hunk.uri { age == 0 } else { is_only_place };
+                let line = &self.lines_of(uri).unwrap_or_default()[at];
+                JumpCandidate {
+                    target: JumpTarget {
+                        uri: uri.clone(),
+                        position: Position::new(at, line.chars().take_while(|c| c.is_whitespace()).count()),
+                        reason: Some("the same code as you have just changed".to_owned()),
+                        preview: Some(line.trim().to_owned()),
+                        is_new: false,
+                    },
+                    score: 150,
+                    broken_by_edit: is_due,
+                    is_missing: false,
+                }
+            }));
+        }
+        found
+    }
+
+    /// Names that the last `limit` edits took away.
+    fn gone_names(&self, history: &EditHistory, limit: usize) -> Vec<Gone> {
+        let mut gone = Vec::new();
+        for hunk in history.recent_hunks(limit) {
+            let lines = self.lines_of(&hunk.uri).unwrap_or_default();
+            for name in hunk.removed_declarations() {
+                let declares = |line: &&String| line.contains(name.as_str());
+                let is_declared = |line: &String| declared_name(line).as_ref() == Some(&name);
+                let is_field = is_in_type_with_fields(lines, hunk.start_line);
+                let owner = || parse_declaration_name(enclosing_declaration(lines, hunk.start_line)?.trim());
+                let of_type = if is_field { owner().map(|owner| (hunk.uri.clone(), owner)) } else { None };
+                let within = if hunk.old_lines.iter().any(is_declared) || is_field {
+                    // The same name may still be declared elsewhere, and that may be the one in use.
+                    let related = |hit: &SymbolHit| related(&extension_of(&hit.uri), &extension_of(&hunk.uri));
+                    if self.index.declarations_of(&name).iter().any(related) {
+                        continue;
+                    }
+                    None
+                } else {
+                    let indent = hunk.old_lines.iter().find(declares).map_or(0, |line| indent_of(line));
+                    Some((hunk.uri.clone(), hunk.start_line, indent))
+                };
+                gone.push(Gone { name, within, of_type });
+            }
+        }
+        gone
     }
 
     /// The closest manifest above the file `uri`.
@@ -1044,7 +1138,7 @@ impl WorkspaceContext {
                             is_new: false,
                         },
                         score: base + proximity_bonus,
-                        broken_by_edit: broken.is_at(&sym, &active.lines, idx),
+                        broken_by_edit: broken.is_at(&sym, &active.uri, &active.lines, idx),
                         is_missing: false,
                     });
                 }
@@ -1132,7 +1226,7 @@ impl WorkspaceContext {
                             is_new: false,
                         },
                         score,
-                        broken_by_edit: broken.is_at(&sym, &other.lines, idx),
+                        broken_by_edit: broken.is_at(&sym, &other.uri, &other.lines, idx),
                         is_missing: false,
                     });
                 } else if import_boost > 0
@@ -1191,7 +1285,7 @@ impl WorkspaceContext {
                             is_new: false,
                         },
                         score,
-                        broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
+                        broken_by_edit: broken.is_at(&sym, &hit.uri, &indexed.lines, hit.line),
                         is_missing: false,
                     });
                 }
@@ -1282,6 +1376,10 @@ impl WorkspaceContext {
 
         (chosen, deduped)
     }
+}
+
+fn extension_of(uri: &str) -> String {
+    uri.rsplit('.').next().unwrap_or_default().to_owned()
 }
 
 /// Whether the user has finished a line, so that it is fine to point out what else is to do. With the
@@ -1416,8 +1514,8 @@ fn extract_enclosing_declaration_symbols(lines: &[String], cursor_line: usize) -
 
 /// Places that the user's own edits left broken.
 struct Broken {
-    /// Names that are gone. Every use of one is broken.
-    names: BTreeSet<String>,
+    /// Names that are gone. Uses of one are broken, as far as it reached.
+    gone: Vec<Gone>,
     breakages: Vec<Breakage>,
     /// What the last edit was about.
     latest: BTreeSet<String>,
@@ -1425,6 +1523,39 @@ struct Broken {
     affected: BTreeSet<String>,
     /// What the user wrote lately, newest first, with the names they have changed since.
     written: Vec<(DocumentUri, Vec<String>, BTreeSet<String>)>,
+}
+
+/// A name that an edit took away.
+struct Gone {
+    name: String,
+    /// For a variable or a parameter: the file, the line, and how far that is indented. It meant
+    /// nothing to code outside its function.
+    within: Option<(DocumentUri, usize, usize)>,
+    /// For a field: the file, and the type that had it.
+    of_type: Option<(DocumentUri, String)>,
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+impl Gone {
+    fn reaches(&self, uri: &str, lines: &[String], line: usize) -> bool {
+        if let Some((own, owner)) = &self.of_type
+            && own != uri
+        {
+            // Many types have a `path`. This is about the one that lost it.
+            let is_field = |at: usize| {
+                let text = &lines[line];
+                text[..at].ends_with('.') || text[at + self.name.len()..].trim_start().starts_with([':', ','])
+            };
+            return lines[line].match_indices(&self.name).any(|(at, _)| is_field(at)) && lines.iter().any(|l| l.contains(owner));
+        }
+        let Some((own, at, indent)) = &self.within else { return true };
+        let (from, to) = (line.min(*at), line.max(*at).min(lines.len()));
+        let starts_another = |l: &String| parse_declaration_name(l.trim()).is_some() && indent_of(l) < (*indent).max(1);
+        own == uri && !lines.get(from + 1..to).unwrap_or_default().iter().any(starts_another)
+    }
 }
 
 impl Broken {
@@ -1443,8 +1574,8 @@ impl Broken {
         is_affected && code_only(line, uri, &mut None).contains(symbol)
     }
 
-    fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {
-        self.names.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
+    fn is_at(&self, symbol: &str, uri: &str, lines: &[String], line: usize) -> bool {
+        self.gone.iter().any(|gone| gone.name == symbol && gone.reaches(uri, lines, line)) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
     }
 }
 
