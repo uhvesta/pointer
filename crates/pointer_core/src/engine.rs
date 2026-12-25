@@ -17,7 +17,7 @@ use crate::history::{EditHistory, EditHistoryConfig};
 use crate::prompt::{compile_prompt, idle_jump, missing_place, parse_reply};
 use crate::rebase::{apply_all, carry_position, moved_by, text_between};
 use crate::speculative::{
-    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated,
+    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated, split_off_declaration,
     split_partial_accept,
 };
 use crate::types::{
@@ -696,6 +696,9 @@ impl PointerEngine {
                 let uri = uri.clone();
                 let now = &self.workspace.document(&uri)?.lines;
                 let then = apply_all(now, edits);
+                if self.cache.is_ready_for(&target.uri, &then) {
+                    return None;
+                }
                 let mut history = self.history.clone();
                 history.record_edit(&uri, now, &then);
                 let now = self.workspace.swap_lines(&uri, Arc::new(then))?;
@@ -1027,6 +1030,27 @@ impl PointerEngine {
             return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
 
+        // One thing at a time: what else it wrote is ready for when they get there.
+        let mut rest = None;
+        if let PredictionAction::Edit { uri, edits, next_jump } = &mut action
+            && !prepared.ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_here)
+            && let Some((declaration, name)) = split_off_declaration(edits, prepared.ctx.cursor)
+        {
+            let target = JumpTarget {
+                uri: uri.clone(),
+                position: declaration.range.start,
+                reason: Some(format!("write `{name}`")),
+                preview: None,
+                is_new: false,
+                cause: Cause::Other,
+            };
+            let to = after_edits(uri, edits, target.clone());
+            let text = apply_all(&prepared.ctx.document, edits);
+            let edit = TextEdit::new(crate::types::Range::empty_at(to.position), declaration.new_text);
+            let next = PredictionAction::Edit { uri: uri.clone(), edits: vec![edit], next_jump: next_jump.replace(target) };
+            rest = Some((to, next, Arc::new(text)));
+        }
+
         let id = self.alloc_id();
         let confidence = self.calibrator.score_and_track_with_backend(
             &id,
@@ -1043,6 +1067,19 @@ impl PointerEngine {
             return Prediction { backend: completion.backend_name, ..self.keep_prediction(version, latency_ms) };
         }
 
+        if let Some((to, action, document)) = rest {
+            let id = self.alloc_id();
+            let prediction = Prediction {
+                id,
+                action,
+                confidence,
+                backend: completion.backend_name.clone(),
+                document_version: prepared.ctx.document_version,
+                latency_ms: 0,
+                from_cache: true,
+            };
+            self.cache.store_prefetched(&to, Made { prediction, document, cursor: to.position, written_for: Vec::new() });
+        }
         let mut prediction = Prediction {
             id: id.clone(),
             action: action.clone(),
@@ -1690,6 +1727,26 @@ mod tests {
         engine.record_feedback(&asked.id, FeedbackOutcome::Rejected);
         assert_eq!(jump(&engine.predict("main.go", Position::new(10, 27), TriggerKind::Diagnostics).unwrap()), None);
         assert!(jump(&ask(&mut engine, TriggerKind::Missing)).is_some());
+    }
+
+    #[test]
+    fn a_new_function_that_comes_with_another_change_is_the_next_step() {
+        let text = "fn is_same(a: &str, b: &str) -> bool {\n    a == b\n}\n";
+        let reply = "<|marker_2|>\n    unescape(a) == b\n}\n\n/// Without braces.\nfn unescape(text: &str) -> String {\n    text.replace('{', \"\")\n}\n<|marker_4|>";
+        let mut engine = engine(reply, text);
+        let first = engine.predict("a.rs", Position::new(1, 10), TriggerKind::Automatic).unwrap();
+        let PredictionAction::Edit { edits, next_jump: Some(next), .. } = &first.action else { panic!("{first:?}") };
+        assert_eq!(apply_all(&engine.text_of("a.rs"), edits).join("\n"), text.replace("a ==", "unescape(a) =="));
+        assert_eq!((next.position.line, next.reason.as_deref()), (2, Some("write `unescape`")));
+        assert!(engine.prepare_prefetch().is_none(), "that is there already");
+
+        engine.did_change("a.rs", &text.replace("a ==", "unescape(a) =="), 2);
+        engine.record_feedback(&first.id, FeedbackOutcome::Accepted);
+        let offered = engine.predict("a.rs", Position::new(1, 20), TriggerKind::AfterAccept).unwrap();
+        assert_eq!(jump(&offered), Some(("a.rs", false)));
+        engine.record_feedback(&offered.id, FeedbackOutcome::Accepted);
+        let second = engine.predict("a.rs", Position::new(2, 1), TriggerKind::Automatic).unwrap();
+        assert!(second.from_cache && inserted(&second).is_some_and(|text| text.contains("fn unescape(")), "{second:?}");
     }
 
     fn error(line: usize, message: &str) -> Diagnostic {

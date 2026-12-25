@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range as StdRange;
 use std::sync::Arc;
 
+use crate::context::parse_declaration_name;
 use crate::rebase::{Remaining, advance, apply_all, carry_over, carry_position, moved_by_all};
 use crate::types::{DocumentUri, JumpTarget, Position, Prediction, PredictionAction, Range, TextEdit};
 
@@ -344,6 +345,21 @@ pub(crate) fn restated(
     }
 }
 
+/// Take a whole new declaration out of `edits`, if there is another change and it isn't where the
+/// user is writing. That is a step of its own. Returns it with the name that it declares.
+pub(crate) fn split_off_declaration(edits: &mut Vec<TextEdit>, cursor: Position) -> Option<(TextEdit, String)> {
+    let declared_in = |edit: &TextEdit| {
+        let mut lines = edit.new_text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let is_aside = |line: &&str| ["//", "/*", "*", "#", "@", "\"\"\""].iter().any(|start| line.starts_with(start));
+        let name = parse_declaration_name(lines.by_ref().find(|line| !is_aside(line))?)?;
+        (edit.range.is_empty() && edit.range.start != cursor && lines.next().is_some()).then_some(name)
+    };
+    let mut found = edits.iter().enumerate().filter_map(|(i, edit)| Some((i, declared_in(edit)?)));
+    let (Some((at, name)), None) = (found.next(), found.next()) else { return None };
+    drop(found);
+    (edits.len() > 1).then(|| (edits.remove(at), name))
+}
+
 /// Where `target` is once `edits` have been applied to `uri`.
 pub(crate) fn after_edits(uri: &str, edits: &[TextEdit], mut target: JumpTarget) -> JumpTarget {
     if target.uri == uri {
@@ -503,6 +519,11 @@ impl SpeculativeCache {
     /// Store a prediction made ahead of time for a future jump target.
     pub fn store_prefetched(&mut self, target: &JumpTarget, made: Made) {
         self.prefetched.insert(target.uri.clone(), (target.position.line, made));
+    }
+
+    /// Whether what to do in `uri` once it reads like `text` is known already.
+    pub fn is_ready_for(&self, uri: &str, text: &[String]) -> bool {
+        self.prefetched.get(uri).is_some_and(|(_, made)| *made.document == text)
     }
 
     /// Use up the prefetched prediction if the user landed near its line and it still fits the
