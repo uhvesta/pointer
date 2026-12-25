@@ -1912,6 +1912,12 @@ mod tests {
         assert!(!prompt(&mut engine, "notes.txt").contains("To Write"));
         engine.set_goal(Some(" "));
         assert_eq!(prompt(&mut engine, "main.go"), before);
+
+        // Nor is a file written again that they have just emptied.
+        engine.set_goal(Some("A todo server in Go."));
+        engine.did_open("old.go".into(), "go".into(), "package old", 1);
+        engine.did_change("old.go", "", 2);
+        assert!(!prompt(&mut engine, "old.go").contains("To Write"));
     }
 
     #[test]

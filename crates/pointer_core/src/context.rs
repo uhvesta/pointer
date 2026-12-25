@@ -1026,7 +1026,9 @@ impl WorkspaceContext {
     fn first_draft(&self, doc: &DocumentState) -> Option<ToWrite> {
         const MOST_CHARS: usize = 12_000;
         const MOST_BESIDE: usize = 4;
-        if !is_source_file(&doc.uri) {
+        // Someone who has just emptied a file doesn't want one written.
+        let was_blank = doc.opened.iter().all(|line| line.trim().is_empty());
+        if !is_source_file(&doc.uri) || !was_blank {
             return None;
         }
         let mut others: Vec<&DocumentState> = self.documents.values().filter(|other| other.uri != doc.uri).collect();
