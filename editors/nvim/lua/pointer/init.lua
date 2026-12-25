@@ -51,6 +51,8 @@ local buf_versions = {}
 local last_synced_tick = {}
 local in_flight_req_id = nil
 local last_problem = nil
+-- The buffer with a note in it that says so.
+local being_written = nil
 
 local function buf_uri(bufnr)
   local name = vim.api.nvim_buf_get_name(bufnr)
@@ -122,6 +124,25 @@ local function sync_diagnostics(bufnr)
   })
 end
 
+local function clear_note()
+  if being_written then ui.clear(being_written) end
+  being_written = nil
+end
+
+local function is_blank(bufnr)
+  return not buf_text(bufnr):find("%S")
+end
+
+-- A whole file takes a model several seconds. Say what is going on, unless it is there at once.
+local function say_if_writing(bufnr, id)
+  if not (goal.text() or vim.b[bufnr].pointer_made) or not is_blank(bufnr) then return end
+  vim.defer_fn(function()
+    if in_flight_req_id ~= id or not vim.api.nvim_buf_is_valid(bufnr) or not is_blank(bufnr) then return end
+    ui.say(bufnr, 0, "Pointer is writing " .. vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":t") .. "…")
+    being_written = bufnr
+  end, 300)
+end
+
 local function clear_active(outcome)
   outdated = false
   if active_prediction and active_prediction.id and outcome then
@@ -187,6 +208,7 @@ function M.trigger(kind)
     -- A newer request, or a cancel, means that nobody waits for this answer.
     if in_flight_req_id ~= my_id then return end
     in_flight_req_id = nil
+    clear_note()
     local is_wanted = next_step == "wanted"
     next_step = nil
     if err then
@@ -221,10 +243,12 @@ function M.trigger(kind)
     if is_wanted or kind == "missing" then M.accept_or_jump() end
   end)
   in_flight_req_id = my_id
+  say_if_writing(bufnr, my_id)
 end
 
 -- Leave the ghost text up for a moment after a key, so that it doesn't flicker when it still fits.
 local function mark_outdated(bufnr)
+  clear_note()
   if not active_prediction then return end
   outdated = true
   tidy_timer = tidy_timer or (vim.uv or vim.loop).new_timer()
@@ -256,7 +280,7 @@ end
 local function write_first_draft()
   if not goal.text() or not config.auto_trigger then return end
   local bufnr = vim.api.nvim_get_current_buf()
-  if is_tracked(bufnr) and vim.api.nvim_buf_get_name(bufnr) ~= "" and not buf_text(bufnr):find("%S") then
+  if is_tracked(bufnr) and vim.api.nvim_buf_get_name(bufnr) ~= "" and is_blank(bufnr) then
     M.trigger("automatic")
   end
 end
@@ -366,6 +390,7 @@ function M.accept_or_jump()
       vim.cmd.edit(vim.fn.fnameescape(target.uri))
     end
     if target.is_new then
+      vim.b.pointer_made = true
       -- Nothing is on disk until they write the buffer, and then its folder has to be there.
       vim.api.nvim_create_autocmd("BufWritePre", {
         buffer = vim.api.nvim_get_current_buf(),

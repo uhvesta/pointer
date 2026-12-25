@@ -436,6 +436,20 @@ test("the goal is asked for in one line, shown, and gets an empty file written",
   assert.equal((await asked()).length, 2);
 });
 
+test("an empty file says that it is being written", async () => {
+  process.env.FAKE_DELAY = "600";
+  cleanups.push(() => delete process.env.FAKE_DELAY);
+  const actions = [editAction("main.go", [edit(at(0, 0), at(0, 0), "package main\n")])];
+  const { host } = await start({ files: { "main.go": "" }, actions });
+  await host.open("main.go");
+  host.typeNext("a todo server in Go");
+  const drafted = host.vscode.commands.executeCommand("pointer.setGoal");
+  await waitFor(() => host.editor().labels().includes("  Pointer is writing main.go…"));
+  await drafted;
+  assert.equal(host.ghost(), "package main\n");
+  assert.deepEqual(host.editor().labels(), []);
+});
+
 test("a longer goal is edited as text", async () => {
   process.env.FAKE_GOAL = JSON.stringify({ text: "A todo server.\nSQLite in dev.", days: 1 });
   cleanups.push(() => delete process.env.FAKE_GOAL);

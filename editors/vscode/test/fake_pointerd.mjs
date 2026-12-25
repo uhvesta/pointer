@@ -54,6 +54,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const result = results[method]?.() ?? { ok: true };
   // `null` is an answer too.
   const answer = method === "pointer/goal" || method === "pointer/setGoal" ? result : { result };
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
+  const send = () => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
+  if (method === "pointer/predict" && process.env.FAKE_DELAY) return void setTimeout(send, Number(process.env.FAKE_DELAY));
+  send();
   if (method === "pointer/shutdown") process.exit(0);
 });
