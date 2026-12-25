@@ -26,7 +26,7 @@ pub fn install() -> Result<PathBuf> {
         .args(["install", "--omit=dev", "--no-fund", "--no-audit"])
         .current_dir(&folder)
         .status()
-        .context("npm can't be started. It comes with Node.js: https://nodejs.org")?;
+        .context("npm can't be started. It comes with Node.js: run `brew install node`, or see https://nodejs.org")?;
     ensure!(status.success(), "npm could not install the Copilot bridge in {}", folder.display());
     Ok(folder)
 }
