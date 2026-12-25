@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use pointer_backends::MockBackend;
@@ -81,7 +82,10 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn check_out(repo: &Path, commit: &str) -> Result<Checkout> {
-    let folder = std::env::temp_dir().join(format!("pointer-commits-{}-{commit}", std::process::id()));
+    // Two at once may be of the same commit, and each one deletes its folder at the end.
+    static CHECKOUTS: AtomicUsize = AtomicUsize::new(0);
+    let number = CHECKOUTS.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("pointer-commits-{}-{number}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
     let checkout = Checkout(folder);
     let mut archive = Command::new("git")

@@ -27,16 +27,20 @@ const PROJECT = {
 };
 
 async function suggestionsWhileTyping(editor, model) {
-  model.rules = [[/^ {2}const total = i?t?e?m?s?.*$/m, "  const total = items.reduce((a, b) => a + b, 0);\n  return total;"]];
+  model.rules = [[/^ {2}const total = i?t?e?m?s?.*$(?!\n {2}return)/m, "  const total = items.reduce((a, b) => a + b, 0);\n  return total;"]];
   await editor.open("sum.ts");
   await editor.goTo(2, 3);
   await editor.type("const total = it");
   const rest = "ems.reduce((a, b) => a + b, 0);";
   await until(async () => (await editor.ghost()).includes("return"), "ghost text of two lines");
   assert.ok((await editor.lines())[1].startsWith(`  const total = it${rest}`), (await editor.lines()).join("\n"));
-  model.rules = [];
   await editor.press("Tab");
-  await until(async () => (await editor.lines())[2] === "  return total;", "Tab to accept it");
+  await until(async () => {
+    const isAccepted = (await editor.lines())[2] === "  return total;" && !(await editor.ghost());
+    // On a slow machine VS Code's own list may open just then, and take that Tab to finish `items`.
+    if (!isAccepted && (await editor.ghost()).includes(";.reduce")) await editor.press("Tab");
+    return isAccepted;
+  }, "Tab to accept it");
 }
 
 async function aRenameIsDrawnInPlaceAndUndone(editor, model) {
@@ -65,12 +69,15 @@ async function tabGoesThroughWhatAnEditBroke(editor, model) {
   await editor.open("types.ts");
   await editor.goTo(2, 17);
   await editor.type("\nariaLabel: string;");
-  await until(async () => /Tab -> src\/save\.ts/.test(await editor.status()), "the jump that the errors show the way to");
+  // Another jump to that file may come and go while typing. The errors come after it, and lead to line 4.
+  await until(async () => /Tab -> src\/save\.ts:4/.test(await editor.status()), "the jump that the errors show the way to");
   for (const [file, label] of [["save.ts", "Save"], ["cancel.ts", "Cancel"]]) {
     await editor.press("Tab");
     await until(async () => (await editor.ghost()).includes(`ariaLabel: '${label} changes',`), `the new line in ${file}`);
     await editor.press("Tab");
-    await until(async () => (await editor.lines())[5] === `    ariaLabel: '${label} changes',`, `Tab to add it to ${file}`);
+    // The way to the next file may already be drawn at the end of the line.
+    const isAdded = async () => (await editor.lines())[5]?.startsWith(`    ariaLabel: '${label} changes',`);
+    await until(async () => (await isAdded()) && !(await editor.ghost()), `Tab to add it to ${file}`);
     await until(async () => file === "cancel.ts" || /Tab -> .*cancel\.ts/.test(await editor.status()), "the jump to the next file");
   }
 }
@@ -98,7 +105,7 @@ async function tabWritesTheFilesThatMainNeeds(_, model) {
   await until(async () => (await editor.ghost()).includes("func Load() Config"), "the draft of config.go");
   assert.ok(model.prompts.at(-1).includes("cfg := config.Load()"));
   await editor.press("Tab");
-  await until(async () => (await editor.lines())[6] === "func Load() Config {", "Tab to accept the draft");
+  await until(async () => (await editor.lines())[6] === "func Load() Config {" && !(await editor.ghost()), "Tab to accept the draft");
   await until(async () => /Tab -> new file store\/store\.go/.test(await editor.status()), "the offer to create store.go");
   await editor.press("Tab");
   await until(async () => (await editor.ghost()).includes("func Open(path string) error"), "the draft of store.go");
