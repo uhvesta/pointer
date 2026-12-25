@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 use pointer_backends::MockBackend;
 use pointer_core::{
-    words::is_import_line, EngineConfig, PointerEngine, Position, PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
+    speculative::end_of_edits, words::is_import_line, EngineConfig, FeedbackOutcome, PointerEngine, Position, Prediction,
+    PredictionAction, PredictionBackend, PromptFormat, TriggerKind,
 };
 
 use crate::bench::{Outcome, language_of};
@@ -286,7 +287,8 @@ fn is_due(case: &Case, uri: &str, line: usize) -> bool {
         || case.elsewhere.iter().any(|(path, place)| path == uri && place.abs_diff(line) <= 2)
 }
 
-fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
+/// How `action` does, for someone who has `text` in front of them.
+fn judge(case: &Case, text: &str, action: &PredictionAction) -> (Outcome, String) {
     let now = &case.history[case.history.len() - 1].1;
     match action {
         PredictionAction::Keep => (Outcome::Silent, String::new()),
@@ -297,7 +299,7 @@ fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
             (outcome, format!("jump to {}:{} ({reason})", target.uri, line + 1))
         }
         PredictionAction::Edit { edits, .. } => {
-            let got = apply_text_edits(now, edits);
+            let got = apply_text_edits(text, edits);
             let shown = edits.iter().map(|e| format!("{}: {}", e.range.start.line + 1, e.new_text)).collect::<Vec<_>>();
             let clean = |text: &str| text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             if case.wanted.iter().any(|wanted| clean(wanted) == clean(&got)) {
@@ -310,6 +312,30 @@ fn judge(case: &Case, action: &PredictionAction) -> (Outcome, String) {
             (outcome, shown.join("\n"))
         }
     }
+}
+
+/// Go on accepting for as long as pointer has more of the same answer. Whether the text is right after
+/// one of those steps.
+fn is_right_later(engine: &mut PointerEngine, case: &Case, first: Prediction) -> bool {
+    let mut text = case.history[case.history.len() - 1].1.clone();
+    let mut version = case.history.len() as u64;
+    let mut shown = first;
+    while shown.has_more {
+        let PredictionAction::Edit { edits, .. } = &shown.action else { return false };
+        let Some(cursor) = end_of_edits(edits) else { return false };
+        text = apply_text_edits(&text, edits);
+        version += 1;
+        engine.did_change(&case.path, &text, version);
+        engine.record_feedback(&shown.id, FeedbackOutcome::Accepted);
+        match engine.predict(&case.path, cursor, TriggerKind::AfterAccept) {
+            Ok(next) if next.from_cache => shown = next,
+            _ => return false,
+        }
+        if judge(case, &text, &shown.action).0 == Outcome::Right {
+            return true;
+        }
+    }
+    false
 }
 
 /// The parts of `got` and `wanted` that differ from each other or from `now`.
@@ -350,6 +376,7 @@ fn run_cases(backend: &Arc<dyn PredictionBackend>, cases: &[Case], show: bool, w
     let mut waits = Vec::new();
     for (kind, name) in [(Kind::Line, "rest of a line"), (Kind::Next, "next change")] {
         let mut counts = [0_usize; 5];
+        let mut later = 0;
         let of_kind: Vec<&Case> = cases.iter().filter(|case| case.kind == kind).collect();
         for case in &of_kind {
             let mut engine = set_up(backend, case);
@@ -357,7 +384,14 @@ fn run_cases(backend: &Arc<dyn PredictionBackend>, cases: &[Case], show: bool, w
             let (outcome, got) = match engine.predict(&case.path, case.cursor, TriggerKind::Automatic) {
                 Ok(prediction) => {
                     waits.push(prediction.latency_ms);
-                    judge(case, &prediction.action)
+                    let judged = judge(case, &case.history[case.history.len() - 1].1, &prediction.action);
+                    // An answer in several steps is as good as the same one at once.
+                    if judged.0 != Outcome::Right && is_right_later(&mut engine, case, prediction) {
+                        later += 1;
+                        (Outcome::Right, String::new())
+                    } else {
+                        judged
+                    }
                 }
                 Err(error) => (Outcome::Failed, format!("{error:#}")),
             };
@@ -372,6 +406,9 @@ fn run_cases(backend: &Arc<dyn PredictionBackend>, cases: &[Case], show: bool, w
             "{name:<15} {:>3}: {:>3.0}% exactly right, {:>3.0}% close, {:>3.0}% wrong, {:>3.0}% nothing",
             of_kind.len(), share(right), share(close), share(wrong), share(silent)
         ));
+        if later > 0 {
+            out.push_str(&format!(" ({later} of the right ones after more than one Tab)"));
+        }
         out.push_str(&if failed > 0 { format!(", {failed} failed\n") } else { "\n".to_owned() });
     }
     waits.sort_unstable();
@@ -491,11 +528,28 @@ mod tests {
             )],
             next_jump: None,
         };
-        assert_eq!(judge(line, &edit(2, 13, 13, "tal(all_items);")).0, Outcome::Right);
-        assert_eq!(judge(line, &edit(2, 13, 13, "tal(all_item);")).0, Outcome::Close);
-        assert_eq!(judge(line, &edit(2, 13, 13, "ast();")).0, Outcome::Wrong);
-        assert_eq!(judge(next, &edit(6, 8, 8, "1")).0, Outcome::Right);
-        assert_eq!(judge(next, &PredictionAction::Keep).0, Outcome::Silent);
+        assert_eq!(judge(line, &line.history.last().unwrap().1, &edit(2, 13, 13, "tal(all_items);")).0, Outcome::Right);
+        assert_eq!(judge(line, &line.history.last().unwrap().1, &edit(2, 13, 13, "tal(all_item);")).0, Outcome::Close);
+        assert_eq!(judge(line, &line.history.last().unwrap().1, &edit(2, 13, 13, "ast();")).0, Outcome::Wrong);
+        assert_eq!(judge(next, &next.history.last().unwrap().1, &edit(6, 8, 8, "1")).0, Outcome::Right);
+        assert_eq!(judge(next, &next.history.last().unwrap().1, &PredictionAction::Keep).0, Outcome::Silent);
+    }
+
+    #[test]
+    fn an_answer_in_several_steps_counts_as_the_whole() {
+        let repo = repo("steps");
+        // Those three lines are what the commit wrote, and more than one statement.
+        let (before, after) = ("fn a() {\n}\n", "fn a() {\n    let total_of_all = one();\n    print_it(total_of_all);\n    leave_now();\n}\n");
+        let case = Case {
+            history: vec![("src/a.rs".into(), before.replace("{\n", "{\n    let total_\n"))],
+            cursor: Position::new(1, 14),
+            wanted: vec![after.to_owned()],
+            ..collect(&repo.0, 10).unwrap().remove(0)
+        };
+        let reply = "<|marker_2|>\n    let total_of_all = one();\n    print_it(total_of_all);\n    leave_now();\n<|marker_3|>";
+        let backend: Arc<dyn PredictionBackend> = Arc::new(MockBackend::new("steps", PromptFormat::EditSpan, reply));
+        let report = run_cases(&backend, &[case], true, false);
+        assert!(report.contains("100% exactly right") && report.contains("(1 of the right ones after"), "{report}");
     }
 
     #[test]

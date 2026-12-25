@@ -360,6 +360,108 @@ pub(crate) fn split_off_declaration(edits: &mut Vec<TextEdit>, cursor: Position)
     (edits.len() > 1).then(|| (edits.remove(at), name))
 }
 
+/// How many of `lines` belong to what the first of them starts: a statement with its block, a call or
+/// a text over several lines, or a comment.
+fn length_of_first(lines: &[String]) -> usize {
+    let indent = |line: &str| line.chars().take_while(|c| c.is_whitespace()).count();
+    let is_comment = |line: &str| ["//", "# ", "--", "* ", "/*"].iter().any(|start| line.trim_start().starts_with(start));
+    let goes_on = |line: &String| {
+        let text = line.trim_start();
+        let word: String = text.chars().take_while(|c| c.is_alphanumeric()).collect();
+        text.is_empty()
+            || indent(line) > indent(&lines[0])
+            || text.starts_with(['}', ')', ']', '{'])
+            || ["else", "elif", "elsif", "except", "catch", "finally", "rescue", "ensure", "end", "where"].contains(&word.as_str())
+            || (is_comment(&lines[0]) && is_comment(line))
+    };
+    let is_in_text = |above: &[String]| {
+        ["\"\"\"", "'''", "`"].iter().any(|quote| above.iter().map(|line| line.matches(quote).count()).sum::<usize>() % 2 == 1)
+    };
+    let is_next = |&i: &usize| !(goes_on(&lines[i]) || is_in_text(&lines[..i]));
+    let end = (1..lines.len()).find(is_next).unwrap_or(lines.len());
+    // Blank lines go with what comes after them.
+    lines[..end].iter().rposition(|line| !line.trim().is_empty()).map_or(end, |last| last + 1)
+}
+
+/// `position` is where an edit at `line` ends. Say where that is once those of `edits` further up are
+/// made.
+fn below_others(position: Position, edits: &[TextEdit], line: usize) -> Position {
+    let above: Vec<TextEdit> = edits.iter().filter(|other| other.range.end.line < line).cloned().collect();
+    moved_by_all(&above, position)
+}
+
+/// Where the last of `edits` ends once all of them are made.
+pub fn end_of_edits(edits: &[TextEdit]) -> Option<Position> {
+    let last = edits.iter().max_by_key(|edit| (edit.range.start.line, edit.range.start.column))?;
+    Some(below_others(advance(last.range.start, &last.new_text), edits, last.range.start.line))
+}
+
+/// Someone who is in the middle of a line wants to see that finished, and what comes below it is the
+/// next step. Cut `edits` there, and return what is left, for the text with `edits` made.
+pub(crate) fn split_off_next_lines(
+    edits: &mut Vec<TextEdit>,
+    document: &[String],
+    cursor: Position,
+) -> Option<Vec<TextEdit>> {
+    let line = document.get(cursor.line)?;
+    let is_on_line = |edit: &&mut TextEdit| edit.range.start.line == cursor.line && edit.range.end.line == cursor.line;
+    let edit = edits.iter_mut().find(is_on_line)?;
+    let before: String = line.chars().take(edit.range.start.column).collect();
+    let after: String = line.chars().skip(edit.range.end.column).collect();
+    if before.trim().is_empty() || edit.new_text.starts_with('\n') {
+        return None;
+    }
+    let is_typing = edit.range.start == cursor;
+    let mut rest = Vec::new();
+    let lines: Vec<String> = format!("{before}{}{after}", edit.new_text).split('\n').map(str::to_owned).collect();
+    let (first, next) = lines.split_at(length_of_first(&lines));
+    if next.iter().any(|line| !line.trim().is_empty()) {
+        let first = first.join("\n");
+        // The cursor should end up where the next line starts, so this takes in what stands behind it.
+        edit.range.end.column = line.chars().count();
+        edit.new_text = first[before.len()..].to_owned();
+        let end = advance(edit.range.start, &edit.new_text);
+        let text = format!("\n{}", next.join("\n"));
+        rest.push(TextEdit::new(Range::empty_at(below_others(end, edits, cursor.line)), text));
+    }
+    if is_typing {
+        let is_below = |edit: &TextEdit| edit.range.start.line > cursor.line;
+        let (below, now): (Vec<_>, Vec<_>) = edits.drain(..).partition(is_below);
+        *edits = now;
+        rest.extend(below.into_iter().map(|edit| {
+            let [start, end] = [edit.range.start, edit.range.end].map(|at| moved_by_all(edits, at));
+            TextEdit::new(Range::new(start, end), edit.new_text)
+        }));
+    }
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The same for new code with several of the pieces in it that were still to be written: one of
+/// `edits` ends after the first of `names`.
+pub(crate) fn split_off_next_piece(edits: &mut [TextEdit], names: &[String]) -> Option<TextEdit> {
+    let (line, mut rest) = edits.iter_mut().find_map(|edit| Some((edit.range.start.line, split_piece(edit, names)?)))?;
+    rest.range = Range::empty_at(below_others(rest.range.start, edits, line));
+    Some(rest)
+}
+
+fn split_piece(edit: &mut TextEdit, names: &[String]) -> Option<TextEdit> {
+    let lines: Vec<String> = edit.new_text.split('\n').map(str::to_owned).collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let is_blank = lines[at].trim().is_empty();
+        let end = at + if is_blank { 1 } else { length_of_first(&lines[at..]) };
+        let is_piece = parse_declaration_name(lines[at].trim()).is_some_and(|name| names.contains(&name));
+        let next = &lines[end..];
+        if is_piece && next.iter().any(|line| !line.trim().is_empty()) {
+            let rest = format!("\n{}", next.join("\n"));
+            edit.new_text = lines[..end].join("\n");
+            return Some(TextEdit::new(Range::empty_at(advance(edit.range.start, &edit.new_text)), rest));
+        }
+        at = end;
+    }
+    None
+}
+
 /// Where `target` is once `edits` have been applied to `uri`.
 pub(crate) fn after_edits(uri: &str, edits: &[TextEdit], mut target: JumpTarget) -> JumpTarget {
     if target.uri == uri {
@@ -692,6 +794,7 @@ mod tests {
                 document_version: 1,
                 latency_ms: 120,
                 from_cache: false,
+                has_more: false,
             },
             document: Arc::new(base.split('\n').map(str::to_owned).collect()),
             cursor: at,
@@ -707,6 +810,20 @@ mod tests {
             PredictionAction::Edit { edits, .. } => Some(edits[0].new_text.clone()),
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_statement_keeps_all_of_its_lines() {
+        let length = |text: &str| length_of_first(&text.split('\n').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(length("total = 1\nprint(total)"), 1);
+        assert_eq!(length("total = 1\n\nprint(total)"), 1);
+        assert_eq!(length("call(\n    a,\n\n    b,\n)\nnext()"), 5);
+        assert_eq!(length("try:\n    a()\nexcept Error:\n    b()\nnext()"), 4);
+        assert_eq!(length("def a(self):\n    return 1\n\n@property\ndef b(self):"), 2);
+        assert_eq!(length("#[test]\nfn a() {\n}"), 1);
+        assert_eq!(length("text = \"\"\"\nusage: x\n\"\"\"\nnext()"), 3);
+        assert_eq!(length("// One\n// two.\nnext();"), 2);
+        assert_eq!(length("*a = 1;\n*b = 2;"), 1);
     }
 
     #[test]

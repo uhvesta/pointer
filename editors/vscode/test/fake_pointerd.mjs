@@ -40,11 +40,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     "pointer/chat": () => ({ text: `About ${params.text}: which port?`, goal: `${params.goal}\n- ${params.text}`.trim() }),
     "pointer/chatModels": () => ({ active: params.backend ?? active, available: ["claude-haiku", "mine"] }),
     "pointer/trustConfig": () => ({ active_backend: "project", available_backends: ["project"] }),
-    "pointer/predict": () => ({
-      id: `p${served + 1}`,
-      action: actions[served++] ?? { kind: "keep" },
-      backend: "fake",
-    }),
+    "pointer/predict": () => {
+      const { has_more = false, ...action } = actions[served++] ?? { kind: "keep" };
+      return { id: `p${served}`, action, backend: "fake", has_more };
+    },
     "pointer/partialAccept": () => ({ accepted_edit: parts[0] ?? null, remaining_prediction: null }),
     "pointer/status": () => ({ available_backends: ["claude-haiku", "zeta", "mock", "mine"] }),
     "pointer/doctor": () => ({ backends: [{ active: true, ready: process.env.FAKE_NOT_READY !== "yes" }] }),

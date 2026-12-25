@@ -164,6 +164,9 @@ pub struct Prediction {
     pub latency_ms: u64,
     /// Whether this prediction came from the zero-latency speculative prefix cache.
     pub from_cache: bool,
+    /// Once this is accepted there is more to write right after it.
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Feedback reported by the editor when the user acts on a prediction.

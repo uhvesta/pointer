@@ -237,6 +237,8 @@ pub struct PredictionContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToWrite {
     pub names: Vec<String>,
+    /// What the file lacks as well. In one that has code already, they go from piece to piece.
+    pub later: Vec<String>,
     /// The file has nothing in it so far.
     pub is_blank: bool,
     /// The cursor is where it belongs.
@@ -1077,8 +1079,10 @@ impl WorkspaceContext {
         beside.truncate(MOST_BESIDE);
         let is_blank = doc.lines.iter().all(|line| line.trim().is_empty());
         let is_at_end = doc.lines.get(cursor.line).is_none_or(|line| cursor.column >= line.chars().count());
+        let first = if is_blank { missing.names.len() } else { 1 };
         ToWrite {
-            names: missing.names.clone(),
+            names: missing.names[..first].to_vec(),
+            later: missing.names[first..].to_vec(),
             is_blank,
             is_here: is_blank || (is_at_end && cursor.line.abs_diff(missing.position.line) <= 1),
             beside: beside.iter().filter_map(|uri| take(uri)).collect(),
@@ -1104,7 +1108,7 @@ impl WorkspaceContext {
             (!text.trim().is_empty()).then(|| (other.uri.clone(), text))
         });
         let beside = beside.collect();
-        Some(ToWrite { names: Vec::new(), is_blank: true, is_here: true, users: Vec::new(), beside })
+        Some(ToWrite { names: Vec::new(), later: Vec::new(), is_blank: true, is_here: true, users: Vec::new(), beside })
     }
 
     /// Where the user's last edits are due again, closest first.
@@ -1730,9 +1734,10 @@ fn start_of(lines: &[String]) -> String {
 
 /// A jump to where `missing` belongs.
 fn offer(missing: &Missing) -> JumpCandidate {
-    const MOST_NAMES: usize = 3;
-    let mut names: Vec<String> = missing.names.iter().take(MOST_NAMES).map(|name| format!("`{name}`")).collect();
-    if missing.names.len() > MOST_NAMES {
+    // A new file is written as a whole, and otherwise they go from piece to piece.
+    let most = if missing.position == Position::default() { 3 } else { 1 };
+    let mut names: Vec<String> = missing.names.iter().take(most).map(|name| format!("`{name}`")).collect();
+    if missing.names.len() > most && most > 1 {
         names.push("more".to_owned());
     }
     let last = names.pop().unwrap_or_default();

@@ -230,6 +230,35 @@ test("a quick second Tab waits for the next step instead of typing a tab", async
   assert.match(host.editor().document.uri.fsPath, /b\.rs$/);
 });
 
+test("the lines below the one that Tab finished come with the next Tab, however quick that is", async () => {
+  const { host } = await start({
+    files: { "a.py": "tot\n" },
+    actions: [
+      { ...editAction("a.py", [edit(at(0, 4), at(0, 4), "l = 1")]), has_more: true },
+      editAction("a.py", [edit(at(0, 9), at(0, 9), "\nprint(total)")]),
+    ],
+  });
+  await host.open("a.py");
+  host.moveTo(0, 3);
+  await host.type("a");
+  assert.equal(host.ghost(), "l = 1");
+  const first = host.tab();
+  await waitFor(() => host.editor().document.text === "total = 1\n");
+  assert.notEqual(await host.tab(), "typed a tab");
+  await first;
+  await waitFor(() => host.editor().document.text === "total = 1\nprint(total)\n");
+});
+
+test("asking for what is missing shows the code itself where the cursor is at the place for it", async () => {
+  const draft = editAction("main.go", [edit(at(0, 13), at(0, 13), "\n\nfunc run() {}")]);
+  const { host, messages } = await start({ files: { "main.go": "func main() {\n" }, actions: [draft] });
+  await host.open("main.go");
+  host.moveTo(0, 13);
+  await host.vscode.commands.executeCommand("pointer.nextMissing");
+  assert.equal((await messages("pointer/predict")).at(-1).trigger, "missing");
+  await waitFor(() => host.ghost() === "\n\nfunc run() {}");
+});
+
 test("after a jump, new lines are shown where they go", async () => {
   const { host } = await start({
     files: { "a.rs": "x\n", "b.rs": "fn b() {\n    one();\n}\n" },

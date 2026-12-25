@@ -245,7 +245,7 @@ function M.trigger(kind)
     active_prediction = pred
     active_bufnr = bufnr
     ui.render_prediction(bufnr, pred)
-    if is_wanted or kind == "missing" then M.accept_or_jump() end
+    if is_wanted or (kind == "missing" and pred.action.kind == "jump") then M.accept_or_jump() end
   end)
   in_flight_req_id = my_id
   say_if_writing(bufnr, my_id)
@@ -400,7 +400,7 @@ function M.accept_or_jump()
       return false
     end
     rpc.notify("pointer/feedback", { id = pred.id, outcome = "accepted" })
-    next_step = action.next_jump and "coming" or nil
+    next_step = (action.next_jump or pred.has_more) and "coming" or nil
     vim.schedule(function()
       if vim.api.nvim_get_current_buf() == bufnr then
         M.trigger("after_accept")

@@ -187,6 +187,11 @@ With `--commits <repo>` as well, every edit from that project's history runs twi
 with the commit's message as the goal. People write that once they are done, so it says more than a
 goal would, and what it gains is the most that a goal can.
 
+An answer that Pointer shows in several steps counts as right when the text is right after one of them,
+and the report says for how many that took more than one `Tab`. Before suggestions came in steps, 40 of
+88 answers that a large model had given to real edits were exactly right. The same answers, shown in
+steps, are right 45 times with the first `Tab`. No model was asked again for that.
+
 The real editor test sets a goal, and lets Tab write an empty `main.go` and then the file that it
 needs. The model there is a stand-in, so this shows that the goal arrives, not what a model makes of
 it.

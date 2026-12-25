@@ -17,7 +17,7 @@ const LONGEST: usize = 80;
 /// Lines away from the user, as `(line, text)` from top to bottom.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FarLines {
-    /// Where the file's imports end, and what it declares. This stays the same from key to key.
+    /// Where the file's imports start and end, and what it declares. This stays the same from key to key.
     pub outline: Vec<(usize, String)>,
     /// Others that have a name in them which the user has just written or taken out.
     pub mentions: Vec<(usize, String)>,
@@ -27,7 +27,8 @@ pub struct FarLines {
 /// comments, and `edited` is what the last edit wrote or took out.
 pub fn far_lines(lines: &[String], code: &[String], uri: &str, region: &Range<usize>, edited: &[String]) -> FarLines {
     let is_far = |i: &usize| !region.contains(i);
-    let last_import = lines.iter().rposition(|line| is_import_line(line)).filter(is_far);
+    let is_import = |line: &String| is_import_line(line);
+    let imports = [lines.iter().position(is_import), lines.iter().rposition(is_import)];
     // Whatever starts a block at the top level counts too, such as a test or a table.
     let starts_block = |line: &str| {
         let is_top = line.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
@@ -38,7 +39,7 @@ pub fn far_lines(lines: &[String], code: &[String], uri: &str, region: &Range<us
     // With too many of them, the nearest are the likeliest.
     outline.sort_by_key(|&i| if i < region.start { region.start - i } else { i - region.end });
     outline.truncate(MOST_LINES);
-    let outline: BTreeSet<usize> = outline.into_iter().chain(last_import).collect();
+    let outline: BTreeSet<usize> = outline.into_iter().chain(imports.into_iter().flatten().filter(is_far)).collect();
 
     let mut places: BTreeMap<String, Vec<usize>> =
         names_in_code(edited, uri).into_iter().map(|name| (name, Vec::new())).collect();
