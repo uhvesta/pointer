@@ -42,13 +42,19 @@ jobs:
           tap=$(brew --repository pointer/try)
           node tools/release.mjs formula release/SHA256SUMS "file://$PWD/release" > "$tap/Formula/pointer.rb"
           brew trust pointer/try || true # Homebrew before 6 has no such command.
-          brew style pointer/try
+          if [ "$RUNNER_OS" = Linux ]; then brew style pointer/try; fi
           brew install pointer/try/pointer
           brew test pointer/try/pointer
           pointerd --version | grep -Fx "pointerd $VERSION"
       - name: Have VS Code and Neovim
         run: |
-          brew install neovim
+          # Homebrew builds it from source on an Intel Mac, which takes too long.
+          if [ "$RUNNER_OS-$RUNNER_ARCH" = macOS-X64 ]; then
+            curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-macos-x86_64.tar.gz | tar xz -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/nvim-macos-x86_64/bin" >> "$GITHUB_PATH"
+          else
+            brew install neovim
+          fi
           if [ "$RUNNER_OS" = macOS ]; then
             brew install --cask visual-studio-code
           else
