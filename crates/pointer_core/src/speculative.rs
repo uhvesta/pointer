@@ -458,6 +458,21 @@ impl SpeculativeCache {
         self.made.truncate(REMEMBERED);
     }
 
+    /// There turned out to be nothing to do at `target`, so nothing may lead there.
+    pub fn withdraw_jump(&mut self, target: &JumpTarget) {
+        let leads_there = |jump: &JumpTarget| jump.uri == target.uri && jump.position.line == target.position.line;
+        self.pending_jump.take_if(|jump| leads_there(jump));
+        if let Some((Prediction { action, .. }, _)) = &mut self.shown {
+            match action {
+                PredictionAction::Jump { target } if leads_there(target) => self.shown = None,
+                PredictionAction::Edit { uri, edits, next_jump } => {
+                    next_jump.take_if(|jump| leads_there(&after_edits(uri, edits, jump.clone())));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Stop offering the prediction with `id`.
     pub fn forget(&mut self, id: &str) {
         self.made.retain(|m| m.prediction.id != id);

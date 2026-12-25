@@ -22,7 +22,9 @@ use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_iden
 use crate::manifest::{Manifest, covers, is_manifest};
 use crate::missing::{Missing, Project, find_missing, places_of, unknown_name};
 use crate::noise::LastEdit;
+use crate::outline::{FarLines, far_lines};
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, is_source_file, read_source};
+use crate::prose::is_prose_file;
 use crate::rebase::text_between;
 use crate::types::{Cause, Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::repeats::Repeat;
@@ -199,6 +201,8 @@ pub struct PredictionContext {
     pub editable_lines: Vec<String>,
     /// Cursor position relative to `editable_start_line`.
     pub cursor_in_editable: Position,
+    /// Lines elsewhere in this file that may be next.
+    pub far_lines: FarLines,
     /// Read-only lines below the editable region (`[editable_end_line, suffix_end)`).
     pub file_suffix: String,
     /// Active diagnostics in the current file (and top cross-file errors).
@@ -836,6 +840,14 @@ impl WorkspaceContext {
             cross_file_snippets.retain(|s| !users.iter().chain(beside).any(|(uri, _)| *uri == s.uri));
         }
 
+        // Without an edit there is nothing to carry on elsewhere.
+        let last = history.recent_hunks(1).pop().filter(|_| !is_prose_file(uri));
+        let far_lines = last.map(|last| {
+            let edited: Vec<String> = last.old_lines.iter().chain(&last.new_lines).cloned().collect();
+            far_lines(&doc.lines, doc.code(), uri, &(editable_start..editable_end), &edited)
+        });
+        let far_lines = far_lines.unwrap_or_default();
+
         let visible = prefix_start..suffix_end;
         let definitions = self.definitions_near(doc, clamped_cursor, visible, &cross_file_snippets, &imports);
 
@@ -886,6 +898,7 @@ impl WorkspaceContext {
             editable_end_line: editable_end,
             editable_lines,
             cursor_in_editable: Position::new(clamped_line - editable_start, clamped_cursor.column),
+            far_lines,
             file_suffix,
             diagnostics,
             edit_trajectory: history.format_trajectory(config.history_hunks),

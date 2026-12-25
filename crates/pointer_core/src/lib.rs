@@ -10,6 +10,7 @@ mod known;
 pub mod manifest;
 pub mod missing;
 pub mod noise;
+mod outline;
 pub mod project;
 pub mod prompt;
 pub mod prose;

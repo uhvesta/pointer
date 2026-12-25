@@ -765,6 +765,19 @@ impl PointerEngine {
         Some((target, prepared))
     }
 
+    /// Whether `prediction` leads to a place that the model named without seeing the code there. That
+    /// is worth showing only once the edit for it is ready.
+    pub fn is_guess(prediction: &Prediction) -> bool {
+        matches!(&prediction.action, PredictionAction::Jump { target } if target.cause == Cause::Guess)
+    }
+
+    /// Nothing came of going to `target`. If that was only a guess, don't lead anyone there.
+    pub fn withdraw_guess(&mut self, target: &JumpTarget) {
+        if target.cause == Cause::Guess {
+            self.cache.withdraw_jump(target);
+        }
+    }
+
     /// Commit the result of a lock-free prefetch into the speculative prefetch cache.
     pub fn finalize_prefetch(
         &mut self,
@@ -773,7 +786,14 @@ impl PointerEngine {
         completion: BackendCompletion,
     ) -> bool {
         let mut action = prepared.parse(&completion);
-        if matches!(action, PredictionAction::Keep) || self.is_outdated(&prepared) {
+        let is_nothing = match action {
+            PredictionAction::Keep => true,
+            // Being sent on from there is no reason to go.
+            PredictionAction::Jump { .. } => target.cause == Cause::Guess,
+            PredictionAction::Edit { .. } => false,
+        };
+        if is_nothing || self.is_outdated(&prepared) {
+            self.withdraw_guess(&target);
             return false;
         }
         if let PredictionAction::Edit { next_jump, .. } = &mut action {
@@ -927,7 +947,7 @@ impl PointerEngine {
                 Cause::Error => self.workspace.has_error_at(&target.uri, target.position.line, &self.history),
                 Cause::Missing => self.workspace.is_missing(&target.uri, uri, &self.history),
                 Cause::Blank => self.workspace.blank_at(&target.uri, target.position.line).is_some(),
-                Cause::Other => true,
+                Cause::Guess | Cause::Other => true,
             }
     }
 
@@ -1227,7 +1247,14 @@ impl PointerEngine {
             return Ok(self.keep_prediction(doc_version, 0));
         };
         let (completion, elapsed_ms) = prepared.execute_cancellable(&AtomicBool::new(false))?;
-        Ok(self.finalize_prediction(prepared, completion, elapsed_ms))
+        let prediction = self.finalize_prediction(prepared, completion, elapsed_ms);
+        if Self::is_guess(&prediction) && let Some((target, prepared)) = self.prepare_prefetch() {
+            let (completion, more_ms) = prepared.execute_cancellable(&AtomicBool::new(false))?;
+            if !self.finalize_prefetch(target, prepared, completion) {
+                return Ok(self.keep_prediction(doc_version, elapsed_ms + more_ms));
+            }
+        }
+        Ok(prediction)
     }
 
     /// Return a `Keep` prediction for the given document version.

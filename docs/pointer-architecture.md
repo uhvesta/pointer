@@ -72,7 +72,7 @@ To infer developer intent across a file and across files without a proprietary c
 
 ### 2.5 Prompt Formats (`pointer_core::prompt`, `spans`)
 What a model writes is most of the wait, so the default formats ask for the changed lines only. The editable region is cut into numbered blocks, and the reply names the span it replaces: `<|marker_4|>`, the new lines, `<|marker_5|>`. Repeating one tag means "no edit". A reply without its closing tag was cut off and is dropped, so it can't be read as a deletion.
-- **`edit_span`** (chat models): every line near the cursor is a block of its own, and other places in the project are listed as `<|jump_1|>` for the model to pick.
+- **`edit_span`** (chat models): every line near the cursor is a block of its own, and other places in the project are listed as `<|jump_1|>` for the model to pick. The rest of the file is there as an outline, whose lines the model can pick as `<|line_120|>`. Such a place is offered only once the edit for it is ready.
 - **`zeta2_1`**: the exact layout that [Zeta 2.1](https://zed.dev/blog/zeta2-1) was trained on, with blocks of 6 to 16 lines, sent raw to a completion endpoint.
 - `edit_region` and `structured_json` rewrite the whole region, and stay for configs and fine-tuned models that use them.
 

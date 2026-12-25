@@ -410,22 +410,40 @@ pub fn missing_names(repo: &Path, limit: usize, show: bool) -> Result<String> {
         }
     }
     // For the next change: can the model get to where it is?
-    let (mut nexts, mut here, mut listed) = (0, 0, 0);
+    let (mut nexts, mut here, mut listed, mut outlined, mut far_chars) = (0, 0, 0, 0, 0);
     for case in cases.iter().filter(|case| case.kind == Kind::Next) {
         let engine = set_up(&backend, case);
         let Some(ctx) = engine.build_context(&case.path, case.cursor, TriggerKind::Automatic) else { continue };
         let is_here = case.places.iter().any(|place| (ctx.editable_start_line..ctx.editable_end_line).contains(place));
         let is_listed = ctx.jump_candidates.iter().any(|c| is_due(case, &c.target.uri, c.target.position.line));
         nexts += 1;
+        let mut far: Vec<&(usize, String)> = ctx.far_lines.outline.iter().chain(&ctx.far_lines.mentions).collect();
+        far.sort();
+        let is_in_reach = |place: usize| {
+            let above = far.iter().rev().find(|(line, _)| *line <= place);
+            let below = far.iter().find(|(line, _)| *line > place);
+            above.into_iter().chain(below).any(|(line, _)| {
+                let there = engine.build_context(&case.path, Position::new(*line, 0), TriggerKind::Automatic);
+                there.is_some_and(|there| (there.editable_start_line..there.editable_end_line).contains(&place))
+            })
+        };
+        let is_outlined = !is_here && !is_listed && case.places.iter().any(|place| is_in_reach(*place));
+        outlined += usize::from(is_outlined);
+        far_chars += far.iter().map(|(_, text)| text.len() + 14).sum::<usize>();
+        if show && !is_here && !is_listed && !is_outlined {
+            let lines: Vec<String> = case.places.iter().map(|place| (place + 1).to_string()).collect();
+            details.push_str(&format!("{} {}:{} hides what is next, at {}\n", case.commit, case.path, case.cursor.line + 1, lines.join(", ")));
+        }
         here += usize::from(is_here);
         listed += usize::from(is_listed && !is_here);
     }
     let share = |part: usize, whole: usize| part as f32 * 100.0 / whole.max(1) as f32;
     Ok(format!(
         "{complete} of {lines} prompts ({:.0}%) hold every known name that the rest of the line needs, {held} of {needed} names ({:.0}%)\n\
-         {nexts} next changes: {here} where the model can edit, {listed} more on its list of other places\n{details}",
+         {nexts} next changes: {here} where the model can edit, {listed} more on its list of other places, {outlined} more near a line of the file's outline (of {} characters on average)\n{details}",
         share(complete, lines),
-        share(held, needed)
+        share(held, needed),
+        far_chars / nexts.max(1)
     ))
 }
 
