@@ -156,8 +156,10 @@ installed.
 A Go todo server was written like this once, with a recording of every key and answer. Tab reached 2
 of its 4 missing pieces then, and 6 of the 15 places that it offered were wrong. Played again, the
 recording leads to all 4 and to none of the wrong ones. The same server was then typed into VS Code
-in a browser with a real `gopls` and `gofmt`, where plain Tab reached all 4 too. The fixes were made
-while looking at this server, so expect less elsewhere.
+in a browser with a real `gopls` and `gofmt`, where plain Tab reached all 4 too. A server in TypeScript, with the language server that VS Code
+brings along, got stuck between two files at first. Now Tab goes through its 3 files and back for the
+method that the last one needs. The fixes were made while looking at these servers, so expect less
+elsewhere.
 
 The real editor test writes a `main.go`, and lets Tab create and draft the two files that it needs.
 The model there is a stand-in, so this says nothing about how good a draft is.

@@ -214,7 +214,12 @@ pub fn find_missing(project: &Project, uri: &str, errors: &[Diagnostic]) -> Vec<
         match owner {
             Some(owner) => {
                 let [declared] = project.index.declarations_of(&owner) else { continue };
-                add(in_file(project, &declared.uri, name, uri, uses));
+                let mut missing = in_file(project, &declared.uri, name, uri, uses);
+                let home = project.lines(&declared.uri).unwrap_or_default();
+                if let Some(inside) = end_of_type(&declared.uri, home, declared.line, &owner) {
+                    missing.position = inside;
+                }
+                add(missing);
             }
             None if project.index.declarations_of(&name).is_empty() && !is_near_known(project, &name) => {
                 // An unknown package is not something to declare in this file.
@@ -241,6 +246,33 @@ fn in_file(project: &Project, home: &str, name: String, user: &str, uses: Vec<us
         first_use: uses.first().copied().unwrap_or(0),
         uses: uses.into_iter().map(|line| (user.to_owned(), line)).collect(),
     }
+}
+
+/// The end of the last line within the type `owner`, declared on line `at`, where its methods are.
+/// Go has them outside.
+fn end_of_type(uri: &str, lines: &[String], at: usize, owner: &str) -> Option<Position> {
+    let code = lines_of_code(lines, uri);
+    let is_last_impl = |line: &String| line.starts_with("impl") && !line.contains(" for ") && places_of(line, owner).next().is_some();
+    let start = match extension(uri) {
+        "go" => return None,
+        "rs" => code.iter().rposition(is_last_impl)?,
+        _ => at,
+    };
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let end = if extension(uri) == "py" {
+        let is_outside = |line: &String| !line.trim().is_empty() && indent(line) <= indent(&code[start]);
+        code[start + 1..].iter().position(is_outside).map_or(lines.len(), |after| start + 1 + after)
+    } else {
+        let mut depth = 0;
+        let mut is_close = |line: &String| {
+            let before = depth;
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            before > 0 && depth <= 0
+        };
+        start + code[start..].iter().position(&mut is_close)?
+    };
+    let last = lines[..end].iter().rposition(|line| !line.trim().is_empty()).filter(|last| *last >= start)?;
+    Some(Position::new(last, lines[last].chars().count()))
 }
 
 /// The end of the line after which to add to a file: its last one, unless that is part of something
@@ -1022,6 +1054,22 @@ mod tests {
         assert_eq!(of("Cannot find name 'opneStore'. Did you mean 'openStore'?"), None);
         assert_eq!(of("Type 'string' is not assignable to type 'number'."), None);
         assert_eq!(of("undefined: store.Open"), None);
+    }
+
+    #[test]
+    fn a_method_goes_inside_its_type() {
+        let at = |uri: &str, text: &str, owner: &str| {
+            let lines = split_lines(text);
+            let line = lines.iter().position(|line| line.contains(owner)).unwrap();
+            end_of_type(uri, &lines, line, owner).map(|at| (at.line, at.column))
+        };
+        assert_eq!(at("a.ts", "export class Store {\n  list() {\n    return [];\n  }\n}\n\nconst a = {};\n", "Store"), Some((3, 3)));
+        assert_eq!(at("a.ts", "class Store {\n}\n", "Store"), Some((0, 13)));
+        assert_eq!(at("a.py", "class Store:\n    def all(self):\n        return []\n\n\ndef main(): ...\n", "Store"), Some((2, 17)));
+        let rust = "struct Store {\n    a: u8,\n}\n\nimpl Store {\n    fn a() {}\n}\n\nimpl Drop for Store {\n    fn drop() {}\n}\n";
+        assert_eq!(at("a.rs", rust, "Store"), Some((5, 13)));
+        assert_eq!(at("a.rs", "struct Store {\n    a: u8,\n}\n", "Store"), None);
+        assert_eq!(at("a.go", "type Store struct {\n\ta int\n}\n", "Store"), None);
     }
 
     #[test]
