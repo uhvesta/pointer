@@ -26,6 +26,8 @@ Not sure yet what exactly you want? Choose **Work out the goal in a chat** from 
 
 You can write from the top down as well. Write `main.go` first, with calls to a config, a store and an API that don't exist yet, and `Tab` leads from one missing piece to the next. The hint names the file first, such as `Tab -> new file store/store.go`. The first `Tab` creates it and drafts what your code needs from it, the second takes the draft, and the next one goes on to the next piece. Undo takes back the draft and then the file, and closing a new file that is still empty removes it. Escape means not now: the offers come back when your code needs something more, or when you follow another one. The command **Pointer: Write What's Missing** goes to the next missing piece at any time. Pointer finds missing files in Go, TypeScript, JavaScript, Python, Rust, Java, Kotlin, Ruby and C, and leaves alone what looks like it comes from a library.
 
+You can also leave code out while you write, and `Tab` leads back to it: a body with nothing in it but a `TODO` comment or a "not implemented" error, or `todo!()` in Rust. This is for what you have just left out. An older one is offered only when you ask, with **Pointer: Write What's Missing**, and a TODO next to code that works is taken as a note to yourself.
+
 ## Change or stop it
 
 Click the status bar item to change the model, test it, or turn Pointer off everywhere or for one language.

@@ -532,7 +532,7 @@ impl PointerEngine {
         };
         if !matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing) {
             let is_quiet = self.quiet.as_ref().is_some_and(|quiet| {
-                let mut missing = ctx.jump_candidates.iter().filter(|c| c.is_missing);
+                let mut missing = ctx.jump_candidates.iter().filter(|c| c.target.cause == Cause::Missing);
                 self.request_epoch < quiet.until && missing.all(|c| quiet.about.contains(&c.target.uri))
             });
             ctx.jump_candidates.retain(|c| {
@@ -540,6 +540,8 @@ impl PointerEngine {
                 !(c.is_missing && is_quiet || self.has_seen(&c.target) || self.cache.was_rejected(&action, &[]))
             });
         }
+        // They may only be passing by, or writing it this very moment.
+        ctx.blank.take_if(|_| !matches!(trigger, TriggerKind::Explicit) && !self.has_gone_to(uri, cursor));
         ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
         Some(ctx)
     }
@@ -709,7 +711,10 @@ impl PointerEngine {
             PredictionAction::Keep => return None,
             PredictionAction::Jump { target } => {
                 let target = target.clone();
-                let ctx = self.build_context(&target.uri, target.position, TriggerKind::Automatic)?;
+                let mut ctx = self.build_context(&target.uri, target.position, TriggerKind::Automatic)?;
+                if target.cause == Cause::Blank {
+                    ctx.blank = self.workspace.blank_at(&target.uri, target.position.line);
+                }
                 (target, ctx)
             }
             PredictionAction::Edit { uri, edits, next_jump } => {
@@ -731,7 +736,9 @@ impl PointerEngine {
                     &self.config.context,
                 );
                 self.workspace.swap_lines(&uri, now);
-                (target, ctx?)
+                let mut ctx = ctx?;
+                ctx.blank.take_if(|_| target.cause != Cause::Blank);
+                (target, ctx)
             }
         };
         let (format, prompt) = self.compile(&ctx);
@@ -893,6 +900,11 @@ impl PointerEngine {
         self.visited.iter().any(|seen| seen.uri == target.uri && is_near(seen))
     }
 
+    /// Whether they followed a jump to where they are now.
+    fn has_gone_to(&self, uri: &str, cursor: Position) -> bool {
+        self.visited.iter().any(|seen| seen.uri == uri && seen.position.line == cursor.line)
+    }
+
     /// Whether what led to `target`, for someone in `uri`, is still the case.
     fn is_due(&self, uri: &str, target: &JumpTarget) -> bool {
         !self.has_seen(target)
@@ -900,6 +912,7 @@ impl PointerEngine {
             && match target.cause {
                 Cause::Error => self.workspace.has_error_at(&target.uri, target.position.line, &self.history),
                 Cause::Missing => self.workspace.is_missing(&target.uri, uri, &self.history),
+                Cause::Blank => self.workspace.blank_at(&target.uri, target.position.line).is_some(),
                 Cause::Other => true,
             }
     }
@@ -1843,6 +1856,38 @@ mod tests {
     }
 
     #[test]
+    fn tab_leads_to_code_that_was_just_left_out_and_not_to_old_notes() {
+        const OLD: &str = "package main\n\nfunc stop() {\n\tpanic(\"not implemented\")\n}\n";
+        let mut engine = PointerEngine::new(Arc::new(Canned("<|marker_1|><|marker_1|>")), EngineConfig::default());
+        engine.did_open("main.go".into(), "go".into(), OLD, 1);
+        let text = format!("{OLD}\nfunc main() {{\n\tcfg := load()\n\trun(cfg)\n}}\n\nfunc load() int {{\n\t// TODO: read PORT\n}}\n\nfunc run(port int) {{}}");
+        engine.did_change("main.go", &text, 2);
+        let end = Position::new(15, 21);
+        engine.did_move_cursor("main.go", end);
+        let reasons = |prediction: &Prediction| match &prediction.action {
+            PredictionAction::Jump { target } => (target.position.line, target.reason.clone().unwrap()),
+            other => panic!("{other:?}"),
+        };
+        let offer = engine.predict("main.go", end, TriggerKind::Automatic).unwrap();
+        assert_eq!(reasons(&offer), (12, "fill in: read PORT".to_owned()));
+
+        // Once there, the model hears that it is wanted now. Passing by says nothing.
+        let there = Position::new(12, 19);
+        let is_told = |engine: &mut PointerEngine| {
+            engine.prepare_prediction("main.go", there, TriggerKind::Automatic).unwrap().prompt.prompt.contains("### To Fill In")
+        };
+        assert!(!is_told(&mut engine));
+        engine.record_feedback(&offer.id, FeedbackOutcome::Accepted);
+        assert!(is_told(&mut engine));
+
+        // Left as it was, it isn't offered again. Only someone who asks hears about the old one.
+        engine.did_move_cursor("main.go", end);
+        assert_eq!(engine.predict("main.go", end, TriggerKind::Automatic).unwrap().action, PredictionAction::Keep);
+        let asked = engine.predict("main.go", end, TriggerKind::Missing).unwrap();
+        assert_eq!(reasons(&asked), (3, "fill in `stop`".to_owned()));
+    }
+
+    #[test]
     fn a_goal_is_in_every_prompt_and_gets_a_new_file_written() {
         let mut engine = engine("<|marker_1|>\npackage main\n\nfunc main() {}\n<|marker_2|>", "let total = c");
         let prompt = |engine: &mut PointerEngine, uri: &str| {
@@ -1867,6 +1912,12 @@ mod tests {
         assert!(!prompt(&mut engine, "notes.txt").contains("To Write"));
         engine.set_goal(Some(" "));
         assert_eq!(prompt(&mut engine, "main.go"), before);
+
+        // Nor is a file written again that they have just emptied.
+        engine.set_goal(Some("A todo server in Go."));
+        engine.did_open("old.go".into(), "go".into(), "package old", 1);
+        engine.did_change("old.go", "", 2);
+        assert!(!prompt(&mut engine, "old.go").contains("To Write"));
     }
 
     #[test]

@@ -37,8 +37,8 @@ export function installExtension() {
 }
 
 /**
- * A stand-in for a model. `rules` is `[[pattern, replacement], ..]`: it rewrites the region around
- * the cursor by the first one that matches, and otherwise wants to keep it. `drafts` has what to
+ * A stand-in for a model. `rules` is `[[pattern, replacement, when], ..]`: it rewrites the region around
+ * the cursor by the first one that matches, if the prompt holds `when`, and otherwise wants to keep it. `drafts` has what to
  * write in files that are empty, by name. `answers` are what it says in the chat, one after another.
  */
 export async function startModel() {
@@ -50,10 +50,10 @@ export async function startModel() {
     model.prompts.push(prompt);
     const [, marked = ""] = prompt.match(/<\|editable_region_start\|>\n([^]*)\n<\|editable_region_end\|>/) ?? [];
     const region = marked.replace("<|user_cursor_is_here|>", "");
-    const rule = model.rules.find(([pattern]) => pattern.test(region));
+    const rule = model.rules.find(([pattern, , when = ""]) => pattern.test(region) && prompt.includes(when));
     const draft = region.trim() ? null : model.drafts[prompt.match(/### Active File: (\S+)/)?.[1]];
     const said = prompt.includes("### The talk") ? model.answers.shift() : null;
-    const content = said ?? draft ?? (rule ? region.replace(...rule) : "<|keep|>");
+    const content = said ?? draft ?? (rule ? region.replace(rule[0], rule[1]) : "<|keep|>");
     await pause(100);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\ndata: [DONE]\n\n`);

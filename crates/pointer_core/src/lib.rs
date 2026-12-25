@@ -1,5 +1,6 @@
 //! `pointer_core`: Editor-agnostic Next Edit Prediction (NEP) and cross-file intent inference engine.
 
+pub mod blanks;
 pub mod breakage;
 pub mod calibration;
 pub mod context;

@@ -127,6 +127,35 @@ async function tabWritesTheFilesThatMainNeeds(_, model) {
   assert.doesNotMatch(await editor.status(), /Tab ->/, "what they didn't want is not offered again");
 }
 
+/** Leave code out while writing, and let Tab lead back to it. */
+async function tabFillsInWhatWasLeftOut(_, model) {
+  model.rules = [
+    [/\t\/\/ TODO: read PORT/, '\treturn os.Getenv("PORT")', "cursor in `load`"],
+    [/\tpanic\("not implemented"\)/, "\tprintln(port)", "cursor in `run`"],
+  ];
+  model.drafts = {};
+  const settings = { "pointer.configPath": model.config, "editor.autoClosingBrackets": "never", "editor.autoIndent": "none", "editor.insertSpaces": false, "editor.detectIndentation": false };
+  const editor = await openWindow({ files: { "go.mod": "module todo\n", "main.go": "package main\n" }, settings });
+  await editor.open("main.go");
+  await editor.goTo(2, 1);
+  const calls = "\nfunc main() {\nrun(load())\n}\n\nfunc load() string {\n";
+  await editor.type(calls, 10);
+  await editor.press("Tab");
+  await editor.type("// TODO: read PORT\n}\n\nfunc run(port string) {\n", 10);
+  await editor.press("Tab");
+  await editor.type('panic("not implemented")\n}', 10);
+  await until(async () => /Tab -> main\.go:8/.test(await editor.status()), "the way to load");
+  assert.match((await editor.lines()).join("\n"), /fill in: read PORT/);
+  await editor.press("Tab");
+  await until(async () => (await editor.lines()).join("\n").includes('return os.Getenv("PORT")'), "the code for load");
+  assert.ok(model.prompts.at(-1).includes("### To Fill In"));
+  await editor.press("Tab");
+  await until(async () => (await editor.lines())[7]?.trim().startsWith('return os.Getenv("PORT")'), "Tab to take it");
+  await until(async () => /Tab -> main\.go:12/.test(await editor.status()), "the way to run");
+  await editor.press("Tab");
+  await until(async () => (await editor.lines()).join("\n").includes("println(port)"), "the code for run");
+}
+
 /** Say what to build, make an empty `main.go`, and let Tab do the rest. */
 async function aGoalGetsTheProgramWritten(_, model) {
   model.rules = [];
@@ -230,7 +259,7 @@ try {
   installExtension();
   const model = await startModel();
   const editor = await openWindow({ files: PROJECT, settings: { "pointer.configPath": model.config } });
-  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, aGoalGetsTheProgramWritten, aChatWritesTheGoal, theFirstRunLeadsToAModel];
+  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, tabFillsInWhatWasLeftOut, aGoalGetsTheProgramWritten, aChatWritesTheGoal, theFirstRunLeadsToAModel];
   for (const step of steps) {
     await step(editor, model);
     console.log(`ok   ${step.name.replaceAll(/([A-Z])/g, " $1").toLowerCase()}`);

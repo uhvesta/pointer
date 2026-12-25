@@ -460,6 +460,14 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
             out.push_str(&format!("File: {uri} ({what})\n```\n{code}\n```\n"));
         }
     }
+    if let Some(blank) = &ctx.blank {
+        let inside = blank.name.as_ref().map(|name| format!(" in `{name}`")).unwrap_or_default();
+        out.push_str(&format!(
+            "\n### To Fill In\nOn the line of the cursor{inside} they left code out until now, and now they want it. \
+             Write what belongs there in place of the marker, so that it works with the code around it, and leave \
+             other blanks alone.\n"
+        ));
+    }
     if !ctx.definitions.is_empty() {
         out.push_str("\n### Definitions\n");
         for ContextSnippet { uri, start_line, content, .. } in &ctx.definitions {

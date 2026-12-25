@@ -121,6 +121,8 @@ pub enum Cause {
     Error,
     /// Something that the user's code uses belongs there, and nobody has written it.
     Missing,
+    /// They left code out there on purpose.
+    Blank,
     #[default]
     Other,
 }
