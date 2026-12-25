@@ -443,6 +443,11 @@ impl PointerEngine {
     }
 
     pub fn did_close(&mut self, uri: &str) {
+        // They went there and wrote nothing after all.
+        if let Some(position) = self.workspace.left_unwritten(uri) {
+            let target = JumpTarget { uri: uri.to_owned(), position, reason: None, preview: None, is_new: true };
+            self.cache.reject_action(&PredictionAction::Jump { target }, &[]);
+        }
         self.workspace.close_document(uri);
     }
 
@@ -472,6 +477,12 @@ impl PointerEngine {
         let is_near = |t: &&TurnedDown| {
             t.uri == uri && region.contains(&t.line) && self.request_epoch - t.after_edits <= EDITS_UNTIL_FORGIVEN
         };
+        if !matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing) {
+            ctx.jump_candidates.retain(|c| {
+                let action = PredictionAction::Jump { target: c.target.clone() };
+                !c.is_missing || !self.cache.was_rejected(&action, &[])
+            });
+        }
         ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
         Some(ctx)
     }

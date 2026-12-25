@@ -60,7 +60,7 @@ function replaceRange(text, { start, end }, newText) {
 
 export function createHost({ root, settings = {}, visibleLines = 40 }) {
   const events = Object.fromEntries(
-    ["open", "close", "change", "save", "config", "select", "visible", "active", "diagnostics"].map((n) => [n, new Emitter()])
+    ["open", "close", "change", "save", "config", "select", "visible", "active", "diagnostics", "tabs"].map((n) => [n, new Emitter()])
   );
   const documents = new Map();
   const diagnostics = new Map();
@@ -149,6 +149,12 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     Range,
     Selection,
     Uri,
+    WorkspaceEdit: class {
+      files = [];
+      createFile(uri) {
+        this.files.push(uri);
+      }
+    },
     ThemeColor: class {},
     StatusBarAlignment: { Left: 1, Right: 2 },
     InlineCompletionTriggerKind: { Invoke: 0, Automatic: 1 },
@@ -169,6 +175,19 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       onDidChangeTextDocument: events.change.event,
       onDidSaveTextDocument: events.save.event,
       onDidChangeConfiguration: events.config.event,
+      async applyEdit({ files }) {
+        for (const uri of files) if (!documents.has(String(uri))) addDocument(uri.fsPath, "plaintext", "");
+        return true;
+      },
+      fs: {
+        async stat(uri) {
+          const document = documents.get(String(uri));
+          const isFolder = [...documents.values()].some((d) => d.uri.fsPath.startsWith(`${uri.fsPath}/`));
+          if (!document && !isFolder && uri.fsPath !== root) throw new Error(`no such file: ${uri}`);
+          return { size: document?.text.length ?? 0 };
+        },
+        delete: async (uri) => void documents.delete(String(uri)),
+      },
       async openTextDocument(uri) {
         const document = documents.get(String(uri));
         if (!document) throw new Error(`no such document: ${uri}`);
@@ -176,6 +195,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       },
     },
     window: {
+      tabGroups: { onDidChangeTabs: events.tabs.event },
       get activeTextEditor() {
         return activeEditor;
       },
@@ -273,6 +293,11 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     async open(name) {
       const document = documents.get(String(Uri.file(path.join(root, name))));
       return vscode.window.showTextDocument(document);
+    },
+    names: () => [...documents.values()].map((d) => path.relative(root, d.uri.fsPath)),
+    async closeTab(name) {
+      events.tabs.fire({ closed: [{ input: { uri: Uri.file(path.join(root, name)) } }] });
+      await new Promise((resolve) => setTimeout(resolve, 10));
     },
     moveTo(line, character) {
       const position = new Position(line, character);

@@ -5,6 +5,7 @@ import {
   describeEdit,
   inWholeWords,
   isGhostText,
+  placeOf,
   shorten,
   sortEditsDescending,
   toDaemonColumn,
@@ -57,6 +58,8 @@ export function createPointerExtension(vscode) {
   let lastEditAt = 0;
   let applyingEdit = false;
 
+  /** The files that Tab has created and that are still open, with the folders that it made for them. */
+  const created = new Map();
   /** What is on screen: `{ pred, document, version, edits, cursorLine }`. */
   let shown = null;
   /** The follow-up request made after accepting, shared with VS Code's own request. */
@@ -175,10 +178,9 @@ export function createPointerExtension(vscode) {
     if (isOff) statusBarItem.text = "$(circle-slash) Pointer";
     else if (!isReady) statusBarItem.text = `$(warning) Pointer: ${problem ? "model not working" : "choose a model"}`;
     else if (problem) statusBarItem.text = "$(warning) Pointer";
-    else if (jump) statusBarItem.text = `$(arrow-right) Tab -> ${jump.uri}:${jump.position.line + 1}`;
+    else if (jump) statusBarItem.text = `$(arrow-right) Tab -> ${placeOf(jump)}`;
     else if (action?.next_jump) {
-      const { uri, position } = action.next_jump;
-      statusBarItem.text = `$(sparkle) Pointer (${model}) · next: ${uri}:${position.line + 1}`;
+      statusBarItem.text = `$(sparkle) Pointer (${model}) · next: ${placeOf(action.next_jump)}`;
     } else statusBarItem.text = `$(sparkle) Pointer (${model})`;
     statusBarItem.show();
   }
@@ -256,8 +258,8 @@ export function createPointerExtension(vscode) {
 
     if (action.kind === "jump") {
       shown = { pred, document, version: document.version, edits: [], cursorLine: cursor.line };
-      const { uri, position, reason } = action.target;
-      drawHint(editor, `Tab -> ${uri}:${position.line + 1}${reason ? ` (${shorten(reason)})` : ""}`);
+      const { reason } = action.target;
+      drawHint(editor, `Tab -> ${placeOf(action.target)}${reason ? ` (${shorten(reason)})` : ""}`);
       setContext("pointer.hasPrediction", true);
       setContext("pointer.hasJumpOrMultiEdit", true);
       renderStatus();
@@ -274,8 +276,7 @@ export function createPointerExtension(vscode) {
       const firstLine = drawn[0].range.start.line;
       if (!isOnScreen(editor, firstLine)) drawHint(editor, `Tab to edit line ${firstLine + 1}`);
     } else if (action.next_jump) {
-      const { uri, position } = action.next_jump;
-      if (!ghost?.newText.includes("\n")) drawHint(editor, `next: ${uri}:${position.line + 1}`);
+      if (!ghost?.newText.includes("\n")) drawHint(editor, `next: ${placeOf(action.next_jump)}`);
     }
     setContext("pointer.hasPrediction", true);
     // With ghost text up, Tab belongs to VS Code, which then runs `_didAcceptInline`.
@@ -366,6 +367,19 @@ export function createPointerExtension(vscode) {
     }, Math.max(ERRORS_REST_MS, TYPING_REST_MS - sinceEdit));
   }
 
+  /** Go to the next thing that the code uses and nobody has written yet. */
+  async function goToMissing() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || !isTracked(editor.document)) return null;
+    const pred = await predict(editor.document, editor.selection.active, "missing");
+    if (pred?.action.kind !== "jump") {
+      vscode.window.setStatusBarMessage("Pointer: everything that your open files use is there", 4000);
+      return pred;
+    }
+    client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
+    return predictAndShow(await jumpTo(pred.action.target), "automatic", { mayMove: true });
+  }
+
   /** Someone who asks for a suggestion gets an answer, even when there is none. */
   async function askForSuggestion() {
     const editor = vscode.window.activeTextEditor;
@@ -449,13 +463,41 @@ export function createPointerExtension(vscode) {
     editor.revealRange(new vscode.Range(position, position), 2 /* InCenterIfOutsideViewport */);
   }
 
+  const exists = (uri) => vscode.workspace.fs.stat(uri).then(() => true, () => false);
+
+  /** Create an empty file. Closing it while it is still empty takes it away again. */
+  async function createFile(uri) {
+    const folders = [];
+    for (let at = path.dirname(uri.fsPath); !(await exists(vscode.Uri.file(at))); at = path.dirname(at)) folders.push(at);
+    const edit = new vscode.WorkspaceEdit();
+    edit.createFile(uri, { ignoreIfExists: true });
+    if (await vscode.workspace.applyEdit(edit)) created.set(String(uri), folders);
+  }
+
+  /** A file that we made and nobody wrote anything in is only in the way. So are its folders. */
+  async function removeIfUnused(uri) {
+    const folders = created.get(String(uri));
+    if (!folders) return;
+    created.delete(String(uri));
+    const document = vscode.workspace.textDocuments.find((d) => String(d.uri) === String(uri));
+    if (document?.getText().trim()) return;
+    // VS Code holds on to a document for a while after its tab has gone.
+    client.notify("pointer/didClose", { uri: keyOf(uri) });
+    if ((await vscode.workspace.fs.stat(uri)).size > 0) return;
+    await vscode.workspace.fs.delete(uri);
+    // This refuses to take away a folder with something in it.
+    for (const folder of folders) await vscode.workspace.fs.delete(vscode.Uri.file(folder), { recursive: false });
+  }
+
   async function jumpTo(target) {
     const fsPath = toFsPath(root, target.uri);
     const uri = target.uri.startsWith("untitled:")
       ? vscode.Uri.parse(target.uri)
       : vscode.Uri.file(fsPath);
+    if (target.is_new) await createFile(uri);
     const document = await vscode.workspace.openTextDocument(uri);
-    const editor = await vscode.window.showTextDocument(document);
+    const editor = await vscode.window.showTextDocument(document, { preview: !target.is_new });
+    if (target.is_new) openDocument(document); // It may be one that VS Code still had.
     moveCursor(editor, toEditorPosition(document, target.position));
     return editor;
   }
@@ -671,6 +713,7 @@ export function createPointerExtension(vscode) {
       : [...settings.disabledLanguages, language];
     const items = [
       { label: `$(sparkle) Change model`, description: modelLabel(backendName), run: setUp },
+      { label: "$(arrow-right) Write what's missing", description: "go to the next thing your code uses that isn't there yet", run: goToMissing },
       { label: "$(play) Test the model", description: problem?.split("\n")[0], run: tryModel },
       { label: settings.enabled ? "$(circle-slash) Turn off" : "$(check) Turn on", run: toggle },
       language && {
@@ -803,6 +846,10 @@ export function createPointerExtension(vscode) {
       vscode.workspace.onDidCloseTextDocument((document) => {
         if (isTracked(document)) client.notify("pointer/didClose", { uri: keyOf(document.uri) });
       }),
+      vscode.window.tabGroups.onDidChangeTabs(({ closed }) => {
+        // It may be gone already.
+        for (const { input } of closed) if (input?.uri) void removeIfUnused(input.uri).catch(() => {});
+      }),
       vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
         if (!isTracked(document) || contentChanges.length === 0) return;
         if (!applyingEdit) lastEditAt = Date.now();
@@ -860,6 +907,7 @@ export function createPointerExtension(vscode) {
         return vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
       }),
       command("pointer.trigger", askForSuggestion),
+      command("pointer.nextMissing", goToMissing),
       command("pointer.menu", openMenu),
       command("pointer.setUp", setUp),
       command("pointer.testModel", tryModel),

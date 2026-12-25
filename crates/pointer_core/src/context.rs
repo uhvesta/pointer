@@ -761,6 +761,13 @@ impl WorkspaceContext {
         }
     }
 
+    /// Where the user was to write something missing in `uri`, if that is a file with nothing in it.
+    pub(crate) fn left_unwritten(&mut self, uri: &str) -> Option<Position> {
+        self.filled_in.remove(uri)?;
+        let is_blank = self.documents.get(uri)?.lines.iter().all(|line| line.trim().is_empty());
+        is_blank.then(Position::default)
+    }
+
     /// Whether a line that the user has just written needs `missing`.
     fn is_for_new_code(&self, missing: &Missing) -> bool {
         missing.uses.iter().any(|(uri, line)| {
