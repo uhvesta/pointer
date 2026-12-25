@@ -150,8 +150,14 @@ finished projects, where nothing is missing, as if every line had just been writ
 ureq, httpx, requests, indexmap, npm, and `cmd/go`, `net` and `encoding` of Go. In 1,958 files it
 found one thing to write that was there already. `finished_code.rs` checks the same for this
 repository. Python packages without a list of dependencies are the weak spot: in the 1,181 files that
-a Linux distribution puts in `dist-packages` there were 83, nearly all uses of a library that is not
+a Linux distribution puts in `dist-packages` there were 85, nearly all uses of a library that is not
 installed.
+
+A Go todo server was written like this once, with a recording of every key and answer. Tab reached 2
+of its 4 missing pieces then, and 6 of the 15 places that it offered were wrong. Played again, the
+recording leads to all 4 and to none of the wrong ones. The same server was then typed into VS Code
+in a browser with a real `gopls` and `gofmt`, where plain Tab reached all 4 too. The fixes were made
+while looking at this server, so expect less elsewhere.
 
 The real editor test writes a `main.go`, and lets Tab create and draft the two files that it needs.
 The model there is a stand-in, so this says nothing about how good a draft is.

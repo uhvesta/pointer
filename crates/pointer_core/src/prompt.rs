@@ -20,7 +20,7 @@ use crate::prose::{is_prose_file, writes_for_them};
 use crate::spans::{self, SpanReply};
 use crate::speculative::compute_region_edits;
 use crate::types::{
-    CompiledPrompt, DocumentUri, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit, TriggerKind,
+    Cause, CompiledPrompt, DocumentUri, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit, TriggerKind,
 };
 
 pub const EDITABLE_REGION_START: &str = "<|editable_region_start|>";
@@ -495,7 +495,7 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
         JumpList::Tagged => "\n### Other Places\n",
     });
     for (i, cand) in ctx.jump_candidates.iter().enumerate() {
-        let JumpTarget { uri, position, reason, preview, is_new } = &cand.target;
+        let JumpTarget { uri, position, reason, preview, is_new, .. } = &cand.target;
         let reason = reason.as_deref().unwrap_or("related location");
         out.push_str(&match jumps {
             _ if *is_new => match jumps {
@@ -727,7 +727,7 @@ pub(crate) fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
     let is_typing_here = ctx.recent_edits.last().is_some_and(|hunk| {
         hunk.uri == ctx.uri && (hunk.start_line..hunk.post_end_line()).contains(&ctx.cursor.line)
     });
-    if matches!(ctx.trigger, TriggerKind::Automatic | TriggerKind::Diagnostics) && mid_word && is_typing_here {
+    if matches!(ctx.trigger, TriggerKind::Automatic | TriggerKind::Diagnostics) && mid_word && is_typing_here && !ctx.is_saved {
         return None;
     }
     broken_place(ctx).or_else(|| missing_place(ctx))
@@ -852,6 +852,7 @@ fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction
         reason,
         preview: None,
         is_new: is_new(&uri),
+        cause: Cause::Other,
         uri,
     };
     match parsed {

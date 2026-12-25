@@ -12,7 +12,7 @@ use crate::context::parse_declaration_name;
 use crate::known::{is_function_everywhere, is_go_package, is_python_library};
 use crate::manifest::{Manifest, covers};
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, Position};
-use crate::words::{code_only, is_keyword, is_script};
+use crate::words::{code_only, is_keyword, is_script, lines_of_code};
 use crate::workspace_index::WorkspaceIndex;
 
 /// Code that something else in the project waits for.
@@ -70,7 +70,7 @@ fn is_word(c: char) -> bool {
 }
 
 /// Where `word` stands on its own in `text`.
-fn places_of<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn places_of<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     text.match_indices(word).map(|(at, _)| at).filter(move |&at| {
         !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
     })
@@ -183,8 +183,7 @@ impl<'a> Project<'a> {
 /// `errors` are those that the editor shows in that file.
 pub fn find_missing(project: &Project, uri: &str, errors: &[Diagnostic]) -> Vec<Missing> {
     let Some(lines) = project.lines(uri) else { return Vec::new() };
-    let mut in_text = None;
-    let code: Vec<String> = lines.iter().map(|line| code_only(line, uri, &mut in_text)).collect();
+    let code = lines_of_code(lines, uri);
     let wanted = match extension(uri) {
         "go" => go_imports(project, uri, lines, &code),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => script_imports(project, uri, lines),
@@ -871,6 +870,16 @@ fn name_in_error(error: &Diagnostic) -> Option<(String, usize, Option<String>)> 
         .then(|| plain(quoted.first()?))
         .flatten()
         .map(|name| (name, at, None))
+}
+
+/// The name that `error` says nobody knows.
+pub(crate) fn unknown_name(error: &Diagnostic) -> Option<String> {
+    if let Some((name, ..)) = name_in_error(error) {
+        return Some(name);
+    }
+    // gopls: `undefined: store.Open`.
+    let name = error.message.strip_prefix("undefined: ")?.split_whitespace().next()?;
+    Some(name.rsplit('.').next()?.to_owned())
 }
 
 #[cfg(test)]

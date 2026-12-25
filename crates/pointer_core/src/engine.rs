@@ -21,7 +21,7 @@ use crate::speculative::{
     split_partial_accept,
 };
 use crate::types::{
-    BackendCompletion, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
+    BackendCompletion, Cause, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
     Position, Prediction, PredictionAction, PromptFormat, TextEdit, TriggerKind,
 };
 
@@ -242,6 +242,15 @@ impl Removed {
     }
 }
 
+/// They said no to writing something that is missing, which means that they are busy with something
+/// else. It holds for a while, or until their code needs something more.
+struct Quiet {
+    /// The number of edits.
+    until: u64,
+    /// The files that lacked something.
+    about: Vec<DocumentUri>,
+}
+
 /// The main Pointer Next Edit Prediction engine.
 pub struct PointerEngine {
     config: EngineConfig,
@@ -260,8 +269,10 @@ pub struct PointerEngine {
     removed: Option<Removed>,
     /// Newest last.
     taken: Vec<Taken>,
-    /// The number of edits until which not to bring up what is missing.
-    quiet_about_missing_until: u64,
+    /// Set when they don't want to hear about what is missing just now.
+    quiet: Option<Quiet>,
+    /// Offers to write something missing that they turned down.
+    declined: Vec<JumpTarget>,
     /// What was on screen when the user asked for something else.
     set_aside: Option<(Prediction, Arc<Vec<String>>)>,
     /// Predictions without a verdict from the user so far, newest last. Some were never on screen,
@@ -295,7 +306,8 @@ impl PointerEngine {
             turned_down: VecDeque::new(),
             removed: None,
             taken: Vec::new(),
-            quiet_about_missing_until: 0,
+            quiet: None,
+            declined: Vec::new(),
             set_aside: None,
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
@@ -448,15 +460,36 @@ impl PointerEngine {
     pub fn did_close(&mut self, uri: &str) {
         // They went there and wrote nothing after all.
         if let Some(position) = self.workspace.left_unwritten(uri) {
-            let target = JumpTarget { uri: uri.to_owned(), position, reason: None, preview: None, is_new: true };
-            self.cache.reject_action(&PredictionAction::Jump { target }, &[]);
-            self.quiet_about_missing_until = self.request_epoch + EDITS_UNTIL_FORGIVEN;
+            let target =
+                JumpTarget { uri: uri.to_owned(), position, reason: None, preview: None, is_new: true, cause: Cause::Missing };
+            self.cache.reject_action(&PredictionAction::Jump { target: target.clone() }, &[]);
+            self.decline(target);
         }
         self.workspace.close_document(uri);
     }
 
+    fn decline(&mut self, offered: JumpTarget) {
+        let missing = self.workspace.missing(&offered.uri, true, &self.history);
+        let about = missing.into_iter().map(|missing| missing.uri).collect();
+        self.quiet = Some(Quiet { until: self.request_epoch + EDITS_UNTIL_FORGIVEN, about });
+        self.declined.push(offered);
+    }
+
+    /// They went to write something that was missing, so now they do want to hear about the rest.
+    fn welcome_offers(&mut self) {
+        self.quiet = None;
+        for target in std::mem::take(&mut self.declined) {
+            self.cache.forgive(&PredictionAction::Jump { target }, &[]);
+        }
+    }
+
     pub fn did_move_cursor(&mut self, uri: &str, cursor: Position) {
         self.workspace.update_cursor(uri, cursor);
+    }
+
+    /// The user saved `uri` themselves.
+    pub fn did_save(&mut self, uri: &str) {
+        self.workspace.save_document(uri);
     }
 
     pub fn did_view(&mut self, uri: &str, start_line: usize, end_line: usize) {
@@ -468,7 +501,7 @@ impl PointerEngine {
     }
 
     pub fn did_update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>) {
-        self.workspace.update_diagnostics(uri, diagnostics);
+        self.workspace.update_diagnostics(uri, diagnostics, &self.history);
     }
 
     pub fn enable_prefetch(&self) -> bool {
@@ -482,11 +515,13 @@ impl PointerEngine {
             t.uri == uri && region.contains(&t.line) && self.request_epoch - t.after_edits <= EDITS_UNTIL_FORGIVEN
         };
         if !matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing) {
-            // One no means that they are busy with something else.
-            let is_quiet = self.request_epoch < self.quiet_about_missing_until;
+            let is_quiet = self.quiet.as_ref().is_some_and(|quiet| {
+                let mut missing = ctx.jump_candidates.iter().filter(|c| c.is_missing);
+                self.request_epoch < quiet.until && missing.all(|c| quiet.about.contains(&c.target.uri))
+            });
             ctx.jump_candidates.retain(|c| {
                 let action = PredictionAction::Jump { target: c.target.clone() };
-                !c.is_missing || !(is_quiet || self.cache.was_rejected(&action, &[]))
+                !(c.is_missing && is_quiet || self.cache.was_rejected(&action, &[]))
             });
         }
         ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
@@ -600,8 +635,11 @@ impl PointerEngine {
                 if let Some((Prediction { action: PredictionAction::Jump { target }, .. }, _)) =
                     self.cache.shown_as(prediction_id)
                 {
+                    let target = target.clone();
                     self.workspace.go_to(&target.uri, &self.history);
-                    self.quiet_about_missing_until = 0;
+                    if target.cause == Cause::Missing {
+                        self.welcome_offers();
+                    }
                 }
                 if let Some(taken) = self.taken.iter_mut().rev().find(|t| t.id == prediction_id) {
                     taken.is_accepted = true;
@@ -619,9 +657,9 @@ impl PointerEngine {
                 }
                 if let Some((Prediction { action: PredictionAction::Jump { target }, .. }, _)) =
                     self.cache.shown_as(prediction_id)
-                    && self.workspace.is_offer(target, &self.history)
+                    && target.cause == Cause::Missing
                 {
-                    self.quiet_about_missing_until = self.request_epoch + EDITS_UNTIL_FORGIVEN;
+                    self.decline(target.clone());
                 }
                 self.dismissed_at = asked_in.and_then(|uri| self.place(&uri));
                 self.cache.reject(prediction_id);
@@ -689,9 +727,12 @@ impl PointerEngine {
         prepared: PreparedPrediction,
         completion: BackendCompletion,
     ) -> bool {
-        let action = prepared.parse(&completion);
+        let mut action = prepared.parse(&completion);
         if matches!(action, PredictionAction::Keep) {
             return false;
+        }
+        if let PredictionAction::Edit { next_jump, .. } = &mut action {
+            next_jump.take_if(|target| self.cache.was_rejected(&PredictionAction::Jump { target: target.clone() }, &[]));
         }
         let id = self.alloc_id();
         let backend = completion.backend_name.clone();
@@ -706,8 +747,9 @@ impl PointerEngine {
             from_cache: true,
         };
         self.await_verdict(id, &prepared, completion, action, confidence, 0);
-        let PredictionContext { document, cursor, .. } = prepared.ctx;
-        self.cache.store_prefetched(&target, Made { prediction: pred, document, cursor });
+        let PredictionContext { document, cursor, to_write, .. } = prepared.ctx;
+        let written_for = to_write.map(|to_write| to_write.users).unwrap_or_default();
+        self.cache.store_prefetched(&target, Made { prediction: pred, document, cursor, written_for });
         true
     }
 
@@ -745,6 +787,7 @@ impl PointerEngine {
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
         if matches!(trigger, TriggerKind::AfterAccept)
             && let Some(target) = self.cache.take_pending_jump()
+            && let Some(target) = self.now_due(uri, cursor, target)
         {
             self.prefetch_hits += 1;
             let backend_name = self.backend.name().to_owned();
@@ -778,6 +821,8 @@ impl PointerEngine {
             }
             return None;
         }
+        let workspace = &self.workspace;
+        self.cache.drop_outdated(|uri, text| workspace.reads_like(uri, text));
         let document = self.workspace.document(uri);
 
         // 2. Zero-latency prefetched edit hit (after jumping to a predicted target).
@@ -807,11 +852,33 @@ impl PointerEngine {
     }
 
     /// Offer to go to what the user's last edits broke. Errors arrive after the reply to the last
-    /// key did, and this needs no second one.
+    /// key did, and this needs no second one. A jump on offer stays while there is a reason for it.
     fn point_at_breakage(&mut self, uri: &str, cursor: Position) -> Prediction {
         let ctx = self.build_context(uri, cursor, TriggerKind::Diagnostics);
-        let target = ctx.and_then(|ctx| idle_jump(&ctx));
+        let target = ctx.and_then(|ctx| idle_jump(&ctx)).or_else(|| match self.cache.shown_for(&self.text_of(uri))? {
+            PredictionAction::Jump { target } if self.is_due(uri, target) => Some(target.clone()),
+            _ => None,
+        });
         self.offer_jump(uri, target, false)
+    }
+
+    /// Whether what led to `target`, for someone in `uri`, is still the case.
+    fn is_due(&self, uri: &str, target: &JumpTarget) -> bool {
+        !self.cache.was_rejected(&PredictionAction::Jump { target: target.clone() }, &[])
+            && match target.cause {
+                Cause::Error => self.workspace.has_error_at(&target.uri, target.position.line, &self.history),
+                Cause::Missing => self.workspace.is_missing(&target.uri, uri, &self.history),
+                Cause::Other => true,
+            }
+    }
+
+    /// `target` was the place to go to next when a suggestion was made. That has been accepted since,
+    /// and more may have changed.
+    fn now_due(&self, uri: &str, cursor: Position, target: JumpTarget) -> Option<JumpTarget> {
+        if self.is_due(uri, &target) {
+            return Some(target);
+        }
+        idle_jump(&self.build_context(uri, cursor, TriggerKind::AfterAccept)?)
     }
 
     /// Put a jump on screen, or nothing without a `target`.
@@ -989,6 +1056,7 @@ impl PointerEngine {
             prediction: prediction.clone(),
             document: Arc::clone(&prepared.ctx.document),
             cursor: prepared.ctx.cursor,
+            written_for: prepared.ctx.to_write.as_ref().map(|to_write| to_write.users.clone()).unwrap_or_default(),
         });
 
         self.await_verdict(id, &prepared, completion, action, confidence, latency_ms);
@@ -1622,6 +1690,151 @@ mod tests {
         engine.record_feedback(&asked.id, FeedbackOutcome::Rejected);
         assert_eq!(jump(&engine.predict("main.go", Position::new(10, 27), TriggerKind::Diagnostics).unwrap()), None);
         assert!(jump(&ask(&mut engine, TriggerKind::Missing)).is_some());
+    }
+
+    fn error(line: usize, message: &str) -> Diagnostic {
+        let range = crate::types::Range::empty_at(Position::new(line, 1));
+        Diagnostic { range, severity: crate::types::DiagnosticSeverity::Error, message: message.into(), code: None }
+    }
+
+    /// Go where `offered` leads, and write `text` there.
+    fn write_there(engine: &mut PointerEngine, offered: &Prediction, text: &str) -> Position {
+        let (uri, is_new) = jump(offered).map(|(uri, is_new)| (uri.to_owned(), is_new)).unwrap();
+        engine.record_feedback(&offered.id, FeedbackOutcome::Accepted);
+        if is_new {
+            engine.did_open(uri.clone(), "go".into(), "", 1);
+        }
+        engine.did_change(&uri, text, 2);
+        let last = text.lines().count() - 1;
+        Position::new(last, text.lines().last().unwrap().chars().count())
+    }
+
+    #[test]
+    fn errors_of_the_language_server_do_not_get_in_the_way_of_what_is_missing() {
+        let (mut engine, end) = top_down("<|marker_1|><|marker_1|>");
+        let absent = |line, name: &str| {
+            error(line, &format!("could not import todo/{name} (no required module provides package \"todo/{name}\")"))
+        };
+        engine.did_update_diagnostics("main.go", vec![absent(3, "api"), absent(4, "config"), absent(5, "store")]);
+        let offered = engine.predict("main.go", end, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(jump(&offered), Some(("config/config.go", true)));
+        let at = write_there(&mut engine, &offered, "package config\n\nfunc Load() Config {}");
+        // The errors are those from before.
+        let offered = engine.predict("config/config.go", at, TriggerKind::AfterAccept).unwrap();
+        assert_eq!(jump(&offered), Some(("store/store.go", true)));
+        let at = write_there(&mut engine, &offered, "package store\n\nfunc Open(path string) *Store {}");
+        engine.did_update_diagnostics("main.go", vec![absent(3, "api")]);
+        let offered = engine.predict("store/store.go", at, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(jump(&offered), Some(("api/api.go", true)));
+        let at = write_there(&mut engine, &offered, "package api\n\nfunc Serve(s *store.Store) func() {}");
+        let done = engine.predict("api/api.go", at, TriggerKind::AfterAccept).unwrap();
+        assert_eq!(done.action, PredictionAction::Keep, "the import of api is fine now");
+        // Something else is wrong with it, or a library isn't there.
+        let library = "could not import modernc.org/sqlite (no required module provides package \"modernc.org/sqlite\")";
+        engine.did_update_diagnostics("store/store.go", vec![error(0, library)]);
+        assert!(!engine.predict("api/api.go", at, TriggerKind::Diagnostics).is_ok_and(|p| jump(&p).is_some()));
+    }
+
+    #[test]
+    fn a_no_to_writing_something_holds_until_more_is_missing() {
+        let (mut engine, _) = top_down("never asked");
+        let early = "package main\n\nimport (\n\t\"todo/config\"\n)\n\nfunc main() {\n\tcfg := config.Load()\n}\n";
+        engine.did_change("main.go", early, 3);
+        let ask = |engine: &mut PointerEngine, line, column| {
+            engine.predict("main.go", Position::new(line, column), TriggerKind::Diagnostics).unwrap()
+        };
+        let offered = ask(&mut engine, 7, 21);
+        assert_eq!(jump(&offered), Some(("config/config.go", true)));
+        engine.record_feedback(&offered.id, FeedbackOutcome::Rejected);
+        engine.did_change("main.go", &early.replace("Load()\n", "Load()\n\tuse(cfg)\n"), 4);
+        assert_eq!(jump(&ask(&mut engine, 8, 9)).map(|(uri, _)| uri), None);
+        // Their code needs two more files now. One is on offer, and going there brings back the first.
+        engine.did_change("main.go", MAIN_GO, 5);
+        let offered = ask(&mut engine, 11, 15);
+        assert_eq!(jump(&offered), Some(("store/store.go", true)));
+        write_there(&mut engine, &offered, "package store\n\nfunc Open(path string) *Store {}");
+        assert_eq!(jump(&ask(&mut engine, 11, 15)), Some(("config/config.go", true)));
+    }
+
+    #[test]
+    fn a_draft_for_code_that_has_changed_since_is_not_used() {
+        let (mut engine, end) = top_down("<|marker_1|>\npackage config\n<|marker_2|>");
+        let offered = engine.predict("main.go", end, TriggerKind::Diagnostics).unwrap();
+        let (target, prepared) = engine.prepare_prefetch().unwrap();
+        let (completion, _) = prepared.execute().unwrap();
+        assert!(engine.finalize_prefetch(target, prepared, completion));
+        // Tidying up makes no difference to it.
+        engine.did_change("main.go", &MAIN_GO.replace("\n}", "\n\n}"), 3);
+        engine.record_feedback(&offered.id, FeedbackOutcome::Accepted);
+        engine.did_open("config/config.go".into(), "go".into(), "", 1);
+        let mut other = engine.cache.clone();
+        let start = Position::new(0, 0);
+        assert!(engine.try_fast_predict("config/config.go", start, TriggerKind::Automatic).is_some());
+        std::mem::swap(&mut engine.cache, &mut other);
+        engine.did_change("main.go", &MAIN_GO.replace("cfg.Path", "cfg.Driver"), 4);
+        assert_eq!(engine.try_fast_predict("config/config.go", start, TriggerKind::Automatic), None);
+    }
+
+    #[test]
+    fn saving_a_file_says_that_the_user_is_done_there() {
+        let (mut engine, _) = top_down("never asked");
+        let inside = Position::new(11, 12);
+        let ask = |engine: &mut PointerEngine| engine.predict("main.go", inside, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(jump(&ask(&mut engine)), None, "they are in the middle of a line");
+        engine.did_save("main.go");
+        assert_eq!(jump(&ask(&mut engine)), Some(("config/config.go", true)));
+        engine.did_change("main.go", &MAIN_GO.replace("Serve(s)", "Serve(st)"), 3);
+        assert_eq!(jump(&ask(&mut engine)), None);
+        // A formatter may add a last line, and the cursor ends up on it.
+        let last = engine.predict("main.go", Position::new(13, 0), TriggerKind::Diagnostics).unwrap();
+        assert_eq!(jump(&last), Some(("config/config.go", true)));
+    }
+
+    #[test]
+    fn an_error_about_half_a_line_is_over_once_the_line_is_done() {
+        let filler = "\n// filler".repeat(60);
+        let (mut engine, _) = top_down("<|marker_1|><|marker_1|>");
+        engine.did_change("main.go", "package main\n\nimport (\n\t\"todo/config\"", 3);
+        engine.did_update_diagnostics("main.go", vec![error(3, "expected ')', found 'EOF'")]);
+        let done = format!("package main\n\nimport (\n\t\"todo/config\"\n)\n{filler}\n\nfunc main() {{\n\tcfg := config.Load()\n}}");
+        engine.did_change("main.go", &done, 4);
+        let end = Position::new(done.lines().count() - 1, 1);
+        let offered = engine.predict("main.go", end, TriggerKind::Automatic).unwrap();
+        assert_eq!(jump(&offered).map(|(uri, _)| uri), Some("config/config.go"));
+    }
+
+    #[test]
+    fn a_jump_to_an_error_ends_with_the_error() {
+        let text = "fn compute(items: u8) {}\nfn a() {}\n";
+        let mut engine = engine("never asked", text);
+        engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n    let f = 1;\n}\n", 1);
+        engine.did_change("a.rs", &text.replace("items: u8", "items: u8, more: u8"), 2);
+        let ask = |engine: &mut PointerEngine| engine.predict("a.rs", Position::new(0, 34), TriggerKind::Diagnostics).unwrap();
+        engine.did_update_diagnostics("b.rs", vec![error(1, "`compute` takes 2 arguments")]);
+        let first = ask(&mut engine);
+        assert_eq!(jump(&first), Some(("b.rs", false)));
+        engine.did_update_diagnostics("b.rs", Vec::new());
+        assert_eq!(jump(&ask(&mut engine)), None);
+        engine.did_update_diagnostics("b.rs", vec![error(1, "`compute` takes 2 arguments")]);
+        let again = ask(&mut engine);
+        assert_eq!(jump(&again), Some(("b.rs", false)));
+        engine.record_feedback(&again.id, FeedbackOutcome::Rejected);
+        engine.did_change("a.rs", &text.replace("items: u8", "items: u8, most: u8"), 3);
+        assert_eq!(jump(&ask(&mut engine)), None, "they said no to that place");
+    }
+
+    #[test]
+    fn a_word_in_a_text_of_several_lines_is_no_use_of_a_name() {
+        let filler = "\nfunc filler() {}".repeat(60);
+        let table = "const table = `\nCREATE TABLE todos (\n\tdone BOOLEAN NOT NULL\n)`\n";
+        let code = |name: &str| format!("package store\n\n{table}{filler}\n\nfunc isOpen() bool {{\n\t{name} := true\n\treturn {name}\n}}\n");
+        let mut engine = engine("never asked", "");
+        engine.did_open("store.go".into(), "go".into(), &code("done"), 1);
+        engine.did_open("other.go".into(), "go".into(), &format!("package store\n\n{}", table.replace("table", "second")), 1);
+        engine.did_change("store.go", &code("finished"), 2);
+        let line = code("finished").lines().count() - 2;
+        let ctx = engine.build_context("store.go", Position::new(line, 16), TriggerKind::AfterAccept).unwrap();
+        assert_eq!(ctx.jump_candidates, []);
     }
 
     #[test]

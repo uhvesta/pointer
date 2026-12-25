@@ -46,6 +46,12 @@ pub(crate) fn is_script(extension: &str) -> bool {
     ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "vue", "svelte"].contains(&extension)
 }
 
+/// All `lines` of the file `uri` with what is in strings and comments blanked out.
+pub fn lines_of_code(lines: &[String], uri: &str) -> Vec<String> {
+    let mut open = None;
+    lines.iter().map(|line| code_only(line, uri, &mut open)).collect()
+}
+
 /// `line` with what is in its strings and comments blanked out, so that columns stay the same.
 /// `open` says whether the line starts within one that began above it, and is kept current.
 pub fn code_only(line: &str, uri: &str, open: &mut OpenText) -> String {

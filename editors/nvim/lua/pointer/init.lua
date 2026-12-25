@@ -205,7 +205,8 @@ function M.trigger(kind)
     end
     outdated = false
     if pred.action.kind == "keep" then
-      if kind == "diagnostics" then return end
+      -- An edit stays, but nothing is left of the reason for a jump.
+      if kind == "diagnostics" and not (active_prediction and active_prediction.action.kind == "jump") then return end
       active_prediction = nil
       ui.clear(bufnr)
       return answer(kind, kind == "missing" and "Everything that your open files use is there." or "No suggestion here.")
@@ -676,6 +677,7 @@ function M.setup(opts)
     callback = function(ev)
       if not is_tracked(ev.buf) then return end
       rpc.notify("pointer/didSave", { uri = buf_uri(ev.buf) })
+      errors_changed()
     end,
   })
 

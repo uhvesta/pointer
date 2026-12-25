@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -19,13 +19,13 @@ use serde::{Deserialize, Serialize};
 use crate::breakage::{Breakage, find_breakages};
 use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
 use crate::manifest::{Manifest, covers, is_manifest};
-use crate::missing::{Missing, Project, find_missing};
+use crate::missing::{Missing, Project, find_missing, places_of, unknown_name};
 use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
-use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
+use crate::types::{Cause, Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
 use crate::repeats::Repeat;
-use crate::words::{code_only, is_everyday, is_import_line, names_in_code};
+use crate::words::{is_everyday, is_import_line, lines_of_code, names_in_code};
 use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
 /// Snapshot of an open document tracked by Pointer.
@@ -41,6 +41,12 @@ pub struct DocumentState {
     pub opened: Arc<Vec<String>>,
     /// Monotonic counter incremented on every open/edit/focus for recency ranking.
     pub last_touched: u64,
+    /// When the diagnostics came, as `EditHistory::now` has it.
+    diagnosed_at: u64,
+    /// The user saved it and has changed nothing since.
+    is_saved: bool,
+    /// The lines without what is in strings and comments, once someone asked for them.
+    code: OnceLock<Vec<String>>,
 }
 
 impl DocumentState {
@@ -55,7 +61,15 @@ impl DocumentState {
             cursor: Position::default(),
             diagnostics: Vec::new(),
             last_touched: touched,
+            diagnosed_at: 0,
+            is_saved: false,
+            code: OnceLock::new(),
         }
+    }
+
+    /// The lines without what is in strings and comments.
+    fn code(&self) -> &[String] {
+        self.code.get_or_init(|| lines_of_code(&self.lines, &self.uri))
     }
 
     pub fn text(&self) -> String {
@@ -162,6 +176,8 @@ pub struct PredictionContext {
     pub document: Arc<Vec<String>>,
     pub cursor: Position,
     pub trigger: TriggerKind,
+    /// The user saved the file and has changed nothing since.
+    pub is_saved: bool,
     /// The latest edit, when it was in this file.
     pub last_edit: Option<LastEdit>,
     /// Stable cross-file snippets, deterministically sorted by `(uri, start_line)` for KV-cache hits.
@@ -389,6 +405,8 @@ impl WorkspaceContext {
             history.record_edit(uri, &doc.lines, &new_lines);
             move_diagnostics(&mut doc.diagnostics, &doc.lines, &new_lines);
             doc.lines = Arc::new(new_lines);
+            doc.code = OnceLock::new();
+            doc.is_saved = false;
             doc.version = version;
             doc.last_touched = self.touch_clock;
         } else {
@@ -401,6 +419,9 @@ impl WorkspaceContext {
                 diagnostics: Vec::new(),
                 opened: Arc::default(),
                 last_touched: self.touch_clock,
+                diagnosed_at: 0,
+                is_saved: false,
+                code: OnceLock::new(),
             };
             self.documents.insert(uri.to_owned(), state);
         }
@@ -510,10 +531,25 @@ impl WorkspaceContext {
         open.or_else(|| self.index.file(uri).map(|file| file.lines.as_slice()))
     }
 
-    pub fn update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>) {
+    pub fn update_diagnostics(&mut self, uri: &str, diagnostics: Vec<Diagnostic>, history: &EditHistory) {
         if let Some(doc) = self.documents.get_mut(uri) {
             doc.diagnostics = diagnostics;
+            doc.diagnosed_at = history.now();
         }
+    }
+
+    /// The user saved `uri` themselves, so for now they are done with it.
+    pub fn save_document(&mut self, uri: &str) {
+        if let Some(doc) = self.documents.get_mut(uri) {
+            doc.is_saved = true;
+        }
+    }
+
+    /// Whether the editor shows an error on that line which is still to be dealt with there.
+    pub(crate) fn has_error_at(&self, uri: &str, line: usize, history: &EditHistory) -> bool {
+        self.documents.get(uri).is_some_and(|doc| {
+            doc.diagnostics.iter().any(|d| d.range.start.line == line && !is_settled(d, doc, history))
+        })
     }
 
     pub fn document(&self, uri: &str) -> Option<&DocumentState> {
@@ -523,7 +559,9 @@ impl WorkspaceContext {
     /// Put other text into an open document, and return what was there. For a look at what a
     /// suggestion would lead to; put the old text back afterwards.
     pub(crate) fn swap_lines(&mut self, uri: &str, lines: Arc<Vec<String>>) -> Option<Arc<Vec<String>>> {
-        Some(std::mem::replace(&mut self.documents.get_mut(uri)?.lines, lines))
+        let doc = self.documents.get_mut(uri)?;
+        doc.code = OnceLock::new();
+        Some(std::mem::replace(&mut doc.lines, lines))
     }
 
     pub fn document_count(&self) -> usize {
@@ -561,6 +599,9 @@ impl WorkspaceContext {
                 cursor,
                 diagnostics: Vec::new(),
                 last_touched: self.touch_clock,
+                diagnosed_at: 0,
+                is_saved: false,
+                code: OnceLock::new(),
             };
             &owned_doc
         };
@@ -641,6 +682,7 @@ impl WorkspaceContext {
             &local_symbols,
             &imports,
             config,
+            history,
         );
 
         for candidate in self.repeats(doc, history, config.history_hunks) {
@@ -677,8 +719,7 @@ impl WorkspaceContext {
         // An error about something that is missing goes away when that is written.
         jump_candidates.retain(|c| {
             let at = |(uri, line): &(DocumentUri, usize)| *uri == c.target.uri && *line == c.target.position.line;
-            let is_error = c.target.reason.as_ref().is_some_and(|reason| reason.contains("diagnostic"));
-            !is_error || !missing.iter().any(|m| m.uses.iter().any(at))
+            c.target.cause != Cause::Error || !missing.iter().any(|m| m.uses.iter().any(at))
         });
         if to_write.as_ref().is_some_and(|w| w.is_here) || is_at_rest(doc, clamped_cursor, trigger) {
             // After what the last edit broke, which the user knows less about.
@@ -697,7 +738,7 @@ impl WorkspaceContext {
 
         let mut diagnostics = Vec::new();
         // There is room for a few only, so take those closest to the cursor.
-        let mut in_this_file: Vec<&Diagnostic> = doc.diagnostics.iter().collect();
+        let mut in_this_file: Vec<&Diagnostic> = doc.diagnostics.iter().filter(|d| !is_settled(d, doc, history)).collect();
         in_this_file.sort_by_key(|d| {
             (d.severity != DiagnosticSeverity::Error, d.range.start.line.abs_diff(clamped_cursor.line))
         });
@@ -709,7 +750,7 @@ impl WorkspaceContext {
         for other_uri in other_uris {
             if let Some(other) = self.documents.get(other_uri) {
                 for d in &other.diagnostics {
-                    if d.severity == DiagnosticSeverity::Error {
+                    if d.severity == DiagnosticSeverity::Error && !is_settled(d, other, history) {
                         diagnostics.push((other.uri.clone(), d.clone()));
                     }
                 }
@@ -727,6 +768,7 @@ impl WorkspaceContext {
             document: Arc::clone(&doc.lines),
             cursor: clamped_cursor,
             trigger,
+            is_saved: doc.is_saved,
             last_edit: history.recent_hunks(1).last().filter(|h| h.uri == doc.uri).map(|h| LastEdit {
                 start_line: h.start_line,
                 old_lines: h.old_lines.clone(),
@@ -787,10 +829,15 @@ impl WorkspaceContext {
         found
     }
 
-    /// Whether `target` leads to something that is yet to be written, rather than to an error there.
-    pub(crate) fn is_offer(&self, target: &JumpTarget, history: &EditHistory) -> bool {
-        let missing = self.missing(&target.uri, true, history);
-        missing.iter().any(|m| m.uri == target.uri && offer(m).target.reason == target.reason)
+    /// Whether something is still to be written in `uri`, for someone in `from`.
+    pub(crate) fn is_missing(&self, uri: &str, from: &str, history: &EditHistory) -> bool {
+        self.missing(from, true, history).iter().any(|m| m.uri == uri)
+    }
+
+    /// Whether the file `uri` still says the same as `text`, which `to_write` took from it.
+    pub(crate) fn reads_like(&self, uri: &str, text: &str) -> bool {
+        let words = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        self.lines_of(uri).is_some_and(|lines| words(&start_of(lines)) == words(text))
     }
 
     /// The user follows a jump to `uri`.
@@ -825,13 +872,12 @@ impl WorkspaceContext {
 
     /// What `missing` says to write in `doc`, with the code that uses it.
     fn to_write(&self, doc: &DocumentState, cursor: Position, missing: &Missing) -> ToWrite {
-        const MOST_LINES: usize = 220;
         const MOST_CHARS: usize = 12_000;
         const MOST_BESIDE: usize = 4;
         let mut budget = MOST_CHARS;
         let mut take = |uri: &str| {
             let lines = self.lines_of(uri)?;
-            let text = lines[..lines.len().min(MOST_LINES)].join("\n");
+            let text = start_of(lines);
             budget = budget.checked_sub(text.len())?;
             Some((uri.to_owned(), text))
         };
@@ -898,6 +944,7 @@ impl WorkspaceContext {
                         reason: Some("the same code as you have just changed".to_owned()),
                         preview: Some(line.trim().to_owned()),
                         is_new: false,
+                        cause: Cause::Other,
                     },
                     score: 150,
                     broken_by_edit: is_due,
@@ -1073,6 +1120,7 @@ impl WorkspaceContext {
         local_symbols: &BTreeSet<String>,
         imports: &BTreeSet<String>,
         config: &ContextConfig,
+        history: &EditHistory,
     ) -> (Vec<ContextSnippet>, Vec<JumpCandidate>) {
         let mut raw_snippets: Vec<ContextSnippet> = Vec::new();
         let mut candidates: Vec<JumpCandidate> = Vec::new();
@@ -1091,7 +1139,7 @@ impl WorkspaceContext {
         };
 
         // 1. Same-file jump candidates outside the editable window.
-        for diag in &active.diagnostics {
+        for diag in active.diagnostics.iter().filter(|d| can_be_mended(d) && !is_settled(d, active, history)) {
             if diag.range.start.line < editable_start || diag.range.start.line >= editable_end {
                 let preview = active.lines.get(diag.range.start.line).cloned();
                 let score = if diag.severity == DiagnosticSeverity::Error { 120 } else { 60 };
@@ -1102,6 +1150,7 @@ impl WorkspaceContext {
                         reason: Some(format!("diagnostic: {}", diag.message)),
                         preview,
                         is_new: false,
+                        cause: Cause::Error,
                     },
                     score,
                     broken_by_edit: is_broken_by_edit(&active.uri, diag, active.lines.get(diag.range.start.line)),
@@ -1116,11 +1165,11 @@ impl WorkspaceContext {
             for sym in &enclosing_symbols {
                 same_file_query.insert(sym.clone());
             }
-            for (idx, line) in active.lines.iter().enumerate() {
+            for (idx, (line, code)) in active.lines.iter().zip(active.code()).enumerate() {
                 if idx >= editable_start && idx < editable_end {
                     continue;
                 }
-                if let Some(sym) = first_matching_symbol(&code_only(line, &active.uri, &mut None), &same_file_query) {
+                if let Some(sym) = first_matching_symbol(code, &same_file_query) {
                     let is_direct = broken.affected.contains(&sym);
                     let dist = idx.abs_diff(cursor.line);
                     let proximity_bonus = 40u32.saturating_sub((dist / 10) as u32);
@@ -1136,6 +1185,7 @@ impl WorkspaceContext {
                             }),
                             preview: Some(line.trim().to_owned()),
                             is_new: false,
+                            cause: Cause::Other,
                         },
                         score: base + proximity_bonus,
                         broken_by_edit: broken.is_at(&sym, &active.uri, &active.lines, idx),
@@ -1178,7 +1228,7 @@ impl WorkspaceContext {
             let import_boost = if uri_matches_imports(other_uri, imports) { 35 } else { 0 };
             let recency_boost = if other.last_touched + 10 >= self.touch_clock { 15 } else { 0 };
 
-            for diag in &other.diagnostics {
+            for diag in other.diagnostics.iter().filter(|d| can_be_mended(d) && !is_settled(d, other, history)) {
                 let sev_score = match diag.severity {
                     DiagnosticSeverity::Error => 140,
                     DiagnosticSeverity::Warning => 75,
@@ -1193,6 +1243,7 @@ impl WorkspaceContext {
                         reason: Some(format!("{}: {}", severity_label(diag.severity), diag.message)),
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
                         is_new: false,
+                        cause: Cause::Error,
                     },
                     score,
                     broken_by_edit: is_broken_by_edit(other_uri, diag, other.lines.get(line)),
@@ -1209,14 +1260,15 @@ impl WorkspaceContext {
             }
 
             let mut matched_lines: BTreeMap<usize, (String, u32)> = BTreeMap::new();
-            for (idx, line) in other.lines.iter().enumerate() {
+            for (idx, (line, code)) in other.lines.iter().zip(other.code()).enumerate() {
                 if let Some(sym) = first_matching_symbol(line, &wanted) {
                     let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
                     let score = 95 + import_boost + recency_boost + removed_boost;
                     matched_lines.entry(idx).or_insert((format!("uses changed symbol `{sym}`"), score));
-                    if !broken.is_reason_to_go(&sym, line, other_uri) {
+                    // Text in a string may be good to know about, but it is no use of the name.
+                    let Some(sym) = first_matching_symbol(code, &wanted).filter(|sym| broken.is_reason_to_go(sym)) else {
                         continue;
-                    }
+                    };
                     candidates.push(JumpCandidate {
                         target: JumpTarget {
                             uri: other.uri.clone(),
@@ -1224,6 +1276,7 @@ impl WorkspaceContext {
                             reason: Some(format!("cross-file reference to `{sym}`")),
                             preview: Some(line.trim().to_owned()),
                             is_new: false,
+                            cause: Cause::Other,
                         },
                         score,
                         broken_by_edit: broken.is_at(&sym, &other.uri, &other.lines, idx),
@@ -1270,12 +1323,13 @@ impl WorkspaceContext {
                 let base_score = if is_direct { 85 } else { 80 };
                 let score = base_score + import_boost + removed_boost;
                 let line_text = indexed.lines.get(hit.line).map(|l| l.as_str()).unwrap_or("");
+                let is_used = || indexed.code().get(hit.line).is_some_and(|code| places_of(code, &sym).next().is_some());
                 let reason = if is_direct {
                     format!("workspace file references edited symbol `{sym}`")
                 } else {
                     format!("workspace file references enclosing declaration `{sym}`")
                 };
-                if enclosing_symbols.contains(&sym) || broken.is_reason_to_go(&sym, line_text, &hit.uri) {
+                if (enclosing_symbols.contains(&sym) || broken.is_reason_to_go(&sym)) && is_used() {
                     candidates.push(JumpCandidate {
                         target: JumpTarget {
                             uri: hit.uri.clone(),
@@ -1283,6 +1337,7 @@ impl WorkspaceContext {
                             reason: Some(reason),
                             preview: Some(line_text.trim().to_owned()),
                             is_new: false,
+                            cause: Cause::Other,
                         },
                         score,
                         broken_by_edit: broken.is_at(&sym, &hit.uri, &indexed.lines, hit.line),
@@ -1382,19 +1437,65 @@ fn extension_of(uri: &str) -> String {
     uri.rsplit('.').next().unwrap_or_default().to_owned()
 }
 
+/// Whether `error` can go away with an edit where it is. A library that isn't there has to be installed.
+fn can_be_mended(error: &Diagnostic) -> bool {
+    let message = error.message.as_str();
+    let is_absent = ["no required module provides package", "missing go.sum entry", "could not be resolved"].iter().any(|text| message.contains(text));
+    let is_library = || message.split(['"', '\'']).nth(1).is_some_and(|name| !name.starts_with(['.', '/']));
+    !(is_absent || message.contains("Cannot find module") && is_library())
+}
+
+/// Whether edits made since the editor found `error` in `doc` have probably dealt with it. It takes
+/// the language server a moment to notice.
+fn is_settled(error: &Diagnostic, doc: &DocumentState, history: &EditHistory) -> bool {
+    let edits: Vec<&EditHunk> = history.since(doc.diagnosed_at).collect();
+    if edits.is_empty() {
+        return false;
+    }
+    // Half a line is no valid code. It was finished since.
+    let says = |text: &str| error.message.contains(text);
+    let is_syntax = error.message.starts_with("expected ") || ["found 'EOF'", "' expected", "syntax error", "nexpected token", "was never closed"].into_iter().any(says);
+    if is_syntax && !says("argument") && edits.iter().any(|edit| edit.uri == doc.uri) {
+        return true;
+    }
+    let name = unknown_name(error);
+    let import = doc.lines.get(error.range.start.line).filter(|line| is_import_line(line));
+    edits.iter().any(|edit| {
+        let declares = |lines: &[String]| name.as_ref().is_some_and(|name| lines.iter().any(|line| is_declared_by(line, name)));
+        let is_module = |line: &String| {
+            let (folder, _) = edit.uri.rsplit_once('/').unwrap_or_default();
+            let names = [module_name(&edit.uri), folder.rsplit('/').next().unwrap_or_default().to_owned()];
+            edit.uri != doc.uri && names.iter().any(|name| !name.is_empty() && places_of(line, name).next().is_some())
+        };
+        declares(&edit.new_lines) && !declares(&edit.old_lines) || import.is_some_and(is_module)
+    })
+}
+
+/// Whether `line` declares `name`, which may be a field.
+fn is_declared_by(line: &str, name: &str) -> bool {
+    let is_first = || {
+        let line = ["pub ", "public ", "readonly ", "private "].iter().fold(line.trim(), |line, word| line.strip_prefix(word).unwrap_or(line));
+        line.strip_prefix(name).is_some_and(|rest| rest.starts_with([' ', ':', '?']))
+    };
+    declared_name(line).as_deref() == Some(name) || is_first()
+}
+
 /// Whether the user has finished a line, so that it is fine to point out what else is to do. With the
-/// cursor on an empty line, Tab indents.
+/// cursor on an empty line, Tab indents, unless that is the last one, after all of the code.
 fn is_at_rest(doc: &DocumentState, cursor: Position, trigger: TriggerKind) -> bool {
     if matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing | TriggerKind::AfterAccept) {
         return true;
     }
     let Some(line) = doc.lines.get(cursor.line) else { return false };
     let is_line_end = cursor.column == line.chars().count();
-    let is_finished = line.ends_with([')', '}', ']', ';', '"', '\'', '`', '>']) || line.ends_with(char::is_alphanumeric);
-    let mut in_text = None;
+    let is_finished = line.ends_with([')', '}', ']', ';', ',', '"', '\'', '`', '>']) || line.ends_with(char::is_alphanumeric);
+    let is_after_all = || {
+        let mut above = doc.lines[..cursor.line].iter().rev();
+        cursor.line + 1 == doc.lines.len() && line.is_empty() && above.next().is_some_and(|above| above.starts_with(['}', ')', ']']))
+    };
     let mut open = 0;
-    is_line_end && is_finished && {
-        for c in doc.lines.iter().flat_map(|line| code_only(line, &doc.uri, &mut in_text).chars().collect::<Vec<_>>()) {
+    (doc.is_saved || is_line_end && is_finished || is_after_all()) && {
+        for c in doc.code().iter().flat_map(|line| line.chars()) {
             open += match c {
                 '(' | '[' | '{' => 1,
                 ')' | ']' | '}' => -1,
@@ -1403,6 +1504,12 @@ fn is_at_rest(doc: &DocumentState, cursor: Position, trigger: TriggerKind) -> bo
         }
         open == 0
     }
+}
+
+/// As much of a file as goes into the instructions for a draft.
+fn start_of(lines: &[String]) -> String {
+    const MOST_LINES: usize = 220;
+    lines[..lines.len().min(MOST_LINES)].join("\n")
 }
 
 /// A jump to where `missing` belongs.
@@ -1422,6 +1529,7 @@ fn offer(missing: &Missing) -> JumpCandidate {
             reason: Some(format!("write {names} for {user}")),
             preview: None,
             is_new: missing.is_new,
+            cause: Cause::Missing,
         },
         score: 100,
         broken_by_edit: false,
@@ -1567,11 +1675,10 @@ impl Broken {
         self.written.iter().find(is_there).map(|(_, _, changed)| changed)
     }
 
-    /// Whether `line` in file `uri` may need a change because of what became of `symbol`. That a
-    /// name was used in an edit is none.
-    fn is_reason_to_go(&self, symbol: &str, line: &str, uri: &str) -> bool {
-        let is_affected = self.affected.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol);
-        is_affected && code_only(line, uri, &mut None).contains(symbol)
+    /// Whether a line with `symbol` may need a change because of what became of that. That a name
+    /// was used in an edit is no reason.
+    fn is_reason_to_go(&self, symbol: &str) -> bool {
+        self.affected.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol)
     }
 
     fn is_at(&self, symbol: &str, uri: &str, lines: &[String], line: usize) -> bool {
@@ -2020,6 +2127,7 @@ mod tests {
                 message: "missing field `aria_label` in initializer of `ButtonProps`".into(),
                 code: Some("E0063".into()),
             }],
+            &history,
         );
 
         let ctx = ws

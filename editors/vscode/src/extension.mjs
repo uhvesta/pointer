@@ -60,6 +60,8 @@ export function createPointerExtension(vscode) {
 
   /** The files that Tab has created and that are still open, with the folders that it made for them. */
   const created = new Map();
+  /** Whether the user themselves had a document saved, not the editor. */
+  const savedByHand = new WeakMap();
   /** What is on screen: `{ pred, document, version, edits, cursorLine }`. */
   let shown = null;
   /** The follow-up request made after accepting, shared with VS Code's own request. */
@@ -264,7 +266,7 @@ export function createPointerExtension(vscode) {
     const editor = vscode.window.activeTextEditor;
     if (isSameJump(pred, document) && editor?.document === document) {
       // Taking it down for a moment would let a Tab through to the text.
-      client.notify("pointer/feedback", { id: shown.pred.id, outcome: "ignored" });
+      if (shown.pred.id !== pred.id) client.notify("pointer/feedback", { id: shown.pred.id, outcome: "ignored" });
       shown.pred = pred;
       drawJump(editor, pred.action.target);
       return [];
@@ -348,7 +350,11 @@ export function createPointerExtension(vscode) {
       return null;
     }
     const { action } = pred ?? {};
-    if (trigger === "diagnostics" && (shown?.pred.action.kind ?? action?.kind) !== action?.kind) return null;
+    if (trigger === "diagnostics" && shown && (shown.pred.action.kind !== "jump" || action?.kind !== "jump")) {
+      // With no other place to go to, the reason to go to this one is gone.
+      if (shown.pred.action.kind === "jump" && action) clearShown({ outcome: "ignored" });
+      return null;
+    }
     if (mayMove && action?.kind === "edit" && action.uri === keyOf(document.uri)) {
       // New text is best read where it goes, and that takes the cursor being there.
       const [first] = toEditorEdits(document, action.edits);
@@ -885,8 +891,15 @@ export function createPointerExtension(vscode) {
           version: document.version,
         });
       }),
+      vscode.workspace.onWillSaveTextDocument(({ document, reason }) => {
+        savedByHand.set(document, reason === 1 /* Manual */);
+      }),
       vscode.workspace.onDidSaveTextDocument((document) => {
-        if (isTracked(document)) client.notify("pointer/didSave", { uri: keyOf(document.uri) });
+        if (!isTracked(document)) return;
+        const byHand = savedByHand.get(document) ?? true;
+        client.notify("pointer/didSave", { uri: keyOf(document.uri), by_hand: byHand });
+        // Tidying the code on the way takes what was on offer off the screen.
+        if (byHand) errorsChanged();
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("pointer")) return;

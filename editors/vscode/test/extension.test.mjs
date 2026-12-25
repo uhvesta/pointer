@@ -190,6 +190,30 @@ test("errors that arrive after the last key show where to go next", async () => 
   assert.deepEqual((await messages("pointer/predict")).map((p) => p.trigger), ["automatic", "diagnostics"]);
 });
 
+test("a jump goes when its error does", async () => {
+  const jump = { kind: "jump", target: { uri: "b.rs", position: at(3, 0), reason: "error: missing field" } };
+  const { host } = await start({ files: { "a.rs": "a\n", "b.rs": "A {}\n" }, actions: [jump, { kind: "keep" }] });
+  await host.open("a.rs");
+  await host.type(" ");
+  assert.equal(host.editor().labels().length, 1);
+  host.setDiagnostics("b.rs", []);
+  await waitFor(() => host.editor().labels().length === 0);
+  assert.equal(await host.tab(), "typed a tab");
+});
+
+test("saving by hand brings back what tidying the code took off the screen", async () => {
+  const jump = { kind: "jump", target: { uri: "b.go", position: at(0, 0), reason: "write `Load` for a.go", is_new: true } };
+  const { host, messages } = await start({ files: { "a.go": "a\n" }, actions: [jump, jump] });
+  await host.open("a.go");
+  await host.type(" ");
+  host.save("tidy\n", 2 /* AfterDelay */);
+  assert.deepEqual(host.editor().labels(), []);
+  host.save("tidier\n");
+  await waitFor(() => host.editor().labels().length > 0);
+  assert.deepEqual((await messages("pointer/didSave")).map((p) => p.by_hand), [false, true]);
+  assert.deepEqual((await messages("pointer/predict")).map((p) => p.trigger), ["automatic", "diagnostics"]);
+});
+
 test("a quick second Tab waits for the next step instead of typing a tab", async () => {
   const next = { uri: "b.rs", position: at(1, 0), reason: null };
   const { host } = await start({
