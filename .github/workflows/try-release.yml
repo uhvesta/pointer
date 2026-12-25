@@ -52,8 +52,9 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             brew install --cask visual-studio-code
           else
-            sudo snap install code --classic
-            echo /snap/bin >> "$GITHUB_PATH"
+            kind=$([ "$RUNNER_ARCH" = ARM64 ] && echo arm64 || echo x64)
+            curl -fsSL -o "$RUNNER_TEMP/code.deb" "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-$kind"
+            sudo apt-get update && sudo apt-get install --yes "$RUNNER_TEMP/code.deb"
           fi
       - name: Set the editors up
         run: |
@@ -68,9 +69,14 @@ jobs:
         run: |
           mkdir -p ~/.config/nvim
           echo 'require("pointer").setup()' > ~/.config/nvim/init.lua
-          nvim --headless "+checkhealth pointer" "+silent write! health.txt" +qa
-          cat health.txt
-          grep -F "pointerd is running" health.txt
+          cat > "$RUNNER_TEMP/ask.lua" <<'EOF'
+          local answer
+          require("pointer.rpc").request("pointer/doctor", {}, function(_, result) answer = result end)
+          vim.wait(15000, function() return answer ~= nil end)
+          io.write(("pointerd told Neovim about %d models\n"):format(#answer.backends))
+          EOF
+          nvim --headless -c "luafile $RUNNER_TEMP/ask.lua" -c qa 2>&1 | tee said.txt
+          grep -E "about [1-9][0-9]* models" said.txt
       - name: Set Copilot up
         run: |
           pointerd --install copilot
