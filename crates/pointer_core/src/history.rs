@@ -258,6 +258,16 @@ impl EditHistory {
         all[start..].to_vec()
     }
 
+    /// What tells an edit made from now on from those before.
+    pub fn now(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The hunks that changed at or after `moment`, which came from `now`.
+    pub fn since(&self, moment: u64) -> impl Iterator<Item = &EditHunk> {
+        self.history.iter().chain(&self.active).filter(move |hunk| hunk.sequence >= moment && !hunk.is_noop())
+    }
+
     /// Collect all changed symbols across the last `limit` hunks (for cross-file search).
     pub fn recent_changed_symbols(&self, limit: usize) -> BTreeSet<String> {
         let mut symbols = BTreeSet::new();

@@ -10,9 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::context::{parse_declaration_name, split_lines};
 use crate::history::extract_identifiers;
+use crate::words::lines_of_code;
 
 const MAX_HITS_PER_SYMBOL: usize = 128;
 /// When more lines than this change at once, the whole file is indexed again.
@@ -25,6 +27,14 @@ pub struct IndexedFile {
     pub lines: Vec<String>,
     /// Compact signature/outline lines `(0-indexed line, trimmed signature)`.
     pub outline: Vec<(usize, String)>,
+    code: OnceLock<Vec<String>>,
+}
+
+impl IndexedFile {
+    /// The lines without what is in strings and comments.
+    pub fn code(&self) -> &[String] {
+        self.code.get_or_init(|| lines_of_code(&self.lines, &self.relative_uri))
+    }
 }
 
 /// A symbol occurrence in an indexed workspace file.
@@ -84,6 +94,7 @@ impl WorkspaceIndex {
                 let old = std::mem::replace(&mut file.lines, lines);
                 let new: Vec<String> = changed.iter().map(|&i| file.lines[i].clone()).collect();
                 file.outline = outline;
+                file.code = OnceLock::new();
                 for (at, new) in changed.into_iter().zip(&new) {
                     self.replace_line(&relative_uri, at, &old[at], new);
                 }
@@ -120,6 +131,7 @@ impl WorkspaceIndex {
                 relative_uri,
                 lines,
                 outline,
+                code: OnceLock::new(),
             },
         );
     }

@@ -60,7 +60,7 @@ function replaceRange(text, { start, end }, newText) {
 
 export function createHost({ root, settings = {}, visibleLines = 40 }) {
   const events = Object.fromEntries(
-    ["open", "close", "change", "save", "config", "select", "visible", "active", "diagnostics", "tabs"].map((n) => [n, new Emitter()])
+    ["open", "close", "change", "willSave", "save", "config", "select", "visible", "active", "diagnostics", "tabs"].map((n) => [n, new Emitter()])
   );
   const documents = new Map();
   const diagnostics = new Map();
@@ -173,6 +173,7 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
       onDidOpenTextDocument: events.open.event,
       onDidCloseTextDocument: events.close.event,
       onDidChangeTextDocument: events.change.event,
+      onWillSaveTextDocument: events.willSave.event,
       onDidSaveTextDocument: events.save.event,
       onDidChangeConfiguration: events.config.event,
       async applyEdit({ files }) {
@@ -298,6 +299,13 @@ export function createHost({ root, settings = {}, visibleLines = 40 }) {
     async closeTab(name) {
       events.tabs.fire({ closed: [{ input: { uri: Uri.file(path.join(root, name)) } }] });
       await new Promise((resolve) => setTimeout(resolve, 10));
+    },
+    /** Save the file on screen, which a formatter turns into `text`. */
+    save(text, reason = 1) {
+      const { document } = activeEditor;
+      events.willSave.fire({ document, reason });
+      if (text !== document.text) change(document, text);
+      events.save.fire(document);
     },
     moveTo(line, character) {
       const position = new Position(line, character);

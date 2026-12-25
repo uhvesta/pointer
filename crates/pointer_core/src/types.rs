@@ -109,6 +109,20 @@ pub struct JumpTarget {
     /// There is no such file yet. Going there creates it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_new: bool,
+    /// What makes it a place to go to, where that can end before the user gets there.
+    #[serde(skip)]
+    pub cause: Cause,
+}
+
+/// Why a jump leads where it does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cause {
+    /// The editor shows an error there.
+    Error,
+    /// Something that the user's code uses belongs there, and nobody has written it.
+    Missing,
+    #[default]
+    Other,
 }
 
 /// The kind of prediction returned to an editor.

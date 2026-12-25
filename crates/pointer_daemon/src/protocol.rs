@@ -485,6 +485,10 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
             Ok(json!({ "ok": true }))
         }
         "pointer/didSave" => {
+            // An editor that saves by itself says nothing about what the user is up to.
+            if params["by_hand"].as_bool().unwrap_or(true) {
+                guard.engine.did_save(&req_str(&params, "uri")?);
+            }
             if let Some(watch) = &guard.watch {
                 watch.look_now();
             }

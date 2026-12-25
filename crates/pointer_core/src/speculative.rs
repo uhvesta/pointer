@@ -358,6 +358,8 @@ pub struct Made {
     pub prediction: Prediction,
     pub document: Arc<Vec<String>>,
     pub cursor: Position,
+    /// For a draft of something missing: the code that it was written for, by file.
+    pub written_for: Vec<(DocumentUri, String)>,
 }
 
 impl Made {
@@ -394,6 +396,11 @@ impl SpeculativeCache {
     /// The prediction on screen, restated for the text it was put up for.
     pub fn shown(&self) -> Option<&Prediction> {
         self.shown.as_ref().map(|(prediction, _)| prediction)
+    }
+
+    /// What is on screen if that is for `text`.
+    pub fn shown_for(&self, text: &Arc<Vec<String>>) -> Option<&PredictionAction> {
+        self.shown.as_ref().filter(|(_, shown_for)| shown_for == text).map(|(prediction, _)| &prediction.action)
     }
 
     /// The prediction on screen if it is the one with `id`, and the text that it applies to.
@@ -516,6 +523,13 @@ impl SpeculativeCache {
         made.for_text(lines.unwrap_or(&document), cursor, version)
     }
 
+    /// Drop drafts for code that reads differently now. `is_as_it_was` tells for the text of a file.
+    pub fn drop_outdated(&mut self, is_as_it_was: impl Fn(&str, &str) -> bool) {
+        let is_current = |made: &Made| made.written_for.iter().all(|(uri, text)| is_as_it_was(uri, text));
+        self.made.retain(is_current);
+        self.prefetched.retain(|_, (_, made)| is_current(made));
+    }
+
     /// Drop everything that came from the previous backend.
     pub fn clear(&mut self) {
         *self = Self { rejected: std::mem::take(&mut self.rejected), ..Self::default() };
@@ -544,7 +558,11 @@ fn rejection_keys(action: &PredictionAction, text: &[String]) -> Vec<String> {
                 format!("edit {uri}\0{}\0{gone}", after.trim())
             })
             .collect(),
-        PredictionAction::Jump { target } => vec![format!("jump {} {}", target.uri, target.position.line)],
+        // Lines move. What is on them, or what is to be written there, stays the same.
+        PredictionAction::Jump { target: JumpTarget { uri, position, reason, preview, is_new, .. } } => {
+            let what = preview.as_deref().or(reason.as_deref()).map_or(position.line.to_string(), |text| text.trim().to_owned());
+            vec![if *is_new { format!("create {uri}") } else { format!("jump {uri} {what}") }]
+        }
         PredictionAction::Keep => Vec::new(),
     }
 }
@@ -552,6 +570,7 @@ fn rejection_keys(action: &PredictionAction, text: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Cause;
 
     #[test]
     fn extracts_inline_single_line_insertion() {
@@ -640,6 +659,7 @@ mod tests {
             },
             document: Arc::new(base.split('\n').map(str::to_owned).collect()),
             cursor: at,
+            written_for: Vec::new(),
         }
     }
 
@@ -699,7 +719,7 @@ mod tests {
 
     #[test]
     fn a_jump_in_the_same_file_moves_with_the_edit_before_it() {
-        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(3, 0), reason: None, preview: None, is_new: false };
+        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(3, 0), reason: None, preview: None, is_new: false, cause: Cause::Other };
         let mut made = made("p1", "x\ny\nz\ncall", Position::new(0, 1), "1\n2");
         let PredictionAction::Edit { next_jump, .. } = &mut made.prediction.action else { panic!() };
         *next_jump = Some(target);
@@ -722,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_prefetched_edit_is_dropped_when_the_file_has_changed() {
-        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(0, 0), reason: None, preview: None, is_new: false };
+        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(0, 0), reason: None, preview: None, is_new: false, cause: Cause::Other };
         let take = |lines: &str| {
             let mut cache = SpeculativeCache::default();
             cache.store_prefetched(&target, made("p1", "a\nb", Position::new(1, 1), "!"));
