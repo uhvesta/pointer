@@ -279,6 +279,14 @@ function inferPrediction(prompt) {
   return { action: "keep" };
 }
 
+/** In a talk about the goal, write down everything that the developer says. */
+function answerInTalk(prompt) {
+  if (!prompt.includes("### The talk")) return null;
+  const said = prompt.slice(prompt.lastIndexOf("Developer: ") + "Developer: ".length, prompt.lastIndexOf("\n\nYou:"));
+  const goal = extractBetween(prompt, "<goal>\n", "\n</goal>").replace("(nothing yet)", "");
+  return `Got it: ${said}\n\n<goal>\n${`${goal}\n- ${said}`.trim()}\n</goal>`;
+}
+
 const rl = readline.createInterface({
   input: process.stdin,
   crlfDelay: Infinity,
@@ -291,8 +299,8 @@ rl.on("line", async (line) => {
     const req = JSON.parse(trimmed);
     if (req.cancel !== undefined) return;
     if (LATENCY_MS > 0) await sleep(LATENCY_MS);
-    const prediction = inferPrediction(req.prompt || "");
-    process.stdout.write(`${JSON.stringify({ id: req.id, text: JSON.stringify(prediction) })}\n`);
+    const text = answerInTalk(req.prompt || "") ?? JSON.stringify(inferPrediction(req.prompt || ""));
+    process.stdout.write(`${JSON.stringify({ id: req.id, text })}\n`);
   } catch (err) {
     process.stdout.write(`${JSON.stringify({ error: String(err) })}\n`);
   }

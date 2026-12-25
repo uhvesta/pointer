@@ -193,6 +193,7 @@ impl PredictionBackend for CopilotSdkBackend {
                 "prompt": prompt.prompt,
                 "max_tokens": prompt.max_tokens,
                 "stop": prompt.stop,
+                "timeout_ms": self.config.timeout_ms,
             }))?;
             Ok(rx)
         })?;

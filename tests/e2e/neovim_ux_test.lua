@@ -590,6 +590,37 @@ record(
   { in_a_line = in_a_line, seen_again = seen_again, as_text = as_text, buftype = vim.bo.buftype }
 )
 
+-- === Scenario 22: the goal is worked out in a talk, changed by hand, and counts once it is written ===
+local chat_done = false
+require("pointer.chat").open(nil, "copilot-sdk", function() chat_done = true end)
+wait_for(function() return vim.fn.bufwinid("pointer://chat") ~= -1 and vim.fn.bufwinid("pointer://goal") ~= -1 end, 2000, "the chat")
+local talk = vim.fn.bufnr("pointer://chat")
+local chat_starts_here = vim.api.nvim_get_current_buf() == talk
+local function lines_of(bufnr) return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n") end
+local function say(text)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(talk))
+  vim.api.nvim_buf_set_lines(talk, -2, -1, false, { text })
+  vim.cmd("write")
+end
+say("a todo server")
+wait_for(function() return goal.draft() == "- a todo server" end, 3000, "the first goal")
+say("SQLite in dev")
+wait_for(function() return goal.draft() == "- a todo server\n- SQLite in dev" end, 3000, "the goal to grow")
+local transcript = lines_of(talk)
+local not_in_use_yet = goal.text() == nil
+vim.api.nvim_set_current_win(vim.fn.bufwinid("pointer://goal"))
+vim.api.nvim_buf_set_lines(0, -1, -1, false, { "- port 8080" })
+vim.cmd("write")
+wait_for(function() return chat_done end, 2000, "the goal to be used")
+record(
+  "nvim_goal_is_worked_out_in_a_talk",
+  chat_starts_here and not_in_use_yet
+    and transcript == "## You\na todo server\n\n## copilot-sdk\nGot it: a todo server\n\n## You\nSQLite in dev\n\n## copilot-sdk\nGot it: SQLite in dev\n\n## You\n"
+    and goal.text() == "- a todo server\n- SQLite in dev\n- port 8080",
+  { transcript = transcript, goal = goal.text(), chat_starts_here = chat_starts_here, not_in_use_yet = not_in_use_yet }
+)
+vim.cmd("PointerGoal!")
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")

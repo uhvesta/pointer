@@ -11,7 +11,7 @@
  * - Supports mid-flight cancellation via `{ "cancel": <id> }`.
  *
  * Protocol (one JSON object per line):
- *   stdin  -> { "id"?: 1, "model": "gpt-6-luna", "system": "...", "prompt": "...", "max_tokens": 512 }
+ *   stdin  -> { "id"?: 1, "model": "gpt-6-luna", "system": "...", "prompt": "...", "max_tokens": 512, "timeout_ms": 30000 }
  *          -> { "cancel": 1 }
  *   stdout -> { "id"?: 1, "text": "..." } | { "id"?: 1, "error": "..." } | { "id": 1, "cancelled": true }
  */
@@ -85,7 +85,7 @@ async function handleRequest(req) {
   }
 
   try {
-    const response = await session.sendAndWait({ prompt: req.prompt });
+    const response = await session.sendAndWait({ prompt: req.prompt }, req.timeout_ms);
     const text =
       typeof response === "string"
         ? response

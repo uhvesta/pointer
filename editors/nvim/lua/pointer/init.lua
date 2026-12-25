@@ -3,6 +3,7 @@ local rpc = require("pointer.rpc")
 local ui = require("pointer.ui")
 local names = require("pointer.names")
 local goal = require("pointer.goal")
+local chat = require("pointer.chat")
 
 local M = {}
 
@@ -10,6 +11,8 @@ local config = {
   -- The daemon to start. By default the one built in the same checkout, or else `pointerd` on your PATH.
   cmd = nil,
   backend = nil,
+  -- The model to work out the goal with. By default the one that writes the suggestions.
+  chat_backend = nil,
   config_path = nil,
   calibrator_path = nil,
   -- Ask the model only once no key came for this long. Suggestions that need no model, because
@@ -263,6 +266,12 @@ function M.goal(text)
   if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
   if text then return goal.set(text, write_first_draft) end
   goal.open(write_first_draft)
+end
+
+-- Work the goal out with a model. `said` is a first message.
+function M.chat(said)
+  if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
+  chat.open(said, config.chat_backend, write_first_draft)
 end
 
 function M.has_prediction()
@@ -768,6 +777,10 @@ function M.setup(opts)
     if args.bang then return M.goal("") end
     M.goal(args.args ~= "" and args.args or nil)
   end, { nargs = "*", bang = true, desc = "Say what you are working on. Alone it shows the goal, and with ! clears it" })
+  vim.api.nvim_create_user_command("PointerChat", function(args)
+    if args.bang then chat.start_over() end
+    M.chat(args.args ~= "" and args.args or nil)
+  end, { nargs = "*", bang = true, desc = "Work the goal out with a model. With ! it starts over" })
   vim.api.nvim_create_user_command("PointerToggle", M.toggle, { desc = "Turn Pointer's suggestions on or off" })
   vim.api.nvim_create_user_command("PointerTrust", M.trust_project, { desc = "Use this project's own Pointer settings" })
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
