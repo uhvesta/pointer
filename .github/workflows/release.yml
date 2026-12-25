@@ -1,0 +1,261 @@
+# Builds pointer for every system, installs it from those files with Homebrew, and then releases it.
+# docs/releasing.md says how to use it. Nothing goes out until somebody starts it by hand for the
+# first version. After that, a merge to main that raises the version releases that version.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - crates/pointer_daemon/src/install.rs
+      - editors/vscode/package.json
+      - editors/vscode/package.mjs
+      - tools/*.mjs
+      - tools/pointer.rb.in
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Release it. Otherwise it is only built and tried.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref')
+          is_out=false
+          if grep -qx "refs/tags/v$version" <<< "$tags"; then is_out=true; fi
+          build=true publish=false
+          case $GITHUB_EVENT_NAME in
+            push)
+              if [ -z "$tags" ]; then
+                echo "::notice::Nothing is released yet. The first version is released by hand."
+                build=false
+              elif $is_out; then
+                build=false
+              else
+                publish=true
+              fi ;;
+            workflow_dispatch)
+              if [ "$PUBLISH" = true ]; then
+                [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Only main is released."; exit 1; }
+                publish=true
+                # It is on GitHub already. What is left goes out from there, as it was built then.
+                if $is_out; then build=false; fi
+              fi ;;
+          esac
+          printf 'version=%s\nbuild=%s\npublish=%s\n' "$version" "$build" "$publish" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --workspace --locked
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          # Made with an old glibc (2.28, the one that VS Code itself asks for), so that they run on older systems too.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, container: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, container: quay.io/pypa/manylinux_2_28_aarch64 }
+          # Both kinds of Mac on Intel ones, since GitHub is often short of Apple silicon.
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15-intel, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, flags: -C target-feature=+crt-static }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.flags }}
+      # Older Macs are fine too.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          if ! command -v rustup; then
+            curl --proto '=https' -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+      - run: |
+          cargo build --release --locked --workspace --target "$TARGET"
+          mkdir -p "binaries/$TARGET"
+          exe=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          cp "target/$TARGET/release/pointerd$exe" "target/$TARGET/release/pointer-tune$exe" "binaries/$TARGET/"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.target }}
+          path: binaries
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          path: binaries
+          merge-multiple: true
+      - run: node tools/release.mjs pack binaries
+      - run: node tools/release.mjs formula release/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+
+  # As somebody would install it, but from the files above.
+  try:
+    needs: [plan, pack]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel]
+    uses: ./.github/workflows/try-release.yml
+    with:
+      os: ${{ matrix.os }}
+      version: ${{ needs.plan.outputs.version }}
+
+  # A release doesn't wait for this one, because GitHub is often short of these Macs.
+  try-apple-silicon:
+    needs: [plan, pack]
+    uses: ./.github/workflows/try-release.yml
+    with:
+      os: macos-latest
+      version: ${{ needs.plan.outputs.version }}
+
+  github:
+    needs: [plan, test, try]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "pointer $VERSION" --generate-notes
+
+  homebrew:
+    needs: [plan, github]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # A deploy key for the tap alone, as uh and knowledge-base use one.
+      - name: Update uhvesta/homebrew-tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY isn't set, so the Homebrew tap still has the version before."
+            exit 0
+          fi
+          private=$(mktemp -d)
+          trap 'rm -rf "$private"' EXIT
+          (umask 077 && printf '%s\n' "$KEY" > "$private/key")
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$private/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $private/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$private/known_hosts"
+          gh release download "v$VERSION" --pattern SHA256SUMS --dir "$private"
+          git clone --depth 1 git@github.com:uhvesta/homebrew-tap.git "$private/tap"
+          mkdir -p "$private/tap/Formula"
+          node tools/release.mjs formula "$private/SHA256SUMS" > "$private/tap/Formula/pointer.rb"
+          cd "$private/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/pointer.rb
+          if git diff --cached --quiet; then echo "The tap has it already."; exit 0; fi
+          git commit -m "chore: bump pointer to v$VERSION"
+          # Another project may have pushed to the tap in the meantime.
+          git push origin HEAD:main || { git pull --rebase origin main && git push origin HEAD:main; }
+
+  # Needs no stored token: the Marketplace trusts this file in this repository (docs/releasing.md).
+  vscode-marketplace:
+    needs: [plan, github]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.publish == 'true' && vars.PUBLISH_TO_MARKETPLACE == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern '*.vsix'
+      - run: npx --yes @vscode/vsce@4.1.1 publish --oidc --skip-duplicate --packagePath *.vsix
+
+  # For VSCodium, Cursor and other editors that can't use Microsoft's Marketplace.
+  open-vsx:
+    needs: [plan, github]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.publish == 'true' && vars.PUBLISH_TO_OPEN_VSX == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern '*.vsix'
+      - run: npx --yes ovsx@1.5.0 publish --trusted-publishing --skip-duplicate --packagePath *.vsix

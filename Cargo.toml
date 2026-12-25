@@ -3,6 +3,8 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
+# `node tools/release.mjs version 0.2.0` changes it here and for VS Code. docs/releasing.md says what happens then.
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 

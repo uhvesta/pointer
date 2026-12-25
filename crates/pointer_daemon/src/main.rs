@@ -2,6 +2,8 @@
 //!
 //! Usage:
 //!   pointerd [--config <path>] [--backend <name>] [--stdio | --socket <path> | --doctor | --test | --init | --trust]
+//!   pointerd --install | --uninstall [vscode] [nvim] [copilot]
+//!   pointerd --version
 
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
@@ -10,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig, ProjectConfig};
 use pointer_daemon::doctor::{format_doctor_table, generate_init_config, run_doctor, test_backend};
+use pointer_daemon::install::{install, uninstall};
 use pointer_daemon::protocol::{DaemonState, serve_connection};
 
 fn main() -> Result<()> {
@@ -32,9 +35,21 @@ fn main() -> Result<()> {
             "--init" => init_mode = true,
             "--trust" => trust_mode = true,
             "--test" => test_mode = true,
+            "--install" => {
+                println!("{}", install(&args.collect::<Vec<_>>())?);
+                return Ok(());
+            }
+            "--uninstall" => {
+                println!("{}", uninstall(&args.collect::<Vec<_>>())?);
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("pointerd {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--help" | "-h" => {
                 println!(
-                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --test | --init | --trust]",
+                    "pointerd {}\nUsage: pointerd [--config PATH] [--backend NAME] [--stdio | --socket PATH | --doctor | --test | --init | --trust]\n       pointerd --install | --uninstall [vscode] [nvim] [copilot]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

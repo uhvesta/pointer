@@ -107,7 +107,7 @@ The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down
 | Zeta 2.1, made for exactly this | a GPU with about 16 GB, and `vllm serve zed-industries/zeta-2.1 --max-model-len 8192` | nobody |
 | Claude Haiku, GPT-6 Luna or Gemini Flash-Lite | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` | that provider |
 | Qwen 2.5 Coder | Ollama; it only fills in text at the cursor | nobody |
-| GitHub Copilot | a Copilot plan, and `npm install` in `tools/copilot-bridge` | GitHub |
+| GitHub Copilot | a Copilot plan, Node.js, and `pointerd --install copilot` (or `npm install` in `tools/copilot-bridge` of a checkout) | GitHub |
 
 If suggestions don't come, `pointerd --test` tries the model and says why in plain words. `pointerd --doctor` checks every model in your config.
 
@@ -152,6 +152,10 @@ pointer-tune recipe --target unsloth-sft --base-model Qwen/Qwen2.5-Coder-7B-Inst
 pointer-tune recipe --target mlx-lora --base-model mlx-community/Qwen2.5-Coder-7B-Instruct-4bit --dataset train_sft.jsonl --out-dir ./tune_run
 pointer-tune replay --trajectories trajectories.jsonl --backend gemini-flash
 ```
+
+### Release it
+
+[docs/releasing.md](docs/releasing.md) says how a version gets to GitHub, Homebrew and VS Code.
 
 ## License
 

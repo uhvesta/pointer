@@ -1,6 +1,6 @@
 [package]
 name = "pointer_daemon"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Editor-agnostic JSON-RPC 2.0 daemon (pointerd) for Neovim, Helix, Emacs, and external editors"

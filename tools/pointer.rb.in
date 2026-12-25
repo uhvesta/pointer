@@ -1,0 +1,53 @@
+class Pointer < Formula
+  desc "Suggests your next edit in VS Code and Neovim, with the model you choose"
+  homepage "@HOME@"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "@URL@/pointer-@VERSION@-aarch64-apple-darwin.tar.gz"
+      sha256 "@aarch64-apple-darwin@"
+    end
+
+    on_intel do
+      url "@URL@/pointer-@VERSION@-x86_64-apple-darwin.tar.gz"
+      sha256 "@x86_64-apple-darwin@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "@URL@/pointer-@VERSION@-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "@aarch64-unknown-linux-gnu@"
+    end
+
+    on_intel do
+      url "@URL@/pointer-@VERSION@-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "@x86_64-unknown-linux-gnu@"
+    end
+  end
+
+  def install
+    bin.install "bin/pointerd", "bin/pointer-tune"
+    pkgshare.install Dir["share/pointer/*"]
+    prefix.install "LICENSES-OF-CRATES.txt"
+  end
+
+  def caveats
+    <<~EOS
+      To set pointer up in VS Code and Neovim, run:
+        pointerd --install
+      Run it again after an upgrade, so that the editors match.
+      To use GitHub Copilot as the model, which needs Node.js, also run:
+        pointerd --install copilot
+    EOS
+  end
+
+  test do
+    assert_match "pointerd #{version}", shell_output("#{bin}/pointerd --version")
+    system bin/"pointerd", "--init"
+    assert_path_exists testpath/".pointer.json"
+    assert_path_exists pkgshare/"pointer.vsix"
+  end
+end

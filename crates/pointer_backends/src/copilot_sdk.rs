@@ -19,6 +19,7 @@ use pointer_core::{BackendCompletion, CompiledPrompt, PredictionBackend, PromptF
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::copilot_bridge;
 use crate::http::require_chat_format;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,7 +52,12 @@ pub(crate) fn default_bridge_script() -> String {
     let near_program = std::env::current_exe().ok().and_then(|program| {
         program.ancestors().skip(1).take(4).map(|folder| folder.join(BRIDGE)).find(|path| path.exists())
     });
-    let path = near_program.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(BRIDGE));
+    let checkout = || Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(BRIDGE)).filter(|path| path.exists());
+    let path = near_program
+        .or_else(copilot_bridge::installed_script)
+        .or_else(checkout)
+        .or_else(|| Some(copilot_bridge::folder()?.join("index.mjs")))
+        .unwrap_or_default();
     path.to_string_lossy().into_owned()
 }
 

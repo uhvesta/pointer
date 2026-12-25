@@ -1,0 +1,95 @@
+# Installs a release that was just built with Homebrew, and sets the editors up with it.
+name: Try a release
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - name: Have Homebrew
+        run: |
+          if ! command -v brew; then
+            [ -x /home/linuxbrew/.linuxbrew/bin/brew ] || NONINTERACTIVE=1 bash -c \
+              "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+            echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Install it from a tap of these files
+        run: |
+          brew tap-new --no-git pointer/try
+          tap=$(brew --repository pointer/try)
+          node tools/release.mjs formula release/SHA256SUMS "file://$PWD/release" > "$tap/Formula/pointer.rb"
+          brew trust pointer/try || true # Homebrew before 6 has no such command.
+          if [ "$RUNNER_OS" = Linux ]; then brew style pointer/try; fi
+          brew install pointer/try/pointer
+          brew test pointer/try/pointer
+          pointerd --version | grep -Fx "pointerd $VERSION"
+      - name: Have VS Code and Neovim
+        run: |
+          # Homebrew builds it from source on an Intel Mac, which takes too long.
+          if [ "$RUNNER_OS-$RUNNER_ARCH" = macOS-X64 ]; then
+            curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-macos-x86_64.tar.gz | tar xz -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/nvim-macos-x86_64/bin" >> "$GITHUB_PATH"
+          else
+            brew install neovim
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install --cask visual-studio-code
+          else
+            kind=$([ "$RUNNER_ARCH" = ARM64 ] && echo arm64 || echo x64)
+            curl -fsSL -o "$RUNNER_TEMP/code.deb" "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-$kind"
+            sudo apt-get update && sudo apt-get install --yes "$RUNNER_TEMP/code.deb"
+          fi
+      - name: Set the editors up
+        run: |
+          # On a Mac, VS Code is found without its command, as it is for most people.
+          if [ "$RUNNER_OS" = macOS ]; then rm -f "$(brew --prefix)/bin/code"; fi
+          pointerd --install
+          code=$(command -v code || echo "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+          "$code" --list-extensions --show-versions | grep -Fx "uhvesta.pointer-vscode@$VERSION"
+          program=$(find ~/.vscode/extensions -path '*uhvesta.pointer-vscode*/bin/pointerd')
+          "$program" --version | grep -Fx "pointerd $VERSION"
+      - name: Neovim starts it
+        run: |
+          mkdir -p ~/.config/nvim
+          echo 'require("pointer").setup()' > ~/.config/nvim/init.lua
+          cat > "$RUNNER_TEMP/ask.lua" <<'EOF'
+          local answer
+          require("pointer.rpc").request("pointer/doctor", {}, function(_, result) answer = result end)
+          vim.wait(15000, function() return answer ~= nil end)
+          io.write(("pointerd told Neovim about %d models\n"):format(#answer.backends))
+          EOF
+          nvim --headless -c "luafile $RUNNER_TEMP/ask.lua" -c qa 2>&1 | tee said.txt
+          grep -E "about [1-9][0-9]* models" said.txt
+      - name: Set Copilot up
+        run: |
+          pointerd --install copilot
+          pointerd --doctor | tee doctor.txt
+          grep -E "copilot.*ready \(node .*/\.config/pointer/copilot-bridge/index.mjs" doctor.txt
+      - name: Take it all out again
+        run: |
+          pointerd --uninstall
+          test ! -e ~/.config/pointer/copilot-bridge
+          brew uninstall pointer
