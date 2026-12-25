@@ -141,6 +141,9 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
     push_with_newline(&mut prompt, &ctx.file_suffix);
     prompt.push_str(SEED_PREFIX);
 
+    if let Some(manifest) = &ctx.manifest {
+        prompt.push_str(&format!("{SEED_FILE}project\n{manifest}\n"));
+    }
     let mut budget = ZETA_RELATED_CHARS;
     let mut previous = None;
     for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
@@ -302,6 +305,9 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
             prefix.push_str(&format!("{comment} {line}\n"));
         }
     };
+    if let Some(manifest) = &ctx.manifest {
+        note("Project:", manifest);
+    }
     for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
         note(&format!("{} ({})", snippet.uri, snippet.reason), &strip_line_numbers(&snippet.content));
     }
@@ -366,6 +372,9 @@ fn line_comment(language: &str) -> &'static str {
 fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
     if let Some(branch) = &ctx.git.branch {
         out.push_str(&format!("### Git Branch: {branch}\n"));
+    }
+    if let Some(manifest) = &ctx.manifest {
+        out.push_str(&format!("### Project: {manifest}"));
     }
     if let Some(diff) = &ctx.git.diff {
         out.push_str("### Uncommitted Git Diff (Workspace)\n```diff\n");
@@ -1016,7 +1025,7 @@ mod tests {
             TriggerKind::Automatic,
         );
         let prompt = compile_prompt(&ctx, PromptFormat::EditSpan).prompt;
-        assert!(prompt.contains("<|jump_1|> src/a.rs:62 (same-file call site of modified `load`): fn main() { load(1); }"), "{prompt}");
+        assert!(prompt.contains("<|jump_1|> src/a.rs:62 (references recently edited symbol `load`): fn main() { load(1); }"), "{prompt}");
         let PredictionAction::Jump { target } = parse_completion(&ctx, PromptFormat::EditSpan, "<|jump_1|>") else {
             panic!("expected a jump");
         };

@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::breakage::{Breakage, find_breakages};
-use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers, is_common_keyword};
+use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
+use crate::manifest::{Manifest, covers, is_manifest};
 use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
+use crate::words::{code_only, is_everyday, is_import_line};
 use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
 /// Snapshot of an open document tracked by Pointer.
@@ -180,6 +182,8 @@ pub struct PredictionContext {
     /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
     pub recent_yank: Option<(DocumentUri, String)>,
     pub git: GitState,
+    /// What the project is called and depends on.
+    pub manifest: Option<String>,
 }
 
 /// A name to ask the editor's language server about.
@@ -234,6 +238,7 @@ pub struct WorkspaceContext {
     /// By document and name.
     resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
     index: WorkspaceIndex,
+    manifests: BTreeMap<DocumentUri, Manifest>,
     touch_clock: u64,
 }
 
@@ -249,6 +254,7 @@ impl WorkspaceContext {
     /// Forget the files of the project before, and wait for those of the one at `root`.
     pub fn start_project(&mut self, root: &Path) {
         self.index.clear(root);
+        self.manifests.clear();
         for (uri, document) in &self.documents {
             self.index.index_file_content(uri.clone(), &document.text());
         }
@@ -257,6 +263,13 @@ impl WorkspaceContext {
     /// Take in what is different on disk.
     pub fn apply_changes(&mut self, changes: Vec<FileChange>) {
         for FileChange { uri, text } in changes {
+            if is_manifest(&uri) {
+                match text {
+                    Some(text) => self.manifests.insert(uri.clone(), Manifest::parse(&uri, &text)),
+                    None => self.manifests.remove(&uri),
+                };
+                continue;
+            }
             // What is open may be newer than what is on disk.
             if self.documents.contains_key(&uri) {
                 continue;
@@ -409,7 +422,7 @@ impl WorkspaceContext {
         for name in names_near(&document.lines, cursor) {
             if names.len() >= AT_ONCE
                 || known.contains_key(&name)
-                || is_common_keyword(&name)
+                || is_everyday(&name)
                 || is_clear(&name)
             {
                 continue;
@@ -537,6 +550,7 @@ impl WorkspaceContext {
         }
         let broken = Broken {
             latest,
+            affected: history.recent_affected_names(config.history_hunks),
             names: history.recent_removed_declarations(config.history_hunks),
             breakages,
             written: history.lines_with_later_changes(config.history_hunks),
@@ -624,7 +638,13 @@ impl WorkspaceContext {
             refactor_signals: history.format_refactor_signals(config.history_hunks),
             recent_yank,
             git: self.git.clone(),
+            manifest: self.manifest_for(uri).map(|(at, manifest)| manifest.describe(at)),
         })
+    }
+
+    /// The closest manifest above the file `uri`.
+    fn manifest_for(&self, uri: &str) -> Option<(&DocumentUri, &Manifest)> {
+        self.manifests.iter().filter(|(at, _)| covers(at, uri)).max_by_key(|(at, _)| at.len())
     }
 
     /// Find what the names around the cursor stand for. `visible` lines of the file, and what is in
@@ -795,7 +815,7 @@ impl WorkspaceContext {
         }
         if !changed_symbols.is_empty() || signature_changed || !broken.breakages.is_empty() {
             let enclosing_symbols = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
-            let mut same_file_query = changed_symbols.clone();
+            let mut same_file_query = broken.affected.clone();
             same_file_query.extend(broken.breakages.iter().map(|b| b.name().to_owned()));
             for sym in &enclosing_symbols {
                 same_file_query.insert(sym.clone());
@@ -804,8 +824,8 @@ impl WorkspaceContext {
                 if idx >= editable_start && idx < editable_end {
                     continue;
                 }
-                if let Some(sym) = first_matching_symbol(line, &same_file_query) {
-                    let is_direct = changed_symbols.contains(&sym);
+                if let Some(sym) = first_matching_symbol(&code_only(line, &active.uri, &mut false), &same_file_query) {
+                    let is_direct = broken.affected.contains(&sym);
                     let dist = idx.abs_diff(cursor.line);
                     let proximity_bonus = 40u32.saturating_sub((dist / 10) as u32);
                     let base = if is_direct { 70 } else { 65 };
@@ -894,6 +914,9 @@ impl WorkspaceContext {
                     let removed_boost = if removed_symbols.contains(&sym) { 25 } else { 0 };
                     let score = 95 + import_boost + recency_boost + removed_boost;
                     matched_lines.entry(idx).or_insert((format!("uses changed symbol `{sym}`"), score));
+                    if !broken.is_reason_to_go(&sym, line, other_uri) {
+                        continue;
+                    }
                     candidates.push(JumpCandidate {
                         target: JumpTarget {
                             uri: other.uri.clone(),
@@ -950,16 +973,18 @@ impl WorkspaceContext {
                 } else {
                     format!("workspace file references enclosing declaration `{sym}`")
                 };
-                candidates.push(JumpCandidate {
-                    target: JumpTarget {
-                        uri: hit.uri.clone(),
-                        position: Position::new(hit.line, find_symbol_col(line_text, &sym)),
-                        reason: Some(reason),
-                        preview: Some(line_text.trim().to_owned()),
-                    },
-                    score,
-                    broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
-                });
+                if enclosing_symbols.contains(&sym) || broken.is_reason_to_go(&sym, line_text, &hit.uri) {
+                    candidates.push(JumpCandidate {
+                        target: JumpTarget {
+                            uri: hit.uri.clone(),
+                            position: Position::new(hit.line, find_symbol_col(line_text, &sym)),
+                            reason: Some(reason),
+                            preview: Some(line_text.trim().to_owned()),
+                        },
+                        score,
+                        broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
+                    });
+                }
                 raw_snippets.push(make_window_snippet(
                     &hit.uri,
                     &indexed.lines,
@@ -1024,8 +1049,8 @@ impl WorkspaceContext {
                 let is_latest = [reason, preview].into_iter().flatten().any(is_about_it);
                 candidate.score += if is_latest { 200 } else { 30 };
             }
-            let preview = candidate.target.preview.as_deref().unwrap_or_default().trim_start();
-            if !candidate.broken_by_edit && ["import ", "use ", "from ", "#include"].iter().any(|s| preview.starts_with(s)) {
+            let preview = candidate.target.preview.as_deref().unwrap_or_default();
+            if !candidate.broken_by_edit && is_import_line(preview) {
                 candidate.score = candidate.score.saturating_sub(40);
             }
         }
@@ -1139,6 +1164,8 @@ struct Broken {
     breakages: Vec<Breakage>,
     /// What the last edit was about.
     latest: BTreeSet<String>,
+    /// Names that mean something else now, or stand for something that has another name.
+    affected: BTreeSet<String>,
     /// What the user wrote lately, newest first, with the names they have changed since.
     written: Vec<(DocumentUri, Vec<String>, BTreeSet<String>)>,
 }
@@ -1150,6 +1177,13 @@ impl Broken {
             in_uri == uri && lines.iter().any(|l| l == line)
         };
         self.written.iter().find(is_there).map(|(_, _, changed)| changed)
+    }
+
+    /// Whether `line` in file `uri` may need a change because of what became of `symbol`. That a
+    /// name was used in an edit is none.
+    fn is_reason_to_go(&self, symbol: &str, line: &str, uri: &str) -> bool {
+        let is_affected = self.affected.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol);
+        is_affected && code_only(line, uri, &mut false).contains(symbol)
     }
 
     fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {

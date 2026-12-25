@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+use crate::manifest::is_manifest;
 use crate::context::truncate_at_line_boundary;
 
 /// Files whose text should not leave the computer. The editors have the same list as a setting.
@@ -68,7 +69,7 @@ impl ProjectFiles {
         let mut files: Vec<(String, SystemTime, u64)> = self
             .names()
             .into_iter()
-            .filter(|name| is_source_file(name) && !is_ignored(name, &self.ignored))
+            .filter(|name| (is_source_file(name) || is_manifest(name)) && !is_ignored(name, &self.ignored))
             .filter_map(|name| {
                 let meta = std::fs::metadata(self.root.join(&name)).ok()?;
                 let is_small = meta.is_file() && meta.len() <= MAX_FILE_BYTES;
