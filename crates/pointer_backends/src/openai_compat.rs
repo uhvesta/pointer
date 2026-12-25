@@ -156,7 +156,7 @@ impl OpenAiCompatBackend {
             .map(|key| format!("Bearer {key}"));
         let headers: Vec<(&str, &str)> = auth.iter().map(|value| ("Authorization", value.as_str())).collect();
         let url = join_url(&self.config.base_url, path);
-        let reply = self.http.text(&url, &headers, &body, cancel, |message, reply: &mut Reply| {
+        let reply = self.http.text(&url, &headers, &body, prompt.max_tokens, cancel, |message, reply: &mut Reply| {
             let choice = &message["choices"][0];
             for text in [&choice["delta"]["content"], &choice["message"]["content"], &choice["text"]] {
                 reply.push(text);

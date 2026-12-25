@@ -39,6 +39,9 @@ export function toFsPath(root, uri, pathApi = path) {
   return !root || pathApi.isAbsolute(uri) ? uri : pathApi.join(root, uri);
 }
 
+/** Where Tab leads: `src/a.ts:12`, or `new file src/b.ts` for one that it will create. */
+export const placeOf = ({ uri, position, is_new }) => (is_new ? `new file ${uri}` : `${uri}:${position.line + 1}`);
+
 /** Order edits last-first, so applying one never moves the next. */
 export function sortEditsDescending(edits) {
   return [...edits].sort(

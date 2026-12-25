@@ -51,6 +51,10 @@
         "title": "Pointer: Trigger Next Edit Prediction"
       },
       {
+        "command": "pointer.nextMissing",
+        "title": "Pointer: Write What's Missing"
+      },
+      {
         "command": "pointer.acceptOrJump",
         "title": "Pointer: Accept Edit or Jump"
       },

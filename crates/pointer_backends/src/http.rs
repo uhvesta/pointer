@@ -15,19 +15,25 @@ const MAX_ERROR_CHARS: usize = 300;
 
 pub(crate) struct Http {
     agent: ureq::Agent,
+    timeout: Duration,
 }
+
+/// Writing a whole file takes longer than a line, so allow this much more for it.
+const MORE_FOR_LONG_REPLIES: u32 = 4;
+const LONG_REPLY_TOKENS: u32 = 1_000;
 
 impl Http {
     pub(crate) fn new(timeout_ms: u64) -> Self {
+        let timeout = Duration::from_millis(timeout_ms.max(500));
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_millis(timeout_ms.max(500))))
+            .timeout_global(Some(timeout))
             // Read the reply ourselves, because it says what was wrong with the request.
             .http_status_as_error(false)
             // Trust what the computer trusts. Many company networks have a certificate of their own.
             .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        Self { agent }
+        Self { agent, timeout }
     }
 
     /// POST `body` and collect the text of the reply, whether it streams or comes as one object.
@@ -37,10 +43,13 @@ impl Http {
         url: &str,
         headers: &[(&str, &str)],
         body: &Value,
+        most_tokens: u32,
         cancel: Option<&AtomicBool>,
         read: impl Fn(&Value, &mut Reply) -> bool,
     ) -> Result<Reply> {
-        let mut request = self.agent.post(url).header("Content-Type", "application/json");
+        let timeout = if most_tokens > LONG_REPLY_TOKENS { self.timeout * MORE_FOR_LONG_REPLIES } else { self.timeout };
+        let mut request = self.agent.post(url).config().timeout_global(Some(timeout)).build();
+        request = request.header("Content-Type", "application/json");
         for (name, value) in headers {
             request = request.header(*name, *value);
         }

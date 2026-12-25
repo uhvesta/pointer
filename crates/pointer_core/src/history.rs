@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::prose::{is_code_like, is_prose_file};
 use crate::types::DocumentUri;
+use crate::words::{is_everyday, is_keyword, names_in_code};
 
 /// A single cohesive edit hunk in a document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,13 +82,13 @@ impl EditHunk {
         out
     }
 
-    /// Names in `lines`. In prose that is what looks like code, or else every word would count.
+    /// Names in `lines`, those in strings and comments left out. In prose that is what looks like
+    /// code, or else every word would count.
     fn names_in(&self, lines: &[String]) -> BTreeSet<String> {
-        let mut names = extract_identifiers(lines);
         if is_prose_file(&self.uri) {
-            names.retain(|name| is_code_like(name));
+            return extract_identifiers(lines).into_iter().filter(|name| is_code_like(name)).collect();
         }
-        names
+        names_in_code(lines, &self.uri)
     }
 
     /// Extract identifiers removed by this hunk.
@@ -102,6 +103,16 @@ impl EditHunk {
             .into_iter()
             .filter(|name| self.old_lines.iter().any(|line| declares(line, name)))
             .collect()
+    }
+
+    /// Names that other places know something by which this hunk changed: what it declares was
+    /// there before and is different now, or one name was put in place of another.
+    pub fn affected_names(&self) -> BTreeSet<String> {
+        let changed = |line: &&String| !self.new_lines.contains(line);
+        let known = self.names_in(&self.old_lines);
+        let is_redeclared = |name: &String| self.old_lines.iter().filter(changed).any(|line| declares(line, name));
+        let replaced = self.detect_renames().into_iter().map(|(old, _)| old).filter(|name| !is_everyday(name));
+        known.iter().filter(|name| is_redeclared(name)).cloned().chain(replaced).collect()
     }
 
     /// Extract identifiers added by this hunk.
@@ -254,6 +265,10 @@ impl EditHistory {
             symbols.extend(hunk.changed_symbols());
         }
         symbols
+    }
+
+    pub fn recent_affected_names(&self, limit: usize) -> BTreeSet<String> {
+        self.recent_hunks(limit).into_iter().flat_map(EditHunk::affected_names).collect()
     }
 
     /// Collect identifiers removed across the last `limit` hunks (stale callers are prime jump targets).
@@ -480,7 +495,7 @@ pub fn extract_identifiers(lines: &[String]) -> BTreeSet<String> {
 fn push_if_identifier(out: &mut BTreeSet<String>, token: &mut String) {
     if token.len() >= 3
         && !token.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && !is_common_keyword(token)
+        && !is_keyword(token)
     {
         out.insert(std::mem::take(token));
     } else {
@@ -508,21 +523,6 @@ fn declares(line: &str, name: &str) -> bool {
             || (after.starts_with(':') && !after.starts_with("::"))
             || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"))
     })
-}
-
-pub(crate) fn is_common_keyword(tok: &str) -> bool {
-    matches!(
-        tok,
-        "let" | "var" | "const" | "pub" | "fn" | "def" | "class" | "struct" | "enum" | "impl"
-            | "trait" | "type" | "interface" | "return" | "if" | "else" | "for" | "while"
-            | "match" | "switch" | "case" | "break" | "continue" | "import" | "from" | "export"
-            | "use" | "mod" | "async" | "await" | "true" | "false" | "null" | "None" | "Some"
-            | "Ok" | "Err" | "self" | "Self" | "this" | "super" | "new" | "mut" | "ref" | "str"
-            | "string" | "number" | "boolean" | "void" | "int" | "float" | "bool" | "usize"
-            | "isize" | "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64"
-            | "u128" | "f32" | "f64" | "String" | "Vec" | "Option" | "Result" | "Box" | "Arc"
-            | "any" | "unknown" | "never"
-    )
 }
 
 #[cfg(test)]

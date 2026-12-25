@@ -13,14 +13,14 @@
 
 use serde::Deserialize;
 
-use crate::context::{ContextSnippet, PredictionContext, split_lines};
+use crate::context::{ContextSnippet, PredictionContext, ToWrite, split_lines};
 use crate::history::EditHunk;
 use crate::noise::find_noise;
 use crate::prose::{is_prose_file, writes_for_them};
 use crate::spans::{self, SpanReply};
 use crate::speculative::compute_region_edits;
 use crate::types::{
-    CompiledPrompt, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit, TriggerKind,
+    CompiledPrompt, DocumentUri, JumpTarget, Position, PredictionAction, PromptFormat, Range, TextEdit, TriggerKind,
 };
 
 pub const EDITABLE_REGION_START: &str = "<|editable_region_start|>";
@@ -40,6 +40,8 @@ const ZETA_RELATED_CHARS: usize = 6_000;
 
 /// Enough for a full block plus a function's worth of new lines.
 const SPAN_MAX_TOKENS: u32 = 640;
+/// Enough for a whole new file.
+const DRAFT_MAX_TOKENS: u32 = 3_000;
 
 /// Compile `ctx` into a backend-ready `CompiledPrompt` in the requested `format`.
 pub fn compile_prompt(ctx: &PredictionContext, format: PromptFormat) -> CompiledPrompt {
@@ -128,7 +130,7 @@ fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
         suffix: None,
         speculative_draft: Some(draft),
         stop: Vec::new(),
-        max_tokens: SPAN_MAX_TOKENS,
+        max_tokens: max_tokens(ctx, SPAN_MAX_TOKENS),
         alternates: Vec::new(),
     }
 }
@@ -141,6 +143,14 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
     push_with_newline(&mut prompt, &ctx.file_suffix);
     prompt.push_str(SEED_PREFIX);
 
+    if let Some(manifest) = &ctx.manifest {
+        prompt.push_str(&format!("{SEED_FILE}project\n{manifest}\n"));
+    }
+    for (_, uri, code) in ctx.to_write.iter().flat_map(describe_users) {
+        prompt.push_str(&format!("{SEED_FILE}{uri}\n"));
+        push_with_newline(&mut prompt, code);
+        prompt.push('\n');
+    }
     let mut budget = ZETA_RELATED_CHARS;
     let mut previous = None;
     for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
@@ -184,7 +194,7 @@ fn compile_zeta(ctx: &PredictionContext) -> CompiledPrompt {
         suffix: None,
         speculative_draft: None,
         stop: vec![SEED_END.to_owned()],
-        max_tokens: SPAN_MAX_TOKENS,
+        max_tokens: max_tokens(ctx, SPAN_MAX_TOKENS),
         alternates: Vec::new(),
     }
 }
@@ -255,7 +265,7 @@ fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
         suffix: None,
         speculative_draft: Some(speculative_draft),
         stop: vec![EDITABLE_REGION_END.to_owned()],
-        max_tokens: 512,
+        max_tokens: max_tokens(ctx, 512),
         alternates: Vec::new(),
     }
 }
@@ -287,7 +297,7 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
         suffix: None,
         speculative_draft: None,
         stop: Vec::new(),
-        max_tokens: 768,
+        max_tokens: max_tokens(ctx, 768),
         alternates: Vec::new(),
     }
 }
@@ -302,6 +312,12 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
             prefix.push_str(&format!("{comment} {line}\n"));
         }
     };
+    if let Some(manifest) = &ctx.manifest {
+        note("Project:", manifest);
+    }
+    for (what, uri, code) in ctx.to_write.iter().flat_map(describe_users) {
+        note(&format!("{uri} ({what})"), code);
+    }
     for snippet in ctx.cross_file_snippets.iter().chain(&ctx.definitions) {
         note(&format!("{} ({})", snippet.uri, snippet.reason), &strip_line_numbers(&snippet.content));
     }
@@ -350,7 +366,7 @@ fn compile_fim(ctx: &PredictionContext) -> CompiledPrompt {
         suffix: Some(suffix),
         speculative_draft: None,
         stop: vec!["\n\n\n".to_owned()],
-        max_tokens: 256,
+        max_tokens: max_tokens(ctx, 256),
         alternates: Vec::new(),
     }
 }
@@ -366,6 +382,9 @@ fn line_comment(language: &str) -> &'static str {
 fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
     if let Some(branch) = &ctx.git.branch {
         out.push_str(&format!("### Git Branch: {branch}\n"));
+    }
+    if let Some(manifest) = &ctx.manifest {
+        out.push_str(&format!("### Project: {manifest}"));
     }
     if let Some(diff) = &ctx.git.diff {
         out.push_str("### Uncommitted Git Diff (Workspace)\n```diff\n");
@@ -419,6 +438,12 @@ enum JumpList {
 }
 
 fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: JumpList) {
+    if let Some(to_write) = &ctx.to_write {
+        out.push_str(&describe_draft(to_write, &ctx.uri));
+        for (what, uri, code) in describe_users(to_write) {
+            out.push_str(&format!("File: {uri} ({what})\n```\n{code}\n```\n"));
+        }
+    }
     if !ctx.definitions.is_empty() {
         out.push_str("\n### Definitions\n");
         for ContextSnippet { uri, start_line, content, .. } in &ctx.definitions {
@@ -470,9 +495,13 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
         JumpList::Tagged => "\n### Other Places\n",
     });
     for (i, cand) in ctx.jump_candidates.iter().enumerate() {
-        let JumpTarget { uri, position, reason, preview } = &cand.target;
+        let JumpTarget { uri, position, reason, preview, is_new } = &cand.target;
         let reason = reason.as_deref().unwrap_or("related location");
         out.push_str(&match jumps {
+            _ if *is_new => match jumps {
+                JumpList::Coordinates => format!("- {uri}:1 (0-indexed line 0, col 0, a new file) — {reason}\n"),
+                JumpList::Tagged => format!("{JUMP_TAG}{}|> {uri} (a new file: {reason})\n", i + 1),
+            },
             JumpList::Coordinates => format!(
                 "- {uri}:{} (0-indexed line {}, col {}) — {reason}\n",
                 position.line + 1,
@@ -652,7 +681,7 @@ fn parse_fim(ctx: &PredictionContext, raw: &str, truncated: bool) -> PredictionA
     PredictionAction::Edit {
         uri: ctx.uri.clone(),
         edits: vec![TextEdit::new(Range::empty_at(ctx.cursor), inserted)],
-        next_jump: broken_place(ctx),
+        next_jump: broken_place(ctx).or_else(|| is_draft(ctx).then(|| missing_place(ctx)).flatten()),
     }
 }
 
@@ -701,7 +730,49 @@ pub(crate) fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
     if matches!(ctx.trigger, TriggerKind::Automatic | TriggerKind::Diagnostics) && mid_word && is_typing_here {
         return None;
     }
-    broken_place(ctx)
+    broken_place(ctx).or_else(|| missing_place(ctx))
+}
+
+/// The first place where something that the user's code uses is yet to be written.
+pub(crate) fn missing_place(ctx: &PredictionContext) -> Option<JumpTarget> {
+    ctx.jump_candidates.iter().find(|c| c.is_missing).map(|c| c.target.clone())
+}
+
+fn is_draft(ctx: &PredictionContext) -> bool {
+    ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_here)
+}
+
+fn max_tokens(ctx: &PredictionContext, usual: u32) -> u32 {
+    if is_draft(ctx) { usual.max(DRAFT_MAX_TOKENS) } else { usual }
+}
+
+/// What to write here, going by the code that uses it.
+fn describe_draft(to_write: &ToWrite, uri: &str) -> String {
+    let names = to_write.names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let mut out = String::from("\n### To Write\n");
+    if to_write.is_blank {
+        out.push_str(&format!(
+            "{uri} is new and empty. They write from the top down: their code already uses {names} from this file, \
+             and now they want the file itself. Write all of it, not a small edit"
+        ));
+    } else {
+        out.push_str(&format!(
+            "Their code already uses {names}, which nobody has written yet. It belongs in {uri}, {}. Write all of it, \
+             not a small edit",
+            if to_write.is_here { "at the cursor" } else { "when they get to it" }
+        ));
+    }
+    out.push_str(
+        ", so that the code that uses it works as it stands: the same names, arguments, results and error handling, \
+         and the methods and fields that it uses on those results. Really do what it is for, and leave out what \
+         nothing asks for.\n",
+    );
+    out
+}
+
+fn describe_users(to_write: &ToWrite) -> impl Iterator<Item = (&'static str, &DocumentUri, &String)> {
+    let users = to_write.users.iter().map(|(uri, code)| ("uses it", uri, code));
+    users.chain(to_write.beside.iter().map(|(uri, code)| ("next to it", uri, code)))
 }
 
 /// Turn a rewritten region into edits, or into a jump when it changes nothing worth showing.
@@ -716,16 +787,23 @@ fn action_from_rewrite(
     }
     let noise = find_noise(ctx.editable_start_line, &ctx.editable_lines, rewritten, ctx.last_edit.as_ref());
     let mut edits = Vec::new();
-    if noise.is_none() || (ctx.trigger == TriggerKind::Explicit && rewritten != ctx.editable_lines) {
+    let is_new_file = is_draft(ctx) && ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_blank);
+    if noise.is_none() || is_new_file || (ctx.trigger == TriggerKind::Explicit && rewritten != ctx.editable_lines) {
         let is_file_end = ctx.editable_end_line >= ctx.document.len();
         let all = compute_region_edits(ctx.editable_start_line, &ctx.editable_lines, rewritten, is_file_end);
         edits = drop_repeated_closers(ctx, all);
         for edit in &mut edits {
             anchor_to_cursor(ctx, edit);
         }
+        if let ([edit], true) = (edits.as_mut_slice(), is_new_file)
+            && !edit.new_text.ends_with('\n')
+        {
+            edit.new_text.push('\n');
+        }
     }
     if !edits.is_empty() {
-        let next_jump = chosen.or_else(|| broken_place(ctx));
+        let after_draft = || is_draft(ctx).then(|| missing_place(ctx)).flatten();
+        let next_jump = chosen.or_else(|| broken_place(ctx)).or_else(after_draft);
         return PredictionAction::Edit { uri: ctx.uri.clone(), edits, next_jump };
     }
     match chosen.or_else(|| idle_jump(ctx)) {
@@ -767,11 +845,14 @@ fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction
         // Fallback: if a model returned plain code instead of JSON, treat it as EditRegion.
         return parse_completion(ctx, PromptFormat::EditRegion, raw);
     };
-    let to_target = |uri, line, column, reason| JumpTarget {
-        uri,
+    // A file that is not there is one to create only if we said so.
+    let is_new = |uri: &String| ctx.jump_candidates.iter().any(|c| c.target.is_new && c.target.uri == *uri);
+    let to_target = |uri: String, line, column, reason| JumpTarget {
         position: Position::new(line, column),
         reason,
         preview: None,
+        is_new: is_new(&uri),
+        uri,
     };
     match parsed {
         StructuredResponse::Keep => {
@@ -1016,7 +1097,7 @@ mod tests {
             TriggerKind::Automatic,
         );
         let prompt = compile_prompt(&ctx, PromptFormat::EditSpan).prompt;
-        assert!(prompt.contains("<|jump_1|> src/a.rs:62 (same-file call site of modified `load`): fn main() { load(1); }"), "{prompt}");
+        assert!(prompt.contains("<|jump_1|> src/a.rs:62 (references recently edited symbol `load`): fn main() { load(1); }"), "{prompt}");
         let PredictionAction::Jump { target } = parse_completion(&ctx, PromptFormat::EditSpan, "<|jump_1|>") else {
             panic!("expected a jump");
         };

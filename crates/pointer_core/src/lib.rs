@@ -5,6 +5,9 @@ pub mod calibration;
 pub mod context;
 pub mod engine;
 pub mod history;
+mod known;
+pub mod manifest;
+pub mod missing;
 pub mod noise;
 pub mod project;
 pub mod prompt;
@@ -13,6 +16,7 @@ pub mod rebase;
 pub mod spans;
 pub mod speculative;
 pub mod types;
+pub mod words;
 pub mod workspace_index;
 
 pub use calibration::OnlineCalibrator;

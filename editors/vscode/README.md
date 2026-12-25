@@ -18,6 +18,8 @@ Suggests your next edit as you type, with the model you choose.
 | `Esc` | Turn the suggestion down |
 | `Alt+\` | Ask for a suggestion, or for a different one |
 
+You can write from the top down as well. Write `main.go` first, with calls to a config, a store and an API that don't exist yet, and `Tab` leads from one missing piece to the next. The hint names the file first, such as `Tab -> new file store/store.go`. The first `Tab` creates it and drafts what your code needs from it, the second takes the draft, and the next one goes on to the next piece. Undo takes back the draft and then the file, and closing a new file that is still empty removes it. The command **Pointer: Write What's Missing** goes to the next missing piece at any time. Pointer finds missing files in Go, TypeScript, JavaScript, Python, Rust, Java, Kotlin, Ruby and C, and leaves alone what looks like it comes from a library.
+
 ## Change or stop it
 
 Click the status bar item to change the model, test it, or turn Pointer off everywhere or for one language.

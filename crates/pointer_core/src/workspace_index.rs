@@ -276,6 +276,20 @@ impl WorkspaceIndex {
         self.files.get(uri)
     }
 
+    pub fn uris(&self) -> impl Iterator<Item = &String> {
+        self.files.keys()
+    }
+
+    /// Everything that is declared somewhere.
+    pub fn declared_names(&self) -> impl Iterator<Item = &String> {
+        self.declarations.keys()
+    }
+
+    /// Lines with `name` in them, though not all of them for one that is everywhere.
+    pub fn places_of(&self, name: &str) -> &[SymbolHit] {
+        self.inverted.get(name).map_or(&[], Vec::as_slice)
+    }
+
     pub fn file_count(&self) -> usize {
         self.files.len()
     }

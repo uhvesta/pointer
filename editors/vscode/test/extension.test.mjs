@@ -265,6 +265,31 @@ test("a jump opens a file that is relative to the workspace", async () => {
   assert.equal(host.editor().selection.active.line, 1);
 });
 
+test("Tab makes a new file, which goes away again when nothing is written in it", async () => {
+  const jump = { kind: "jump", target: { uri: "store/sql/sql.go", position: at(0, 0), reason: "write `Open` for main.go", is_new: true } };
+  const draft = editAction("store/sql/sql.go", [edit(at(0, 0), at(0, 0), "package sql\n")]);
+  const { host, handle, messages } = await start({ files: { "main.go": "sql.Open()\n" }, actions: [jump, draft, jump, draft] });
+  await host.open("main.go");
+  await host.type("x");
+  assert.match(host.editor().labels().join(), /Tab -> new file store\/sql\/sql\.go \(write `Open` for main\.go\)/);
+  assert.match(handle.getStatusBarText(), /new file store\/sql\/sql\.go/);
+  assert.deepEqual(host.names(), ["main.go"]);
+  await host.tab();
+  assert.equal(host.editor().document.uri.fsPath, `${ROOT}/store/sql/sql.go`);
+  await waitFor(() => host.ghost() === "package sql\n");
+  await host.closeTab("store/sql/sql.go");
+  assert.deepEqual(host.names(), ["main.go"]);
+  assert.equal((await messages("pointer/didClose")).at(-1).uri, "store/sql/sql.go");
+
+  await host.open("main.go");
+  await host.vscode.commands.executeCommand("pointer.nextMissing");
+  assert.equal((await messages("pointer/predict")).at(-2).trigger, "missing");
+  await waitFor(() => host.ghost() === "package sql\n");
+  await host.tab();
+  await host.closeTab("store/sql/sql.go");
+  assert.deepEqual(host.names(), ["main.go", "store/sql/sql.go"]);
+});
+
 test("escape reports a rejection and typing past a suggestion reports it ignored", async () => {
   const action = editAction("a.rs", [edit(at(1, 0), at(1, 3), "new")]);
   const { host, messages } = await start({ files: { "a.rs": "a\nold\n" }, actions: [action, action] });

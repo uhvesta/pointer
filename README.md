@@ -61,6 +61,8 @@ Then click **Pointer** in the status bar and choose a model. Pointer asks for an
 
 When an edit breaks code elsewhere, such as a new field that two callers don't set, `Tab` goes to each place in turn and offers the repair there. In text for people, such as a README, Pointer carries a rename through and completes code and tables, but it leaves your sentences to you unless you ask with `Alt+\`.
 
+You can write from the top down as well. Write `main.go` first, with calls to a config, a store and an API that don't exist yet, and `Tab` leads from one missing piece to the next. The hint names the file first, such as `Tab -> new file store/store.go`. The first `Tab` creates it and drafts what your code needs from it, the second takes the draft, and the next one goes on to the next piece. Undo takes back the draft and then the file, and closing a new file that is still empty removes it. The command **Pointer: Write What's Missing**, or `:PointerMissing` in Neovim, goes to the next missing piece at any time. Pointer finds missing files in Go, TypeScript, JavaScript, Python, Rust, Java, Kotlin, Ruby and C, and leaves alone what looks like it comes from a library.
+
 The status bar item is also where you change or test the model, and turn Pointer off everywhere or for one language.
 
 ### Neovim (0.9 or later)
@@ -84,7 +86,7 @@ Then add `editors/nvim`, for example with `lazy.nvim`:
 
 It finds the `pointerd` in the same checkout, or else on your `PATH`. Set the API key in the shell that starts Neovim. Then run `:checkhealth pointer`: it tries the model and says what is missing.
 
-The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one, or for a different one. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
+The keys are `<Tab>`, `<M-Right>`, `<M-Down>`, `<C-]>` to turn a suggestion down and `<M-\>` to ask for one, or for a different one. In Neovim a new file is only a buffer until you write it. `:PointerToggle` turns suggestions on and off, `:PointerBackend` changes the model, and `disabled_filetypes` leaves whole languages out. `require("pointer").statusline()` is there for your status line.
 
 ### Choose a model
 

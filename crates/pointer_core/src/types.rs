@@ -91,6 +91,9 @@ pub enum TriggerKind {
     /// The language server has just reported errors, with nothing on screen and nothing asked.
     /// Answered without the model.
     Diagnostics,
+    /// Go to the next thing that the code uses and that nobody has written yet. Answered without
+    /// the model.
+    Missing,
 }
 
 /// A predicted cursor jump target (either in the current file or another file).
@@ -103,6 +106,9 @@ pub struct JumpTarget {
     /// Preview snippet of the target line(s) for UI hints (e.g. Neovim virtual text / RSCode status).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// There is no such file yet. Going there creates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_new: bool,
 }
 
 /// The kind of prediction returned to an editor.

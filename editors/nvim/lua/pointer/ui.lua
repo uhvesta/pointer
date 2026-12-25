@@ -14,6 +14,12 @@ end
 setup_highlights()
 
 -- Convert 0-indexed Unicode char column to 0-indexed byte offset safely (works on Neovim 0.9+).
+-- Where <Tab> leads: `src/a.ts:12`, or `new file src/b.ts` for one that is not there yet.
+function M.place_of(target)
+  if target.is_new then return "new file " .. target.uri end
+  return string.format("%s:%d", target.uri, target.position.line + 1)
+end
+
 function M.char_to_byte_col(bufnr, line0, char_col)
   local line = vim.api.nvim_buf_get_lines(bufnr, line0, line0 + 1, false)[1] or ""
   if char_col <= 0 then return 0 end
@@ -90,7 +96,7 @@ function M.render_prediction(bufnr, pred)
           end
           if is_last and action.next_jump then
             local j = action.next_jump
-            local hint = string.format("  ⇥ next: %s:%d", j.uri, j.position.line + 1)
+            local hint = "  ⇥ next: " .. M.place_of(j)
             if #virt_lines > 0 then
               table.insert(virt_lines, { { hint, "PointerJumpHint" } })
             else
@@ -122,7 +128,7 @@ function M.render_prediction(bufnr, pred)
           if is_last and action.next_jump then
             local j = action.next_jump
             vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, 0, {
-              virt_text = { { string.format("  ⇥ next: %s:%d", j.uri, j.position.line + 1), "PointerJumpHint" } },
+              virt_text = { { "  ⇥ next: " .. M.place_of(j), "PointerJumpHint" } },
               virt_text_pos = "eol",
             })
           end
@@ -144,7 +150,7 @@ function M.render_prediction(bufnr, pred)
           if is_last and action.next_jump then
             local j = action.next_jump
             table.insert(virt_lines, {
-              { string.format("  ⇥ next: %s:%d", j.uri, j.position.line + 1), "PointerJumpHint" },
+              { "  ⇥ next: " .. M.place_of(j), "PointerJumpHint" },
             })
           end
           local opts = {
@@ -165,9 +171,8 @@ function M.render_prediction(bufnr, pred)
     local cursor = vim.api.nvim_win_get_cursor(0)
     local cur_line = math.max(0, cursor[1] - 1)
     local label = string.format(
-      "  ⇥ Tab -> %s:%d%s",
-      target.uri,
-      target.position.line + 1,
+      "  ⇥ Tab -> %s%s",
+      M.place_of(target),
       target.reason and (" (" .. target.reason .. ")") or ""
     )
     vim.api.nvim_buf_set_extmark(bufnr, ns, cur_line, 0, {

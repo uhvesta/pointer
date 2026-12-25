@@ -125,7 +125,7 @@ impl AnthropicBackend {
         let mut headers = vec![("anthropic-version", "2023-06-01")];
         headers.extend(key.iter().map(|key| ("x-api-key", key.as_str())));
         let url = join_url(&self.config.base_url, "messages");
-        let reply = self.http.text(&url, &headers, &self.body(prompt), cancel, |event, reply: &mut Reply| {
+        let reply = self.http.text(&url, &headers, &self.body(prompt), prompt.max_tokens, cancel, |event, reply: &mut Reply| {
             // Only text counts: thinking arrives as deltas of another type.
             if event["delta"]["type"] == "text_delta" {
                 reply.push(&event["delta"]["text"]);

@@ -10,6 +10,8 @@
  */
 
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { installExtension, openWindow, pause, startModel, stop, takePictures, until } from "./window.mjs";
 
 const PROJECT = {
@@ -73,6 +75,51 @@ async function tabGoesThroughWhatAnEditBroke(editor, model) {
   }
 }
 
+/** Write `main.go` first, and let Tab lead through what it needs. */
+async function tabWritesTheFilesThatMainNeeds(_, model) {
+  model.rules = [];
+  model.drafts = {
+    "config/config.go": 'package config\n\ntype Config struct {\n\tPath string\n}\n\nfunc Load() Config {\n\treturn Config{Path: "todo.db"}\n}',
+    "store/store.go": "package store\n\nfunc Open(path string) error {\n\treturn nil\n}",
+  };
+  const settings = { "pointer.configPath": model.config, "editor.autoClosingBrackets": "never", "editor.autoIndent": "none" };
+  const editor = await openWindow({ files: { "go.mod": "module todo\n", "main.go": "" }, settings });
+  const onDisk = (name) => existsSync(path.join(editor.folder, name));
+  await editor.open("main.go");
+  await editor.page.click(".editor-instance .view-lines");
+  const main = 'package main\n\nimport (\n"todo/config"\n"todo/store"\n)\n\nfunc main() {\ncfg := config.Load()\nstore.Open(cfg.Path)\n}';
+  await editor.type(main, 15);
+  await until(async () => /Tab -> new file config\/config\.go/.test(await editor.status()), "the offer to create config.go");
+  const drawn = (await editor.lines()).join("\n");
+  assert.match(drawn, /}.*Tab -> new file config\/config\.go \(write `Load` for main\.go\)/);
+  assert.ok(!onDisk("config"), "nothing is created before Tab");
+
+  await editor.press("Tab");
+  await until(async () => (await editor.ghost()).includes("func Load() Config"), "the draft of config.go");
+  assert.ok(model.prompts.at(-1).includes("cfg := config.Load()"));
+  await editor.press("Tab");
+  await until(async () => (await editor.lines())[6] === "func Load() Config {", "Tab to accept the draft");
+  await until(async () => /Tab -> new file store\/store\.go/.test(await editor.status()), "the offer to create store.go");
+  await editor.press("Tab");
+  await until(async () => (await editor.ghost()).includes("func Open(path string) error"), "the draft of store.go");
+
+  // Not wanted after all: closing it takes the empty file away.
+  await editor.press("Escape");
+  assert.ok(onDisk("store/store.go"));
+  await editor.page.click(".tab.active .tab-actions .action-label");
+  await until(() => !onDisk("store"), "the unused file and its folder to go away");
+
+  // Undo takes back the draft, and then the file.
+  await until(async () => (await editor.lines())[0] === "package config", "config.go to be on screen again");
+  await editor.press("Control+Z");
+  await until(async () => (await editor.lines()).join("") === "", "undo to take back the draft");
+  await editor.press("Control+Z");
+  await until(() => !onDisk("config/config.go"), "undo to take back the file");
+  await until(async () => (await editor.lines())[0] === "package main", "main.go to be on screen again");
+  await pause(1_000);
+  assert.doesNotMatch(await editor.status(), /Tab ->/, "what they didn't want is not offered again");
+}
+
 async function theFirstRunLeadsToAModel() {
   const editor = await openWindow({ files: { "a.ts": "let a = 1;\n" } });
   await until(async () => (await editor.messages()).some((text) => /needs a model/.test(text)), "the offer to choose a model");
@@ -86,7 +133,7 @@ try {
   installExtension();
   const model = await startModel();
   const editor = await openWindow({ files: PROJECT, settings: { "pointer.configPath": model.config } });
-  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, theFirstRunLeadsToAModel];
+  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, tabWritesTheFilesThatMainNeeds, theFirstRunLeadsToAModel];
   for (const step of steps) {
     await step(editor, model);
     console.log(`ok   ${step.name.replaceAll(/([A-Z])/g, " $1").toLowerCase()}`);

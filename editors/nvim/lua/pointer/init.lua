@@ -149,7 +149,7 @@ end
 
 -- Someone who asks for a suggestion gets an answer, even when there is none.
 local function answer(kind, text)
-  if kind == "explicit" then vim.notify("[pointer.nvim] " .. text, vim.log.levels.INFO) end
+  if kind == "explicit" or kind == "missing" then vim.notify("[pointer.nvim] " .. text, vim.log.levels.INFO) end
 end
 
 function M.trigger(kind)
@@ -169,6 +169,10 @@ function M.trigger(kind)
 
   local uri = buf_uri(bufnr)
   local pos = cursor_pos(bufnr)
+  -- In Normal mode the cursor can't go behind the last character, so there it is at the end.
+  local line = vim.api.nvim_get_current_line()
+  local length = ui.byte_to_char_col(bufnr, pos.line, #line)
+  if vim.api.nvim_get_mode().mode == "n" and pos.column + 1 == length then pos.column = length end
   local my_id
   my_id = rpc.request("pointer/predict", {
     uri = uri,
@@ -204,12 +208,12 @@ function M.trigger(kind)
       if kind == "diagnostics" then return end
       active_prediction = nil
       ui.clear(bufnr)
-      return answer(kind, "No suggestion here.")
+      return answer(kind, kind == "missing" and "Everything that your open files use is there." or "No suggestion here.")
     end
     active_prediction = pred
     active_bufnr = bufnr
     ui.render_prediction(bufnr, pred)
-    if is_wanted then M.accept_or_jump() end
+    if is_wanted or kind == "missing" then M.accept_or_jump() end
   end)
   in_flight_req_id = my_id
 end
@@ -333,6 +337,14 @@ function M.accept_or_jump()
     vim.cmd("normal! m'") -- so that <C-o> comes back
     if target.uri ~= current_uri then
       vim.cmd.edit(vim.fn.fnameescape(target.uri))
+    end
+    if target.is_new then
+      -- Nothing is on disk until they write the buffer, and then its folder has to be there.
+      vim.api.nvim_create_autocmd("BufWritePre", {
+        buffer = vim.api.nvim_get_current_buf(),
+        once = true,
+        callback = function(ev) vim.fn.mkdir(vim.fn.fnamemodify(ev.match, ":p:h"), "p") end,
+      })
     end
     local cur_buf = vim.api.nvim_get_current_buf()
     local target_line0 = math.max(0, math.min((target.position.line or 0), vim.api.nvim_buf_line_count(cur_buf) - 1))
@@ -746,6 +758,9 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("PointerTune", function(args)
     M.configure(parse_tune_arg(args.args))
   end, { nargs = "+", desc = "Tune Pointer hyperparameters live (JSON or key=val)" })
+  vim.api.nvim_create_user_command("PointerMissing", function()
+    M.trigger("missing")
+  end, { desc = "Go and write the next thing that the code uses and that isn't there yet" })
   vim.api.nvim_create_user_command("PointerTrigger", function()
     M.trigger("explicit")
   end, { desc = "Explicitly trigger Pointer prediction" })

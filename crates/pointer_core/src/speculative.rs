@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn a_jump_in_the_same_file_moves_with_the_edit_before_it() {
-        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(3, 0), reason: None, preview: None };
+        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(3, 0), reason: None, preview: None, is_new: false };
         let mut made = made("p1", "x\ny\nz\ncall", Position::new(0, 1), "1\n2");
         let PredictionAction::Edit { next_jump, .. } = &mut made.prediction.action else { panic!() };
         *next_jump = Some(target);
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn a_prefetched_edit_is_dropped_when_the_file_has_changed() {
-        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(0, 0), reason: None, preview: None };
+        let target = JumpTarget { uri: "a.rs".into(), position: Position::new(0, 0), reason: None, preview: None, is_new: false };
         let take = |lines: &str| {
             let mut cache = SpeculativeCache::default();
             cache.store_prefetched(&target, made("p1", "a\nb", Position::new(1, 1), "!"));
