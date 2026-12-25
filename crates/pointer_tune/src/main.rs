@@ -7,7 +7,7 @@ use anyhow::Result;
 use pointer_backends::{BackendRegistry, PointerConfig};
 use pointer_core::PromptFormat;
 use pointer_tune::{
-    ExportFormat, RecipeTarget, compare_backends, evaluate_backend, export_dataset, format_bench, format_context, missing_context,
+    ExportFormat, RecipeTarget, baseline, compare_backends, evaluate_backend, export_dataset, format_bench, format_context, missing_context,
     format_comparison_table, generate_recipe, load_trajectories, replay_trajectories, run_bench,
 };
 
@@ -117,7 +117,7 @@ fn main() -> Result<()> {
             if names.is_empty() {
                 names.push(registry.active_name().to_owned());
             }
-            let mut reports = Vec::new();
+            let mut reports = vec![baseline()?];
             for name in names {
                 eprintln!("running {name} ...");
                 reports.push(run_bench(&registry.switch(&name)?, repeat)?);

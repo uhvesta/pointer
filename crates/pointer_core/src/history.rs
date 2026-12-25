@@ -258,6 +258,18 @@ impl EditHistory {
         symbols
     }
 
+    /// The lines written in each of the last `limit` hunks, newest first, with the symbols that
+    /// changed in the hunks after it.
+    pub fn lines_with_later_changes(&self, limit: usize) -> Vec<(DocumentUri, Vec<String>, BTreeSet<String>)> {
+        let mut later = BTreeSet::new();
+        let mut found = Vec::new();
+        for hunk in self.recent_hunks(limit).into_iter().rev() {
+            found.push((hunk.uri.clone(), hunk.new_lines.clone(), later.clone()));
+            later.extend(hunk.changed_symbols());
+        }
+        found
+    }
+
     /// Names whose declaration was removed or renamed across the last `limit` hunks.
     pub fn recent_removed_declarations(&self, limit: usize) -> BTreeSet<String> {
         self.recent_hunks(limit).into_iter().flat_map(EditHunk::removed_declarations).collect()

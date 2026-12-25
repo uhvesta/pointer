@@ -37,6 +37,8 @@ pub(crate) enum Event {
     Predict(Request),
     /// The reader answered a newer editor request by itself, from the cache.
     AnsweredElsewhere,
+    /// A jump is on screen that no model was asked for. Ask for the edit at the other end.
+    FetchAhead,
     Cancel(Value),
     Landed {
         ticket: u64,
@@ -118,6 +120,7 @@ impl<W: Write> Dispatcher<W> {
             match event {
                 Ok(Event::Predict(request)) => self.predict(request),
                 Ok(Event::AnsweredElsewhere) => self.withdraw_waiting(),
+                Ok(Event::FetchAhead) => self.fetch_ahead(),
                 Ok(Event::Cancel(id)) => {
                     if self.waiting.as_ref().is_some_and(|w| w.request.id == id) {
                         self.withdraw_waiting();
@@ -133,6 +136,14 @@ impl<W: Write> Dispatcher<W> {
             self.launch_waiting(now);
         }
         self.drop_flights(|_| true);
+    }
+
+    fn fetch_ahead(&mut self) {
+        let next = self.state.lock().expect("daemon mutex").engine.prepare_prefetch();
+        if let Some((target, prepared)) = next.filter(|_| self.threads < MAX_THREADS) {
+            self.drop_flights(|flight| flight.prefetch.is_some());
+            self.launch(prepared, Some(target));
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {

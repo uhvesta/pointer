@@ -37,6 +37,8 @@ local active_bufnr = nil
 -- was made for other text, so <Tab> must not apply it.
 local outdated = false
 local tidy_timer = nil
+local errors_timer = nil
+local last_edit_at = 0
 local applying_edit = false
 local buf_versions = {}
 local last_synced_tick = {}
@@ -216,6 +218,20 @@ local function mark_outdated(bufnr)
     outdated = false
     active_prediction = nil
     ui.clear(bufnr)
+  end))
+end
+
+-- Errors arrive well after the last key and the answer to it. When there was nothing to suggest,
+-- they may show where to go next.
+local function errors_changed()
+  local since_edit = (vim.uv or vim.loop).now() - last_edit_at
+  if last_edit_at == 0 or since_edit > 30000 or not config.auto_trigger then return end
+  errors_timer = errors_timer or (vim.uv or vim.loop).new_timer()
+  errors_timer:stop()
+  errors_timer:start(math.max(200, 600 - since_edit), 0, vim.schedule_wrap(function()
+    if in_flight_req_id then return errors_changed() end
+    local mode = vim.api.nvim_get_mode().mode
+    if not active_prediction and (mode == "n" or mode == "i") then M.trigger("diagnostics") end
   end))
 end
 
@@ -558,6 +574,7 @@ function M.setup(opts)
       })
       names.look_up_soon(ev.buf, buf_uri(ev.buf), cursor_pos(ev.buf))
       if not applying_edit then
+        last_edit_at = (vim.uv or vim.loop).now()
         mark_outdated(ev.buf)
         if config.auto_trigger then
           M.trigger("automatic")
@@ -625,6 +642,7 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       sync_diagnostics(ev.buf)
+      errors_changed()
     end,
   })
 

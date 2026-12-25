@@ -304,7 +304,8 @@ fn read_requests<R: BufRead, W: Write + Send + 'static>(
                 let Some(id) = req.id else { continue };
                 match predict_now(state, &id, framing, &req.params) {
                     Ok(Ok(prediction)) => {
-                        let _ = events.send(Event::AnsweredElsewhere);
+                        let is_about_errors = req.params["trigger"] == "diagnostics";
+                        let _ = events.send(if is_about_errors { Event::FetchAhead } else { Event::AnsweredElsewhere });
                         write_shared(writer, &RpcResponse::ok(id, serde_json::to_value(prediction)?), framing);
                     }
                     Ok(Err(request)) => {

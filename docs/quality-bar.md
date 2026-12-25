@@ -96,6 +96,9 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY, GEMINI_API_KEY
 ./target/release/pointer-tune bench --backends claude-haiku,openai,gemini-flash --show
 ```
 
+The first line of the result is what a model scores that never suggests anything: no edits, all of the
+quiet cases, and all of the jumps, because pointer finds those by itself. Read a real score against it.
+
 For a local model, start it first and name `zeta` instead (see the README). One run is 33 requests
 of up to a few thousand tokens per backend. `--show` prints every answer that wasn't right, which is
 the place to start when a number is low. The cases are in `crates/pointer_tune/bench/cases.txt`; add

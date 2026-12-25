@@ -523,6 +523,7 @@ impl WorkspaceContext {
                 .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
                 .flatten()
                 .collect(),
+            written: history.lines_with_later_changes(config.history_hunks),
         };
         // Adding a parameter called `id` changes no name long enough to search for, but it does
         // change every caller.
@@ -698,10 +699,12 @@ impl WorkspaceContext {
 
         // An error counts as the user's own doing when it, or its line, names something they edited.
         let enclosing_names = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
-        let is_broken_by_edit = |diag: &Diagnostic, line: Option<&String>| {
+        let is_broken_by_edit = |uri: &str, diag: &Diagnostic, line: Option<&String>| {
+            // They know about an error in a line that they have just written themselves.
+            let changed = line.and_then(|line| broken.changed_since(uri, line)).unwrap_or(changed_symbols);
             let mentions = |text: &str| {
-                first_matching_symbol(text, changed_symbols).is_some()
-                    || (!changed_symbols.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
+                first_matching_symbol(text, changed).is_some()
+                    || (!changed.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
             };
             diag.severity == DiagnosticSeverity::Error
                 && (mentions(&diag.message) || line.is_some_and(|l| mentions(l)))
@@ -720,7 +723,7 @@ impl WorkspaceContext {
                         preview,
                     },
                     score,
-                    broken_by_edit: is_broken_by_edit(diag, active.lines.get(diag.range.start.line)),
+                    broken_by_edit: is_broken_by_edit(&active.uri, diag, active.lines.get(diag.range.start.line)),
                 });
             }
         }
@@ -803,11 +806,11 @@ impl WorkspaceContext {
                     target: JumpTarget {
                         uri: other.uri.clone(),
                         position: diag.range.start,
-                        reason: Some(format!("cross-file {}: {}", severity_label(diag.severity), diag.message)),
+                        reason: Some(format!("{}: {}", severity_label(diag.severity), diag.message)),
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
                     },
                     score,
-                    broken_by_edit: is_broken_by_edit(diag, other.lines.get(line)),
+                    broken_by_edit: is_broken_by_edit(other_uri, diag, other.lines.get(line)),
                 });
                 raw_snippets.push(make_window_snippet(
                     &other.uri,
@@ -953,7 +956,11 @@ impl WorkspaceContext {
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.target.uri.cmp(&b.target.uri)));
         let mut deduped: Vec<JumpCandidate> = Vec::new();
         for cand in candidates {
-            if deduped.iter().any(|d| d.target.uri == cand.target.uri && d.target.position.line.abs_diff(cand.target.position.line) <= 2) {
+            let is_same_place = |d: &&mut JumpCandidate| {
+                d.target.uri == cand.target.uri && d.target.position.line.abs_diff(cand.target.position.line) <= 2
+            };
+            if let Some(same) = deduped.iter_mut().find(is_same_place) {
+                same.broken_by_edit |= cand.broken_by_edit;
                 continue;
             }
             deduped.push(cand);
@@ -1054,9 +1061,19 @@ struct Broken {
     /// Names that are gone. Every use of one is broken.
     names: BTreeSet<String>,
     breakages: Vec<Breakage>,
+    /// What the user wrote lately, newest first, with the names they have changed since.
+    written: Vec<(DocumentUri, Vec<String>, BTreeSet<String>)>,
 }
 
 impl Broken {
+    /// The names changed since the user wrote `line`, if they wrote it lately.
+    fn changed_since(&self, uri: &str, line: &str) -> Option<&BTreeSet<String>> {
+        let is_there = |(in_uri, lines, _): &&(DocumentUri, Vec<String>, BTreeSet<String>)| {
+            in_uri == uri && lines.iter().any(|l| l == line)
+        };
+        self.written.iter().find(is_there).map(|(_, _, changed)| changed)
+    }
+
     fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {
         self.names.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
     }

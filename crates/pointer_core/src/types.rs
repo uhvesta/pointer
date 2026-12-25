@@ -88,6 +88,9 @@ pub enum TriggerKind {
     Explicit,
     AfterAccept,
     CursorMove,
+    /// The language server has just reported errors, with nothing on screen and nothing asked.
+    /// Answered without the model.
+    Diagnostics,
 }
 
 /// A predicted cursor jump target (either in the current file or another file).

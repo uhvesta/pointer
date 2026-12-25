@@ -36,9 +36,9 @@ struct Case {
     others: Vec<(String, String)>,
     /// Files of the project that are not open.
     on_disk: Vec<(String, String)>,
-    /// What the prompt has to hold.
     /// What a language server would say: a name, and where it or its type is declared.
     declared: Vec<(String, String, usize)>,
+    /// What the prompt has to hold.
     needs: Vec<String>,
     before: Option<String>,
     now: String,
@@ -73,9 +73,12 @@ pub struct CaseResult {
 pub struct BenchReport {
     pub backend: String,
     pub cases: Vec<CaseResult>,
-    /// Of the cases that want an edit or a jump, how many got exactly that.
+    /// Of the cases that want an edit, how many got exactly that.
     pub right: f32,
-    /// Of the suggestions shown, how many were exactly right.
+    /// Of the cases that want a jump, how many got it. Pointer finds these without the model, so
+    /// they say only that the model doesn't get in the way.
+    pub jumps: f32,
+    /// Of the edits and other suggestions shown, those jumps aside, how many were exactly right.
     pub precision: f32,
     /// Of the cases that want nothing, how many got nothing.
     pub quiet: f32,
@@ -267,58 +270,69 @@ fn run_case(backend: &Arc<dyn PredictionBackend>, case: &Case) -> CaseResult {
 pub fn run_bench(backend: &Arc<dyn PredictionBackend>, repeat: usize) -> Result<BenchReport> {
     let cases = parse_cases(CASES)?;
     let mut results = Vec::new();
-    let (mut wanting, mut right, mut quiet, mut kept_quiet) = (0, 0, 0, 0);
+    // Out of how many, and how many of them were right.
+    let (mut edits, mut jumps, mut quiet) = ((0, 0), (0, 0), (0, 0));
     for case in cases.iter().cycle().take(cases.len() * repeat.max(1)) {
         let result = run_case(backend, case);
         let is_right = usize::from(result.outcome == Outcome::Right);
-        if case.want == Want::Quiet {
-            quiet += 1;
-            kept_quiet += is_right;
-        } else {
-            wanting += 1;
-            right += is_right;
-        }
+        let (total, right) = match case.want {
+            Want::Text(_) => &mut edits,
+            Want::Jump(..) => &mut jumps,
+            Want::Quiet => &mut quiet,
+        };
+        *total += 1;
+        *right += is_right;
         results.push(result);
     }
     let missed = |r: &&CaseResult| matches!(r.outcome, Outcome::Close | Outcome::Wrong);
-    let shown = right + results.iter().filter(missed).count();
+    let shown = edits.1 + results.iter().filter(missed).count();
     let mut latencies: Vec<u64> =
         results.iter().filter(|r| r.outcome != Outcome::Failed).map(|r| r.latency_ms).collect();
     latencies.sort_unstable();
     let percentile = |p: usize| latencies.get(latencies.len() * p / 100).copied().unwrap_or(0);
-    let share = |part: usize, whole: usize| if whole == 0 { 0.0 } else { part as f32 / whole as f32 };
+    let share = |(whole, part): (usize, usize)| if whole == 0 { 0.0 } else { part as f32 / whole as f32 };
     Ok(BenchReport {
         backend: backend.name().to_owned(),
-        right: share(right, wanting),
-        precision: share(right, shown),
-        quiet: share(kept_quiet, quiet),
+        right: share(edits),
+        jumps: share(jumps),
+        precision: share((shown, edits.1)),
+        quiet: share(quiet),
         p50_latency_ms: percentile(50),
         p90_latency_ms: percentile(90),
         cases: results,
     })
 }
 
+/// What a model scores that never suggests anything. Any real score has to be read against this.
+pub fn baseline() -> Result<BenchReport> {
+    let silent: Arc<dyn PredictionBackend> =
+        Arc::new(MockBackend::new("(says nothing)", PromptFormat::EditSpan, "<|marker_1|><|marker_1|>"));
+    run_bench(&silent, 1)
+}
+
 pub fn format_bench(reports: &[BenchReport], show: bool) -> String {
     let mut out = format!(
-        "{:<20} {:>7} {:>10} {:>7} {:>8} {:>8} {:>7}\n",
-        "backend", "right", "precision", "quiet", "p50", "p90", "failed"
+        "{:<20} {:>7} {:>10} {:>7} {:>7} {:>8} {:>8} {:>7}\n",
+        "backend", "right", "precision", "quiet", "jumps", "p50", "p90", "failed"
     );
     for report in reports {
         let failed = report.cases.iter().filter(|c| c.outcome == Outcome::Failed).count();
         out.push_str(&format!(
-            "{:<20} {:>6.0}% {:>9.0}% {:>6.0}% {:>5} ms {:>5} ms {:>7}\n",
+            "{:<20} {:>6.0}% {:>9.0}% {:>6.0}% {:>6.0}% {:>5} ms {:>5} ms {:>7}\n",
             report.backend,
             report.right * 100.0,
             report.precision * 100.0,
             report.quiet * 100.0,
+            report.jumps * 100.0,
             report.p50_latency_ms,
             report.p90_latency_ms,
             failed
         ));
     }
     out.push_str(
-        "\nright: exactly the wanted edit or jump. precision: right among the suggestions shown.\n\
-         quiet: nothing shown where nothing was wanted.\n",
+        "\nright: exactly the wanted edit. precision: right among the edits shown.\n\
+         quiet: nothing shown where nothing was wanted.\n\
+         jumps: pointer finds these by itself, so they say little about the model.\n",
     );
     for report in reports {
         let mut by_outcome: BTreeMap<&str, Vec<&CaseResult>> = BTreeMap::new();
@@ -367,8 +381,12 @@ mod tests {
             let region = &prompt.prompt[prompt.prompt.rfind("<|marker_1|>").unwrap()..];
             let last_tag = &region[region.rfind("<|marker_").unwrap()..][..region.len() - region.rfind("<|marker_").unwrap()];
             let last_tag = &last_tag[..last_tag.find("|>").unwrap() + 2];
-            let code: Vec<&str> = region.lines().filter(|l| !l.starts_with("<|marker_") && !l.contains("<[fim")).collect();
-            let code = code.join("\n");
+            // On a line of its own, or right in front of the code.
+            let own_line = if self.format == PromptFormat::Zeta2_1 { "" } else { "\n" };
+            let mut code = region.split("<[fim").next().unwrap().to_owned();
+            for number in 1..100 {
+                code = code.replace(&format!("<|marker_{number}|>{own_line}"), "").replace(&format!("<|marker_{number}|>"), "");
+            }
             let case = self
                 .cases
                 .iter()
@@ -388,7 +406,7 @@ mod tests {
                         None => "<|marker_1|><|marker_1|>".to_owned(),
                     }
                 }
-                Want::Text(wanted) => format!("<|marker_1|>\n{}\n{last_tag}", wanted[0].trim_end()),
+                Want::Text(wanted) => format!("<|marker_1|>{own_line}{}\n{last_tag}", wanted[0].trim_end()),
             };
             Ok(BackendCompletion::new(reply, "oracle", 1))
         }
@@ -412,6 +430,23 @@ mod tests {
             let lacking: Vec<_> =
                 missing_context(format).unwrap().into_iter().filter(|(_, missing)| !missing.is_empty()).collect();
             assert!(lacking.is_empty(), "{format:?}: {lacking:#?}");
+        }
+    }
+
+    #[test]
+    fn a_silent_model_gets_nothing_for_edits_and_stops_no_jumps() {
+        let ways = [
+            (PromptFormat::EditSpan, "<|marker_1|><|marker_1|>"),
+            (PromptFormat::Zeta2_1, "<|marker_1|><|marker_1|>"),
+            (PromptFormat::EditRegion, "<|keep|>"),
+            (PromptFormat::StructuredJson, "{\"action\":\"keep\"}"),
+            (PromptFormat::Fim, ""),
+        ];
+        for (format, reply) in ways {
+            let silent: Arc<dyn PredictionBackend> = Arc::new(MockBackend::new("silent", format, reply));
+            let report = run_bench(&silent, 1).unwrap();
+            let scores = (report.right, report.precision, report.quiet, report.jumps);
+            assert_eq!(scores, (0.0, 0.0, 1.0, 1.0), "{format:?}");
         }
     }
 

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::OnlineCalibrator;
 use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
 use crate::history::{EditHistory, EditHistoryConfig};
-use crate::prompt::{compile_prompt, parse_reply};
+use crate::prompt::{compile_prompt, idle_jump, parse_reply};
 use crate::rebase::{apply_all, carry_position, moved_by, text_between};
 use crate::speculative::{
     Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated,
@@ -699,10 +699,14 @@ impl PointerEngine {
         let doc_version = self.workspace.document(uri).map_or(0, |d| d.version);
 
         // After a dismissal, stay quiet on that line until something changes.
-        if trigger == TriggerKind::Automatic
+        if matches!(trigger, TriggerKind::Automatic | TriggerKind::Diagnostics)
             && self.dismissed_at.as_ref() == Some(&(uri.to_owned(), doc_version, cursor.line))
         {
             return Some(self.keep_prediction(doc_version, 0));
+        }
+
+        if trigger == TriggerKind::Diagnostics {
+            return Some(self.point_at_breakage(uri, cursor));
         }
 
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
@@ -767,6 +771,24 @@ impl PointerEngine {
         }
 
         None
+    }
+
+    /// Offer to go to what the user's last edits broke. Errors arrive after the reply to the last
+    /// key did, and this needs no second one.
+    fn point_at_breakage(&mut self, uri: &str, cursor: Position) -> Prediction {
+        let ctx = self.build_context(uri, cursor, TriggerKind::Diagnostics);
+        let target = ctx.and_then(|ctx| idle_jump(&ctx));
+        let version = self.workspace.document(uri).map_or(0, |d| d.version);
+        let mut prediction = self.keep_prediction(version, 0);
+        if let Some(target) = target {
+            let action = PredictionAction::Jump { target };
+            let text = self.text_of(uri);
+            if !self.is_unwanted(&action, &text) {
+                prediction = Prediction { action, confidence: 0.9, ..prediction };
+                self.cache.set_shown(Some(prediction.clone()), text);
+            }
+        }
+        prediction
     }
 
     fn text_of(&self, uri: &str) -> Arc<Vec<String>> {
@@ -1355,6 +1377,46 @@ mod tests {
         let again = engine.predict("a.rs", at, TriggerKind::Explicit).unwrap();
         assert_eq!((&again.id, inserted(&again)), (&first.id, Some("ompute(items);")));
         assert!(engine.try_fast_predict("a.rs", at, TriggerKind::Automatic).is_some());
+    }
+
+    fn error_at(line: usize, message: &str) -> Diagnostic {
+        Diagnostic {
+            range: crate::types::Range::empty_at(Position::new(line, 0)),
+            severity: crate::types::DiagnosticSeverity::Error,
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    #[test]
+    fn errors_that_come_late_point_at_what_the_edit_broke_without_the_model() {
+        let mut engine = engine("never asked", "a: u8,");
+        engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n    make(Thing)\n}", 1);
+        engine.did_change("a.rs", "a: u8,\nwanted: u8,", 2);
+        let cursor = Position::new(1, 11);
+        let ask = |engine: &mut PointerEngine| engine.predict("a.rs", cursor, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(ask(&mut engine).action, PredictionAction::Keep);
+        engine.did_update_diagnostics("b.rs", vec![error_at(1, "missing field `wanted`")]);
+        let offered = ask(&mut engine);
+        let PredictionAction::Jump { target } = &offered.action else { panic!("{offered:?}") };
+        assert_eq!((target.uri.as_str(), target.position.line), ("b.rs", 1));
+        engine.record_feedback(&offered.id, FeedbackOutcome::Rejected);
+        assert_eq!(ask(&mut engine).action, PredictionAction::Keep);
+    }
+
+    #[test]
+    fn an_error_in_a_line_the_user_just_wrote_is_not_news_to_them() {
+        let mut engine = engine("never asked", "one();\n");
+        engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n}\n", 1);
+        engine.did_change("b.rs", "fn b() {\n    not_there_yet();\n}\n", 2);
+        engine.did_update_diagnostics("b.rs", vec![error_at(1, "cannot find `not_there_yet`")]);
+        engine.did_change("a.rs", "one();\nlet unrelated = 1;", 2);
+        let cursor = Position::new(1, 18);
+        let ask = |engine: &mut PointerEngine| engine.predict("a.rs", cursor, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(ask(&mut engine).action, PredictionAction::Keep);
+        // Until something they change later is what breaks it.
+        engine.did_update_diagnostics("b.rs", vec![error_at(1, "expected `unrelated`")]);
+        assert!(matches!(ask(&mut engine).action, PredictionAction::Jump { .. }));
     }
 
     #[test]
