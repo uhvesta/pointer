@@ -119,7 +119,7 @@ impl GeminiBackend {
         let headers: Vec<(&str, &str)> = key.iter().map(|key| ("x-goog-api-key", key.as_str())).collect();
         let path = format!("models/{}:streamGenerateContent?alt=sse", self.config.model);
         let url = join_url(&self.config.base_url, &path);
-        let reply = self.http.text(&url, &headers, &self.body(prompt), cancel, |message, reply: &mut Reply| {
+        let reply = self.http.text(&url, &headers, &self.body(prompt), prompt.max_tokens, cancel, |message, reply: &mut Reply| {
             let candidate = &message["candidates"][0];
             for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
                 if part["thought"] != true {

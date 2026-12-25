@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,12 @@ use serde::{Deserialize, Serialize};
 use crate::breakage::{Breakage, find_breakages};
 use crate::history::{EditHistory, EditHunk, compute_localized_hunk, extract_identifiers};
 use crate::manifest::{Manifest, covers, is_manifest};
+use crate::missing::{Missing, Project, find_missing};
 use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
-use crate::words::{code_only, is_everyday, is_import_line};
+use crate::words::{code_only, is_everyday, is_import_line, names_in_code};
 use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
 /// Snapshot of an open document tracked by Pointer.
@@ -35,16 +36,20 @@ pub struct DocumentState {
     pub version: u64,
     pub cursor: Position,
     pub diagnostics: Vec<Diagnostic>,
+    /// The text that it had when the user opened it. What is not in there, they have just written.
+    pub opened: Arc<Vec<String>>,
     /// Monotonic counter incremented on every open/edit/focus for recency ranking.
     pub last_touched: u64,
 }
 
 impl DocumentState {
     pub fn from_text(uri: DocumentUri, language_id: String, text: &str, version: u64, touched: u64) -> Self {
+        let lines = Arc::new(split_lines(text));
         Self {
             uri,
             language_id,
-            lines: Arc::new(split_lines(text)),
+            opened: Arc::clone(&lines),
+            lines,
             version,
             cursor: Position::default(),
             diagnostics: Vec::new(),
@@ -95,7 +100,15 @@ pub struct JumpCandidate {
     /// The user's own edit broke this place: it still uses a name they removed, or has an error
     /// about something they changed. Only these are worth offering without the model's say-so.
     pub broken_by_edit: bool,
+    /// Something that the user's code uses belongs here, and nobody has written it yet. Worth
+    /// offering without the model's say-so as well.
+    pub is_missing: bool,
 }
+
+/// How many of the missing pieces to list at once.
+const MOST_MISSING: usize = 4;
+/// How far back to look for declarations that the user has removed.
+const HUNKS_WITH_REMOVED: usize = 20;
 
 /// Parameters controlling editable window size and prompt token budget.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,8 +195,24 @@ pub struct PredictionContext {
     /// Recently yanked/copied text snippet `(source_uri, text)` if still fresh.
     pub recent_yank: Option<(DocumentUri, String)>,
     pub git: GitState,
+    /// What this file lacks that other code uses already.
+    pub to_write: Option<ToWrite>,
     /// What the project is called and depends on.
     pub manifest: Option<String>,
+}
+
+/// What to write in a file, because the code that uses it is there already.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToWrite {
+    pub names: Vec<String>,
+    /// The file has nothing in it so far.
+    pub is_blank: bool,
+    /// The cursor is where it belongs.
+    pub is_here: bool,
+    /// The files that use it: `(uri, code)`.
+    pub users: Vec<(DocumentUri, String)>,
+    /// Other files that those use, which this one may need too.
+    pub beside: Vec<(DocumentUri, String)>,
 }
 
 /// A name to ask the editor's language server about.
@@ -239,14 +268,23 @@ pub struct WorkspaceContext {
     resolved: HashMap<DocumentUri, HashMap<String, Resolution>>,
     index: WorkspaceIndex,
     manifests: BTreeMap<DocumentUri, Manifest>,
+    /// Files where the user went to write something that was missing, and whether that was for code
+    /// from before, which counts only for someone who asked.
+    filled_in: HashMap<DocumentUri, bool>,
+    /// Names of files to leave alone.
+    ignored: Vec<String>,
+    /// Which files may be created, as far as someone asked.
+    may_create: Arc<Mutex<HashMap<DocumentUri, bool>>>,
     touch_clock: u64,
 }
 
 impl WorkspaceContext {
     /// Read the whole project at once. The daemon does the same in the background, in parts.
     pub fn index_workspace(&mut self, root: &Path) {
-        let mut files = ProjectFiles::new(root, SECRET_FILES.map(str::to_owned).into());
+        let ignored: Vec<String> = SECRET_FILES.map(str::to_owned).into();
+        let mut files = ProjectFiles::new(root, ignored.clone());
         self.start_project(root);
+        self.set_ignored(ignored);
         self.apply_changes(files.changes());
         self.git = files.git_state();
     }
@@ -255,6 +293,8 @@ impl WorkspaceContext {
     pub fn start_project(&mut self, root: &Path) {
         self.index.clear(root);
         self.manifests.clear();
+        self.filled_in.clear();
+        self.may_create = Arc::default();
         for (uri, document) in &self.documents {
             self.index.index_file_content(uri.clone(), &document.text());
         }
@@ -283,6 +323,12 @@ impl WorkspaceContext {
 
     pub fn set_git_state(&mut self, git: GitState) {
         self.git = git;
+    }
+
+    /// Never offer to create files whose names fit one of `patterns`.
+    pub fn set_ignored(&mut self, patterns: Vec<String>) {
+        self.ignored = patterns;
+        self.may_create = Arc::default();
     }
 
     pub fn has_file(&self, uri: &str) -> bool {
@@ -345,6 +391,7 @@ impl WorkspaceContext {
                 version,
                 cursor: Position::default(),
                 diagnostics: Vec::new(),
+                opened: Arc::default(),
                 last_touched: self.touch_clock,
             };
             self.documents.insert(uri.to_owned(), state);
@@ -444,12 +491,12 @@ impl WorkspaceContext {
         }
     }
 
-    /// The text of a file that is open or part of the project.
     /// Whether `name` occurs anywhere in the project.
     pub fn is_known_name(&self, name: &str) -> bool {
         self.index.is_known(name)
     }
 
+    /// The text of a file that is open or part of the project.
     pub fn lines_of(&self, uri: &str) -> Option<&[String]> {
         let open = self.documents.get(uri).map(|document| document.lines.as_slice());
         open.or_else(|| self.index.file(uri).map(|file| file.lines.as_slice()))
@@ -489,11 +536,19 @@ impl WorkspaceContext {
         let doc = if let Some(open) = self.documents.get(uri) {
             open
         } else {
-            let indexed = self.index.file(uri)?;
+            let lines = match self.index.file(uri) {
+                Some(indexed) => Arc::new(indexed.lines.clone()),
+                // What it will be like once it has been created.
+                None if self.missing(uri, true, history).iter().any(|m| m.is_new && m.uri == uri) => {
+                    Arc::new(vec![String::new()])
+                }
+                None => return None,
+            };
             owned_doc = DocumentState {
                 uri: uri.to_owned(),
                 language_id: infer_language_from_uri(uri).to_owned(),
-                lines: Arc::new(indexed.lines.clone()),
+                opened: Arc::clone(&lines),
+                lines,
                 version: 0,
                 cursor,
                 diagnostics: Vec::new(),
@@ -566,7 +621,7 @@ impl WorkspaceContext {
         let local_symbols = extract_identifiers(&editable_lines);
         let imports = extract_import_tokens(&doc.lines);
 
-        let (cross_file_snippets, jump_candidates) = self.gather_cross_file_signals(
+        let (mut cross_file_snippets, mut jump_candidates) = self.gather_cross_file_signals(
             doc,
             clamped_cursor,
             editable_start,
@@ -579,6 +634,30 @@ impl WorkspaceContext {
             &imports,
             config,
         );
+
+        let is_asked = matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing);
+        let mut missing = self.missing(uri, is_asked, history);
+        if !self.documents.contains_key(uri) && !missing.iter().any(|m| m.uri == uri) {
+            missing = self.missing(uri, true, history);
+        }
+        let to_write = missing.iter().find(|m| m.uri == uri).map(|m| self.to_write(doc, clamped_cursor, m));
+        // An error about something that is missing goes away when that is written.
+        jump_candidates.retain(|c| {
+            let at = |(uri, line): &(DocumentUri, usize)| *uri == c.target.uri && *line == c.target.position.line;
+            let is_error = c.target.reason.as_ref().is_some_and(|reason| reason.contains("diagnostic"));
+            !is_error || !missing.iter().any(|m| m.uses.iter().any(at))
+        });
+        if to_write.as_ref().is_some_and(|w| w.is_here) || is_at_rest(doc, clamped_cursor, trigger) {
+            // After what the last edit broke, which the user knows less about.
+            let at = jump_candidates.iter().take_while(|c| c.broken_by_edit).count();
+            let is_here = |m: &&Missing| m.uri == uri && to_write.as_ref().is_some_and(|w| w.is_here);
+            let new = missing.iter().filter(|m| !is_here(m)).take(MOST_MISSING).map(offer);
+            jump_candidates.splice(at..at, new.collect::<Vec<_>>());
+            jump_candidates.truncate(config.max_jump_candidates);
+        }
+        if let Some(ToWrite { users, beside, .. }) = &to_write {
+            cross_file_snippets.retain(|s| !users.iter().chain(beside).any(|(uri, _)| *uri == s.uri));
+        }
 
         let visible = prefix_start..suffix_end;
         let definitions = self.definitions_near(doc, clamped_cursor, visible, &cross_file_snippets, &imports);
@@ -638,8 +717,103 @@ impl WorkspaceContext {
             refactor_signals: history.format_refactor_signals(config.history_hunks),
             recent_yank,
             git: self.git.clone(),
+            to_write,
             manifest: self.manifest_for(uri).map(|(at, manifest)| manifest.describe(at)),
         })
+    }
+
+    /// What the user's code uses and nobody has written yet, that of file `uri` first. Unless they
+    /// asked, only what they have written since they opened a file counts: what is missing for
+    /// longer may be missing for a reason.
+    fn missing(&self, uri: &str, is_asked: bool, history: &EditHistory) -> Vec<Missing> {
+        const MOST_FILES: usize = 5;
+        // In the middle of something else they needn't hear about other files.
+        let is_filling_in = self.filled_in.contains_key(uri) || !self.documents.contains_key(uri);
+        let is_asked = is_asked || self.filled_in.get(uri) == Some(&true);
+        let counts = |doc: &&DocumentState| is_asked || (doc.lines != doc.opened && (doc.uri == uri || is_filling_in));
+        let mut sources: Vec<&DocumentState> = self.documents.values().filter(counts).collect();
+        sources.sort_by_key(|doc| (doc.uri != uri, std::cmp::Reverse(doc.last_touched)));
+        // What they have just taken out is not missing.
+        let removed = history.recent_removed_declarations(HUNKS_WITH_REMOVED);
+        let project =
+            Project { index: &self.index, manifests: &self.manifests, lines_of: &|uri| self.lines_of(uri) };
+        let mut found: Vec<Missing> = Vec::new();
+        for doc in sources.into_iter().take(MOST_FILES) {
+            for mut missing in find_missing(&project, &doc.uri, &doc.diagnostics) {
+                missing.names.retain(|name| !removed.contains(name));
+                let is_wanted = is_asked || self.is_for_new_code(&missing);
+                if missing.names.is_empty() || !is_wanted || (missing.is_new && !self.may_create(&missing.uri)) {
+                    continue;
+                }
+                match found.iter_mut().find(|m| m.uri == missing.uri) {
+                    Some(earlier) => earlier.join(missing),
+                    None => found.push(missing),
+                }
+            }
+        }
+        found
+    }
+
+    /// The user follows a jump to `uri`.
+    pub(crate) fn go_to(&mut self, uri: &str, history: &EditHistory) {
+        if let Some(missing) = self.missing(uri, true, history).iter().find(|missing| missing.uri == uri) {
+            self.filled_in.insert(uri.to_owned(), !self.is_for_new_code(missing));
+        }
+    }
+
+    /// Whether a line that the user has just written needs `missing`.
+    fn is_for_new_code(&self, missing: &Missing) -> bool {
+        missing.uses.iter().any(|(uri, line)| {
+            let document = self.documents.get(uri);
+            document.is_some_and(|doc| doc.lines.get(*line).is_some_and(|line| !doc.opened.contains(line)))
+        })
+    }
+
+    fn may_create(&self, uri: &str) -> bool {
+        let Some(root) = self.index.root() else { return true };
+        let mut known = self.may_create.lock().expect("no panic while it is held");
+        *known.entry(uri.to_owned()).or_insert_with(|| crate::project::may_create(root, uri, &self.ignored))
+    }
+
+    /// What `missing` says to write in `doc`, with the code that uses it.
+    fn to_write(&self, doc: &DocumentState, cursor: Position, missing: &Missing) -> ToWrite {
+        const MOST_LINES: usize = 220;
+        const MOST_CHARS: usize = 12_000;
+        const MOST_BESIDE: usize = 4;
+        let mut budget = MOST_CHARS;
+        let mut take = |uri: &str| {
+            let lines = self.lines_of(uri)?;
+            let text = lines[..lines.len().min(MOST_LINES)].join("\n");
+            budget = budget.checked_sub(text.len())?;
+            Some((uri.to_owned(), text))
+        };
+        let mut uris: Vec<&String> = missing.uses.iter().map(|(uri, _)| uri).filter(|uri| **uri != doc.uri).collect();
+        uris.dedup();
+        let users: Vec<(DocumentUri, String)> = uris.iter().filter_map(|uri| take(uri)).collect();
+        let mut beside: Vec<String> = Vec::new();
+        for uri in uris {
+            for name in names_in_code(self.lines_of(uri).unwrap_or_default(), uri) {
+                if let [hit] = self.index.declarations_of(&name)
+                    && hit.uri != doc.uri
+                    && !users.iter().any(|(uri, _)| *uri == hit.uri)
+                    && !beside.contains(&hit.uri)
+                {
+                    beside.push(hit.uri.clone());
+                }
+            }
+        }
+        // What they are working on too comes first.
+        beside.sort_by_key(|uri| std::cmp::Reverse(self.documents.get(uri).map(|doc| doc.last_touched)));
+        beside.truncate(MOST_BESIDE);
+        let is_blank = doc.lines.iter().all(|line| line.trim().is_empty());
+        let is_at_end = doc.lines.get(cursor.line).is_none_or(|line| cursor.column >= line.chars().count());
+        ToWrite {
+            names: missing.names.clone(),
+            is_blank,
+            is_here: is_blank || (is_at_end && cursor.line.abs_diff(missing.position.line) <= 1),
+            beside: beside.iter().filter_map(|uri| take(uri)).collect(),
+            users,
+        }
     }
 
     /// The closest manifest above the file `uri`.
@@ -807,9 +981,11 @@ impl WorkspaceContext {
                         position: diag.range.start,
                         reason: Some(format!("diagnostic: {}", diag.message)),
                         preview,
+                        is_new: false,
                     },
                     score,
                     broken_by_edit: is_broken_by_edit(&active.uri, diag, active.lines.get(diag.range.start.line)),
+                    is_missing: false,
                 });
             }
         }
@@ -839,9 +1015,11 @@ impl WorkspaceContext {
                                 format!("same-file call site of modified `{sym}`")
                             }),
                             preview: Some(line.trim().to_owned()),
+                            is_new: false,
                         },
                         score: base + proximity_bonus,
                         broken_by_edit: broken.is_at(&sym, &active.lines, idx),
+                        is_missing: false,
                     });
                 }
             }
@@ -894,9 +1072,11 @@ impl WorkspaceContext {
                         position: diag.range.start,
                         reason: Some(format!("{}: {}", severity_label(diag.severity), diag.message)),
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
+                        is_new: false,
                     },
                     score,
                     broken_by_edit: is_broken_by_edit(other_uri, diag, other.lines.get(line)),
+                    is_missing: false,
                 });
                 raw_snippets.push(make_window_snippet(
                     &other.uri,
@@ -923,9 +1103,11 @@ impl WorkspaceContext {
                             position: Position::new(idx, find_symbol_col(line, &sym)),
                             reason: Some(format!("cross-file reference to `{sym}`")),
                             preview: Some(line.trim().to_owned()),
+                            is_new: false,
                         },
                         score,
                         broken_by_edit: broken.is_at(&sym, &other.lines, idx),
+                        is_missing: false,
                     });
                 } else if import_boost > 0
                     && let Some(sym) = first_matching_symbol(line, local_symbols)
@@ -980,9 +1162,11 @@ impl WorkspaceContext {
                             position: Position::new(hit.line, find_symbol_col(line_text, &sym)),
                             reason: Some(reason),
                             preview: Some(line_text.trim().to_owned()),
+                            is_new: false,
                         },
                         score,
                         broken_by_edit: broken.is_at(&sym, &indexed.lines, hit.line),
+                        is_missing: false,
                     });
                 }
                 raw_snippets.push(make_window_snippet(
@@ -1071,6 +1255,53 @@ impl WorkspaceContext {
         }
 
         (chosen, deduped)
+    }
+}
+
+/// Whether the user has finished a line, so that it is fine to point out what else is to do. With the
+/// cursor on an empty line, Tab indents.
+fn is_at_rest(doc: &DocumentState, cursor: Position, trigger: TriggerKind) -> bool {
+    if matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing | TriggerKind::AfterAccept) {
+        return true;
+    }
+    let Some(line) = doc.lines.get(cursor.line) else { return false };
+    let is_line_end = cursor.column == line.chars().count();
+    let is_finished = line.ends_with([')', '}', ']', ';', '"', '\'', '`', '>']) || line.ends_with(char::is_alphanumeric);
+    let mut in_raw = false;
+    let mut open = 0;
+    is_line_end && is_finished && {
+        for c in doc.lines.iter().flat_map(|line| code_only(line, &doc.uri, &mut in_raw).chars().collect::<Vec<_>>()) {
+            open += match c {
+                '(' | '[' | '{' => 1,
+                ')' | ']' | '}' => -1,
+                _ => 0,
+            };
+        }
+        open == 0
+    }
+}
+
+/// A jump to where `missing` belongs.
+fn offer(missing: &Missing) -> JumpCandidate {
+    const MOST_NAMES: usize = 3;
+    let mut names: Vec<String> = missing.names.iter().take(MOST_NAMES).map(|name| format!("`{name}`")).collect();
+    if missing.names.len() > MOST_NAMES {
+        names.push("more".to_owned());
+    }
+    let last = names.pop().unwrap_or_default();
+    let names = if names.is_empty() { last } else { format!("{} and {last}", names.join(", ")) };
+    let user = missing.uses.first().map_or("", |(uri, _)| uri.rsplit('/').next().unwrap_or(uri));
+    JumpCandidate {
+        target: JumpTarget {
+            uri: missing.uri.clone(),
+            position: missing.position,
+            reason: Some(format!("write {names} for {user}")),
+            preview: None,
+            is_new: missing.is_new,
+        },
+        score: 100,
+        broken_by_edit: false,
+        is_missing: true,
     }
 }
 

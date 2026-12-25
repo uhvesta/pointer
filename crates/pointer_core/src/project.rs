@@ -218,6 +218,14 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Whether pointer may offer to create `path` in the project at `root`. Not in folders that it never
+/// reads, nor where git ignores what is there, which something else generates.
+pub(crate) fn may_create(root: &Path, path: &str, ignored: &[String]) -> bool {
+    let is_outside = Path::new(path).is_absolute() || path.split('/').any(|part| part == "..");
+    let is_skipped = path.split('/').rev().skip(1).any(is_skipped_folder);
+    !is_outside && !is_skipped && !is_ignored(path, ignored) && git(root, &["check-ignore", "--", path]).is_none()
+}
+
 fn is_skipped_folder(name: &str) -> bool {
     name.starts_with('.') || SKIP_DIRS.contains(&name)
 }

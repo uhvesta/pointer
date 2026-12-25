@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::OnlineCalibrator;
 use crate::context::{ContextConfig, PredictionContext, WorkspaceContext};
 use crate::history::{EditHistory, EditHistoryConfig};
-use crate::prompt::{compile_prompt, idle_jump, parse_reply};
+use crate::prompt::{compile_prompt, idle_jump, missing_place, parse_reply};
 use crate::rebase::{apply_all, carry_position, moved_by, text_between};
 use crate::speculative::{
     Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated,
@@ -580,6 +580,11 @@ impl PointerEngine {
 
         match outcome {
             FeedbackOutcome::Accepted => {
+                if let Some((Prediction { action: PredictionAction::Jump { target }, .. }, _)) =
+                    self.cache.shown_as(prediction_id)
+                {
+                    self.workspace.go_to(&target.uri, &self.history);
+                }
                 if let Some(taken) = self.taken.iter_mut().rev().find(|t| t.id == prediction_id) {
                     taken.is_accepted = true;
                 }
@@ -708,6 +713,10 @@ impl PointerEngine {
         if trigger == TriggerKind::Diagnostics {
             return Some(self.point_at_breakage(uri, cursor));
         }
+        if trigger == TriggerKind::Missing {
+            let target = self.build_context(uri, cursor, trigger).and_then(|ctx| missing_place(&ctx));
+            return Some(self.offer_jump(uri, target, true));
+        }
 
         // 1. Tab-Tab-Tab chained jump immediately after accepting an edit.
         if matches!(trigger, TriggerKind::AfterAccept)
@@ -778,13 +787,18 @@ impl PointerEngine {
     fn point_at_breakage(&mut self, uri: &str, cursor: Position) -> Prediction {
         let ctx = self.build_context(uri, cursor, TriggerKind::Diagnostics);
         let target = ctx.and_then(|ctx| idle_jump(&ctx));
+        self.offer_jump(uri, target, false)
+    }
+
+    /// Put a jump on screen, or nothing without a `target`.
+    fn offer_jump(&mut self, uri: &str, target: Option<JumpTarget>, is_asked: bool) -> Prediction {
         let version = self.workspace.document(uri).map_or(0, |d| d.version);
         let mut prediction = self.keep_prediction(version, 0);
         if let Some(target) = target {
             let action = PredictionAction::Jump { target };
             let text = self.text_of(uri);
-            if !self.is_unwanted(&action, &text) {
-                prediction = Prediction { action, confidence: 0.9, ..prediction };
+            if is_asked || !self.is_unwanted(&action, &text) {
+                prediction = Prediction { id: self.alloc_id(), action, confidence: 0.9, ..prediction };
                 self.cache.set_shown(Some(prediction.clone()), text);
             }
         }
@@ -878,7 +892,11 @@ impl PointerEngine {
             self.workspace.indexed_file_count() > 0 || self.workspace.document_count() > 1;
         action = match action {
             PredictionAction::Jump { mut target } => {
-                if has_multi_file_view && target.uri != prepared.ctx.uri && !self.workspace.has_file(&target.uri) {
+                if has_multi_file_view
+                    && !target.is_new
+                    && target.uri != prepared.ctx.uri
+                    && !self.workspace.has_file(&target.uri)
+                {
                     PredictionAction::Keep
                 } else {
                     if let Some(lines) = self.workspace.file_line_count(&target.uri) {
@@ -889,7 +907,11 @@ impl PointerEngine {
             }
             PredictionAction::Edit { uri, edits, next_jump } => {
                 let valid_jump = next_jump.and_then(|mut target| {
-                    if has_multi_file_view && target.uri != prepared.ctx.uri && !self.workspace.has_file(&target.uri) {
+                    if has_multi_file_view
+                    && !target.is_new
+                    && target.uri != prepared.ctx.uri
+                    && !self.workspace.has_file(&target.uri)
+                {
                         None
                     } else {
                         if let Some(lines) = self.workspace.file_line_count(&target.uri) {
@@ -922,6 +944,8 @@ impl PointerEngine {
             &completion.backend_name,
         );
         if self.config.enable_calibration_gate
+            // They went there to have it written.
+            && !prepared.ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_here)
             && !self.calibrator.should_show(confidence, prepared.ctx.trigger)
         {
             self.calibrator.record_held_back();
@@ -1505,5 +1529,74 @@ mod tests {
             engine.did_change("a.rs", &format!("let total = c{version}"), version);
         }
         assert!(!prompt(&engine).contains("Turned Down"));
+    }
+
+    /// A project whose files are all still to be written, apart from `main.go`.
+    fn top_down(reply: &'static str) -> (PointerEngine, Position) {
+        let root = std::env::temp_dir().join(format!("pointer-top-down-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("go.mod"), "module todo\n").unwrap();
+        let mut engine = PointerEngine::new(Arc::new(Canned(reply)), EngineConfig::default());
+        engine.index_workspace(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        engine.did_open("main.go".into(), "go".into(), "", 1);
+        engine.did_change("main.go", MAIN_GO, 2);
+        (engine, Position::new(11, 15))
+    }
+
+    const MAIN_GO: &str = "package main\n\nimport (\n\t\"todo/api\"\n\t\"todo/config\"\n\t\"todo/store\"\n)\n\nfunc main() {\n\tcfg := config.Load()\n\ts := store.Open(cfg.Path)\n\tapi.Serve(s)()\n}\n";
+
+    fn jump(prediction: &Prediction) -> Option<(&str, bool)> {
+        match &prediction.action {
+            PredictionAction::Jump { target } => Some((target.uri.as_str(), target.is_new)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn tab_leads_from_one_missing_file_to_the_next() {
+        let (mut engine, end) = top_down("<|marker_1|>\npackage config\n\nfunc Load() int { return 1 }\n<|marker_2|>");
+        // While the last line is still being typed, there is nothing to point out.
+        let half = MAIN_GO.replace("Serve(s)()", "Serve(s)(");
+        engine.did_change("main.go", &half, 3);
+        assert!(engine.predict("main.go", Position::new(11, 13), TriggerKind::Diagnostics).unwrap().action == PredictionAction::Keep);
+        engine.did_change("main.go", MAIN_GO, 4);
+        let offered = engine.predict("main.go", end, TriggerKind::Diagnostics).unwrap();
+        assert_eq!(jump(&offered), Some(("config/config.go", true)));
+        // What is there is ready before they get there.
+        let (target, prepared) = engine.prepare_prefetch().unwrap();
+        assert!(prepared.prompt.prompt.contains("cfg := config.Load()"), "{}", prepared.prompt.prompt);
+        assert!(prepared.prompt.max_tokens > 1_000);
+        let (completion, _) = prepared.execute().unwrap();
+        assert!(engine.finalize_prefetch(target, prepared, completion));
+
+        engine.record_feedback(&offered.id, FeedbackOutcome::Accepted);
+        engine.did_open("config/config.go".into(), "go".into(), "", 1);
+        let draft = engine.predict("config/config.go", Position::new(0, 0), TriggerKind::Automatic).unwrap();
+        assert!(draft.from_cache);
+        assert_eq!(inserted(&draft), Some("package config\n\nfunc Load() int { return 1 }\n"));
+        let PredictionAction::Edit { next_jump: Some(next), .. } = &draft.action else { panic!("{draft:?}") };
+        assert_eq!((next.uri.as_str(), next.is_new), ("store/store.go", true));
+
+        engine.did_change("config/config.go", inserted(&draft).unwrap(), 2);
+        engine.record_feedback(&draft.id, FeedbackOutcome::Accepted);
+        let next = engine.predict("config/config.go", Position::new(3, 0), TriggerKind::AfterAccept).unwrap();
+        assert_eq!(jump(&next), Some(("store/store.go", true)));
+    }
+
+    #[test]
+    fn what_is_missing_is_offered_only_for_code_that_was_just_written_unless_they_ask() {
+        let (mut engine, end) = top_down("never asked");
+        engine.did_close("main.go");
+        engine.did_open("main.go".into(), "go".into(), MAIN_GO, 1);
+        let ask = |engine: &mut PointerEngine, trigger| engine.predict("main.go", end, trigger).unwrap();
+        assert_eq!(jump(&ask(&mut engine, TriggerKind::Diagnostics)), None);
+        let asked = ask(&mut engine, TriggerKind::Missing);
+        assert_eq!(jump(&asked), Some(("config/config.go", true)));
+        // A dismissed offer stays away until they ask again.
+        engine.did_change("main.go", &MAIN_GO.replace("cfg", "conf"), 2);
+        engine.record_feedback(&asked.id, FeedbackOutcome::Rejected);
+        assert_eq!(jump(&engine.predict("main.go", Position::new(10, 27), TriggerKind::Diagnostics).unwrap()), None);
+        assert!(jump(&ask(&mut engine, TriggerKind::Missing)).is_some());
     }
 }

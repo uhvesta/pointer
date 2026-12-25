@@ -401,7 +401,9 @@ fn dispatch(state: &Arc<Mutex<DaemonState>>, method: &str, params: Value) -> Res
                     guard.ignored = ignored;
                 }
                 guard.root = Some(PathBuf::from(root));
+                let ignored = guard.ignored.clone();
                 guard.engine.workspace_mut().start_project(Path::new(root));
+                guard.engine.workspace_mut().set_ignored(ignored);
                 let (watch, receiver) = watch(state, PathBuf::from(root), guard.ignored.clone());
                 guard.watch = Some(watch);
                 is_read = Some(receiver);

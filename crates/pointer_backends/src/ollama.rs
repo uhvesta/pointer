@@ -95,7 +95,7 @@ impl OllamaBackend {
             }
         };
         let url = join_url(&self.config.base_url, path);
-        let reply = self.http.text(&url, &[], &body, cancel, |message, reply: &mut Reply| {
+        let reply = self.http.text(&url, &[], &body, prompt.max_tokens, cancel, |message, reply: &mut Reply| {
             reply.push(&message["response"]);
             reply.push(&message["message"]["content"]);
             reply.truncated |= message["done_reason"] == "length";
