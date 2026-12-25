@@ -22,7 +22,7 @@ use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
-use crate::workspace_index::WorkspaceIndex;
+use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name, module_name};
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -432,6 +432,11 @@ impl WorkspaceContext {
     }
 
     /// The text of a file that is open or part of the project.
+    /// Whether `name` occurs anywhere in the project.
+    pub fn is_known_name(&self, name: &str) -> bool {
+        self.index.is_known(name)
+    }
+
     pub fn lines_of(&self, uri: &str) -> Option<&[String]> {
         let open = self.documents.get(uri).map(|document| document.lines.as_slice());
         open.or_else(|| self.index.file(uri).map(|file| file.lines.as_slice()))
@@ -515,14 +520,26 @@ impl WorkspaceContext {
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
         let removed_symbols = history.recent_removed_symbols(config.history_hunks);
+        let breakages: Vec<Breakage> = history
+            .recent_hunks(config.history_hunks)
+            .into_iter()
+            .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
+            .flatten()
+            .collect();
+        // What the last edit is about, which may be repairing what one before it broke. That comes
+        // before what is left from earlier.
+        let mut latest = history.recent_changed_symbols(1);
+        if let Some(last) = history.recent_hunks(1).pop() {
+            let lines = || last.old_lines.iter().chain(&last.new_lines);
+            let own = self.documents.get(&last.uri).map(|doc| find_breakages(last, &doc.lines)).unwrap_or_default();
+            let is_about = |b: &&Breakage| own.contains(b) || lines().any(|line| b.is_mentioned_in(line));
+            latest.extend(breakages.iter().filter(is_about).map(|b| b.name().to_owned()));
+        }
         let broken = Broken {
+            latest,
             names: history.recent_removed_declarations(config.history_hunks),
-            breakages: history
-                .recent_hunks(config.history_hunks)
-                .into_iter()
-                .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
-                .flatten()
-                .collect(),
+            breakages,
+            written: history.lines_with_later_changes(config.history_hunks),
         };
         // Adding a parameter called `id` changes no name long enough to search for, but it does
         // change every caller.
@@ -622,8 +639,20 @@ impl WorkspaceContext {
     ) -> Vec<ContextSnippet> {
         let mut found: Vec<ContextSnippet> = Vec::new();
         let mut budget = MAX_DEFINITION_CHARS;
+        for (uri, line) in self.names_being_typed(active, cursor, imports) {
+            let Some(lines) = self.lines_of(&uri) else { continue };
+            // What it is called and takes is enough to choose by.
+            let snippet = make_snippet(&uri, lines, line..line + 1, "begins like what is being typed".into(), 0);
+            let is_visible = uri == active.uri && visible.contains(&line);
+            let is_part = |s: &ContextSnippet| s.uri == uri && (s.start_line..s.end_line).contains(&line);
+            if !is_visible && !shown.iter().any(is_part) {
+                budget = budget.saturating_sub(snippet.content.len());
+                found.push(snippet);
+            }
+        }
+        let most = found.len() + MAX_DEFINITIONS;
         for name in names_near(&active.lines, cursor) {
-            if found.len() >= MAX_DEFINITIONS {
+            if found.len() >= most {
                 break;
             }
             let covers = |snippet: &ContextSnippet| {
@@ -678,6 +707,44 @@ impl WorkspaceContext {
         found
     }
 
+    /// Where the names are declared that the word in front of the cursor may become, the likeliest
+    /// first. Nothing if it is a name already.
+    fn names_being_typed(
+        &self,
+        active: &DocumentState,
+        cursor: Position,
+        imports: &BTreeSet<String>,
+    ) -> Vec<(DocumentUri, usize)> {
+        const LEAST_TYPED: usize = 3;
+        const MOST_OFFERED: usize = 4;
+        const MOST_LOOKED_AT: usize = 400;
+        let Some(line) = active.lines.get(cursor.line) else { return Vec::new() };
+        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+        let before: Vec<char> = line.chars().take(cursor.column).collect();
+        let typed: String = before[before.iter().rposition(|c| !is_word(c)).map_or(0, |i| i + 1)..].iter().collect();
+        let is_done = line.chars().nth(cursor.column).as_ref().is_some_and(is_word)
+            || !self.index.declarations_of(&typed).iter().all(|hit| hit.uri == active.uri && hit.line == cursor.line);
+        // The name of something new is up to them.
+        let is_new = declared_name(line).is_some_and(|name| name == typed);
+        if typed.chars().count() < LEAST_TYPED || is_done || is_new {
+            return Vec::new();
+        }
+        let extension = |uri: &str| uri.rsplit('.').next().unwrap_or_default().to_owned();
+        let mut offered: Vec<((bool, bool, usize), &SymbolHit)> = self
+            .index
+            .declarations_after(&typed)
+            .flat_map(|(name, hits)| hits.iter().map(move |hit| (name, hit)))
+            .take(MOST_LOOKED_AT)
+            .filter(|(_, hit)| related(&extension(&hit.uri), &extension(&active.uri)))
+            .map(|(name, hit)| {
+                let is_near = hit.uri == active.uri || uri_matches_imports(&hit.uri, imports);
+                ((!is_near, !self.documents.contains_key(&hit.uri), name.len()), hit)
+            })
+            .collect();
+        offered.sort_by_key(|(order, _)| *order);
+        offered.into_iter().take(MOST_OFFERED).map(|(_, hit)| (hit.uri.clone(), hit.line)).collect()
+    }
+
     #[allow(clippy::too_many_arguments, reason = "internal context gathering helper with explicit signals")]
     fn gather_cross_file_signals(
         &self,
@@ -698,10 +765,12 @@ impl WorkspaceContext {
 
         // An error counts as the user's own doing when it, or its line, names something they edited.
         let enclosing_names = extract_enclosing_declaration_symbols(&active.lines, cursor.line);
-        let is_broken_by_edit = |diag: &Diagnostic, line: Option<&String>| {
+        let is_broken_by_edit = |uri: &str, diag: &Diagnostic, line: Option<&String>| {
+            // They know about an error in a line that they have just written themselves.
+            let changed = line.and_then(|line| broken.changed_since(uri, line)).unwrap_or(changed_symbols);
             let mentions = |text: &str| {
-                first_matching_symbol(text, changed_symbols).is_some()
-                    || (!changed_symbols.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
+                first_matching_symbol(text, changed).is_some()
+                    || (!changed.is_empty() && first_matching_symbol(text, &enclosing_names).is_some())
             };
             diag.severity == DiagnosticSeverity::Error
                 && (mentions(&diag.message) || line.is_some_and(|l| mentions(l)))
@@ -720,7 +789,7 @@ impl WorkspaceContext {
                         preview,
                     },
                     score,
-                    broken_by_edit: is_broken_by_edit(diag, active.lines.get(diag.range.start.line)),
+                    broken_by_edit: is_broken_by_edit(&active.uri, diag, active.lines.get(diag.range.start.line)),
                 });
             }
         }
@@ -803,11 +872,11 @@ impl WorkspaceContext {
                     target: JumpTarget {
                         uri: other.uri.clone(),
                         position: diag.range.start,
-                        reason: Some(format!("cross-file {}: {}", severity_label(diag.severity), diag.message)),
+                        reason: Some(format!("{}: {}", severity_label(diag.severity), diag.message)),
                         preview: other.lines.get(line).map(|l| l.trim().to_owned()),
                     },
                     score,
-                    broken_by_edit: is_broken_by_edit(diag, other.lines.get(line)),
+                    broken_by_edit: is_broken_by_edit(other_uri, diag, other.lines.get(line)),
                 });
                 raw_snippets.push(make_window_snippet(
                     &other.uri,
@@ -908,8 +977,15 @@ impl WorkspaceContext {
 
         // 5. Compact outlines of unopened modules directly imported by the active file.
         if !imports.is_empty() && self.index.file_count() > 0 {
-            let imported_outlines = self.index.find_imported_outlines(imports, &open_uris, 3);
-            for (uri, outline) in imported_outlines {
+            // On an import, what the module there has to offer comes first.
+            let here = extract_import_tokens(active.lines.get(cursor.line..=cursor.line).unwrap_or_default());
+            let being_imported = self.index.find_exports(&here, &active.uri, 2);
+            let imported = self.index.find_imported_outlines(imports, &open_uris, 3);
+            let is_here = |uri: &str| being_imported.iter().any(|(here, _)| here == uri);
+            let others: Vec<_> = imported.into_iter().filter(|(uri, _)| !is_here(uri)).collect();
+            for (uri, outline, score) in (being_imported.into_iter().map(|(uri, outline)| (uri, outline, 150)))
+                .chain(others.into_iter().map(|(uri, outline)| (uri, outline, 60)))
+            {
                 let end_line = outline.lines().count();
                 raw_snippets.push(ContextSnippet {
                     uri,
@@ -917,7 +993,7 @@ impl WorkspaceContext {
                     end_line,
                     content: outline,
                     reason: "imported module outline".to_owned(),
-                    score: 60,
+                    score,
                 });
             }
         }
@@ -943,7 +1019,10 @@ impl WorkspaceContext {
         // the import of it, unless the name itself is gone.
         for candidate in &mut candidates {
             if candidate.broken_by_edit {
-                candidate.score += 30;
+                let JumpTarget { reason, preview, .. } = &candidate.target;
+                let is_about_it = |text: &String| first_matching_symbol(text, &broken.latest).is_some();
+                let is_latest = [reason, preview].into_iter().flatten().any(is_about_it);
+                candidate.score += if is_latest { 200 } else { 30 };
             }
             let preview = candidate.target.preview.as_deref().unwrap_or_default().trim_start();
             if !candidate.broken_by_edit && ["import ", "use ", "from ", "#include"].iter().any(|s| preview.starts_with(s)) {
@@ -953,7 +1032,11 @@ impl WorkspaceContext {
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.target.uri.cmp(&b.target.uri)));
         let mut deduped: Vec<JumpCandidate> = Vec::new();
         for cand in candidates {
-            if deduped.iter().any(|d| d.target.uri == cand.target.uri && d.target.position.line.abs_diff(cand.target.position.line) <= 2) {
+            let is_same_place = |d: &&mut JumpCandidate| {
+                d.target.uri == cand.target.uri && d.target.position.line.abs_diff(cand.target.position.line) <= 2
+            };
+            if let Some(same) = deduped.iter_mut().find(is_same_place) {
+                same.broken_by_edit |= cand.broken_by_edit;
                 continue;
             }
             deduped.push(cand);
@@ -1054,9 +1137,21 @@ struct Broken {
     /// Names that are gone. Every use of one is broken.
     names: BTreeSet<String>,
     breakages: Vec<Breakage>,
+    /// What the last edit was about.
+    latest: BTreeSet<String>,
+    /// What the user wrote lately, newest first, with the names they have changed since.
+    written: Vec<(DocumentUri, Vec<String>, BTreeSet<String>)>,
 }
 
 impl Broken {
+    /// The names changed since the user wrote `line`, if they wrote it lately.
+    fn changed_since(&self, uri: &str, line: &str) -> Option<&BTreeSet<String>> {
+        let is_there = |(in_uri, lines, _): &&(DocumentUri, Vec<String>, BTreeSet<String>)| {
+            in_uri == uri && lines.iter().any(|l| l == line)
+        };
+        self.written.iter().find(is_there).map(|(_, _, changed)| changed)
+    }
+
     fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {
         self.names.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol && b.is_at(lines, line))
     }
@@ -1423,14 +1518,7 @@ fn extract_import_tokens(lines: &[String]) -> BTreeSet<String> {
 }
 
 fn uri_matches_imports(uri: &str, imports: &BTreeSet<String>) -> bool {
-    let stem = uri
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(uri)
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let stem = module_name(uri);
     !stem.is_empty() && imports.contains(&stem)
 }
 

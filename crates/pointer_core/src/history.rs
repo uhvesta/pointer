@@ -17,6 +17,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::prose::{is_code_like, is_prose_file};
 use crate::types::DocumentUri;
 
 /// A single cohesive edit hunk in a document.
@@ -80,11 +81,19 @@ impl EditHunk {
         out
     }
 
+    /// Names in `lines`. In prose that is what looks like code, or else every word would count.
+    fn names_in(&self, lines: &[String]) -> BTreeSet<String> {
+        let mut names = extract_identifiers(lines);
+        if is_prose_file(&self.uri) {
+            names.retain(|name| is_code_like(name));
+        }
+        names
+    }
+
     /// Extract identifiers removed by this hunk.
     pub fn removed_symbols(&self) -> BTreeSet<String> {
-        let old_syms = extract_identifiers(&self.old_lines);
-        let new_syms = extract_identifiers(&self.new_lines);
-        old_syms.difference(&new_syms).cloned().collect()
+        let (old, new) = (self.names_in(&self.old_lines), self.names_in(&self.new_lines));
+        old.difference(&new).cloned().collect()
     }
 
     /// Names this hunk used to declare and no longer does. Other uses of them are now broken.
@@ -97,9 +106,8 @@ impl EditHunk {
 
     /// Extract identifiers added by this hunk.
     pub fn added_symbols(&self) -> BTreeSet<String> {
-        let old_syms = extract_identifiers(&self.old_lines);
-        let new_syms = extract_identifiers(&self.new_lines);
-        new_syms.difference(&old_syms).cloned().collect()
+        let (old, new) = (self.names_in(&self.old_lines), self.names_in(&self.new_lines));
+        new.difference(&old).cloned().collect()
     }
 
     /// Detect deterministic single-identifier renames `(old_id, new_id)` within paired lines.
@@ -128,9 +136,8 @@ impl EditHunk {
     /// Extract identifiers that were added, removed, or changed in this hunk.
     /// These drive cross-file intent inference and jump candidate ranking.
     pub fn changed_symbols(&self) -> BTreeSet<String> {
-        let old_syms = extract_identifiers(&self.old_lines);
-        let new_syms = extract_identifiers(&self.new_lines);
-        old_syms.symmetric_difference(&new_syms).cloned().collect()
+        let (old, new) = (self.names_in(&self.old_lines), self.names_in(&self.new_lines));
+        old.symmetric_difference(&new).cloned().collect()
     }
 }
 
@@ -256,6 +263,18 @@ impl EditHistory {
             symbols.extend(hunk.removed_symbols());
         }
         symbols
+    }
+
+    /// The lines written in each of the last `limit` hunks, newest first, with the symbols that
+    /// changed in the hunks after it.
+    pub fn lines_with_later_changes(&self, limit: usize) -> Vec<(DocumentUri, Vec<String>, BTreeSet<String>)> {
+        let mut later = BTreeSet::new();
+        let mut found = Vec::new();
+        for hunk in self.recent_hunks(limit).into_iter().rev() {
+            found.push((hunk.uri.clone(), hunk.new_lines.clone(), later.clone()));
+            later.extend(hunk.changed_symbols());
+        }
+        found
     }
 
     /// Names whose declaration was removed or renamed across the last `limit` hunks.

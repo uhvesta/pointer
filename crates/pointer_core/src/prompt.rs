@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::context::{ContextSnippet, PredictionContext, split_lines};
 use crate::history::EditHunk;
 use crate::noise::find_noise;
+use crate::prose::{is_prose_file, writes_for_them};
 use crate::spans::{self, SpanReply};
 use crate::speculative::compute_region_edits;
 use crate::types::{
@@ -95,7 +96,7 @@ fn span_bounds(ctx: &PredictionContext, format: PromptFormat) -> Vec<usize> {
 
 fn render_span_region(ctx: &PredictionContext, format: PromptFormat) -> String {
     let cursor = (ctx.cursor_in_editable.line, ctx.cursor_in_editable.column);
-    spans::render(span_region(ctx), &span_bounds(ctx, format), cursor)
+    spans::render(span_region(ctx), &span_bounds(ctx, format), cursor, format != PromptFormat::Zeta2_1)
 }
 
 fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
@@ -455,6 +456,12 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
             out.push_str(&format!("```\n{code}\n```\n"));
         }
     }
+    if is_prose_file(&ctx.uri) && ctx.trigger != TriggerKind::Explicit {
+        out.push_str(
+            "\n### Prose\nThis is text for people, not code. Leave their sentences to them: don't finish or add any. \
+             Carry a rename or correction through, and complete code, tables and lists of names.\n",
+        );
+    }
     if ctx.jump_candidates.is_empty() {
         return;
     }
@@ -598,9 +605,24 @@ pub fn parse_reply(
     raw: &str,
     truncated: bool,
 ) -> PredictionAction {
+    let mut action = parse_any(ctx, format, raw, truncated);
+    if let PredictionAction::Edit { edits, .. } = &mut action
+        && ctx.trigger != TriggerKind::Explicit
+        && is_prose_file(&ctx.uri)
+    {
+        edits.retain(|edit| !writes_for_them(&ctx.document, ctx.cursor.line, edit));
+        if edits.is_empty() {
+            return idle_jump(ctx).map_or(PredictionAction::Keep, |target| PredictionAction::Jump { target });
+        }
+    }
+    action
+}
+
+fn parse_any(ctx: &PredictionContext, format: PromptFormat, raw: &str, truncated: bool) -> PredictionAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == KEEP_SENTINEL {
-        return PredictionAction::Keep;
+        // Nothing to change here, but there may be somewhere to go.
+        return idle_jump(ctx).map_or(PredictionAction::Keep, |target| PredictionAction::Jump { target });
     }
 
     match format {
@@ -640,7 +662,7 @@ fn parse_spans(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> Pred
         Some(target) => PredictionAction::Jump { target },
         None => PredictionAction::Keep,
     };
-    match spans::parse_reply(raw) {
+    match spans::parse_reply(raw, format != PromptFormat::Zeta2_1) {
         SpanReply::Unusable => jump_or_keep(chosen),
         SpanReply::NoEdit => jump_or_keep(chosen.or_else(|| idle_jump(ctx))),
         SpanReply::Replace(spans) => {
@@ -669,14 +691,14 @@ fn broken_place(ctx: &PredictionContext) -> Option<JumpTarget> {
 
 /// A jump to offer when nothing is needed here. Halfway through a word every other use of the old
 /// name looks broken, so wait until the word is finished.
-fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
+pub(crate) fn idle_jump(ctx: &PredictionContext) -> Option<JumpTarget> {
     let line = ctx.editable_lines.get(ctx.cursor_in_editable.line)?;
     let before = ctx.cursor_in_editable.column.checked_sub(1).and_then(|i| line.chars().nth(i));
     let mid_word = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let is_typing_here = ctx.recent_edits.last().is_some_and(|hunk| {
         hunk.uri == ctx.uri && (hunk.start_line..hunk.post_end_line()).contains(&ctx.cursor.line)
     });
-    if ctx.trigger == TriggerKind::Automatic && mid_word && is_typing_here {
+    if matches!(ctx.trigger, TriggerKind::Automatic | TriggerKind::Diagnostics) && mid_word && is_typing_here {
         return None;
     }
     broken_place(ctx)
@@ -729,6 +751,9 @@ fn anchor_to_cursor(ctx: &PredictionContext, edit: &mut TextEdit) {
         && let Some(rest) = text.strip_prefix(line.as_str())
     {
         *edit = TextEdit::new(Range::empty_at(ctx.cursor), format!("{rest}\n{line}"));
+    } else if let Some((line, above)) = at.line.checked_sub(1).and_then(|n| Some((n, ctx.document.get(n)?))) {
+        // Further away, editors draw it after the line it follows, not in front of the next one.
+        *edit = TextEdit::new(Range::empty_at(Position::new(line, above.chars().count())), format!("\n{text}"));
     }
 }
 
@@ -749,7 +774,9 @@ fn parse_structured_json(ctx: &PredictionContext, raw: &str) -> PredictionAction
         preview: None,
     };
     match parsed {
-        StructuredResponse::Keep => PredictionAction::Keep,
+        StructuredResponse::Keep => {
+            idle_jump(ctx).map_or(PredictionAction::Keep, |target| PredictionAction::Jump { target })
+        }
         StructuredResponse::Jump { uri, line, column, reason } => {
             PredictionAction::Jump { target: to_target(uri, line, column, reason) }
         }
@@ -885,6 +912,22 @@ mod tests {
         assert_eq!(edits, [TextEdit::new(Range::empty_at(Position::new(1, 4)), "g();\n    ")]);
     }
 
+    #[test]
+    fn lines_that_changed_or_were_added_away_from_the_cursor_are_easy_to_draw() {
+        let ctx = typed("|\nlet one = a;\nlet two = a;\nend();\n");
+        let reply = "\nlet one = b;\nlet two = b;\nmore();\nend();\n";
+        let PredictionAction::Edit { edits, .. } = parse_completion(&ctx, PromptFormat::EditRegion, reply) else {
+            panic!("expected an edit");
+        };
+        assert!(edits.iter().all(|edit| edit.range.start.line == edit.range.end.line), "{edits:?}");
+        let ctx = typed("|\none();\nend();\n");
+        let reply = "\none();\nmore();\nend();\n";
+        let PredictionAction::Edit { edits, .. } = parse_completion(&ctx, PromptFormat::EditRegion, reply) else {
+            panic!("expected an edit");
+        };
+        assert_eq!(edits, [TextEdit::new(Range::empty_at(Position::new(1, 6)), "\nmore();")]);
+    }
+
     /// The file after `reply`, given for the text and cursor in `after`.
     fn applied(after: &str, format: PromptFormat, reply: &str) -> String {
         let ctx = typed(after);
@@ -989,7 +1032,7 @@ mod tests {
             compiled.prompt,
             "<[fim-suffix]>\n<[fim-prefix]><filename>edit_history\n\
              --- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n fn a() {\n+    b\n }\n\n\
-             <filename>src/a.rs\n<|marker_1|>\nfn a() {\n    b<|user_cursor|>\n}\n<|marker_2|>\n<[fim-middle]>"
+             <filename>src/a.rs\n<|marker_1|>fn a() {\n    b<|user_cursor|>\n}\n<|marker_2|>\n<[fim-middle]>"
         );
         assert!(compiled.system.is_empty());
     }

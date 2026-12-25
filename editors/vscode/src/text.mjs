@@ -72,6 +72,48 @@ export function isGhostText(lineText, edit, cursor) {
   return inserted !== after && isSubsequence(after, inserted);
 }
 
+const isWordAt = (text, at) => at >= 0 && at < text.length && /[\p{L}\p{N}_$]/u.test(text[at]);
+
+/**
+ * Restate edits within one line in whole words, for drawing them: `userId` becoming `accountId`
+ * reads better than `user` becoming `account`. Edits of the same word become one.
+ */
+export function inWholeWords(lineText, edits) {
+  const ordered = sortEditsDescending(edits).reverse();
+  const words = ordered.map(({ range, newText }) => {
+    let [from, to] = [range.start.character, range.end.character];
+    if (from === to && !isWordAt(lineText, from - 1) && !isWordAt(lineText, to)) return { from, to, newText };
+    if (isWordAt(newText, 0) || isWordAt(lineText, from)) while (isWordAt(lineText, from - 1)) from--;
+    if (isWordAt(newText, newText.length - 1) || isWordAt(lineText, to - 1)) while (isWordAt(lineText, to)) to++;
+    const before = lineText.slice(from, range.start.character);
+    return { from, to, newText: before + newText + lineText.slice(range.end.character, to), range };
+  });
+  const merged = [];
+  for (const [i, word] of words.entries()) {
+    const last = merged.at(-1);
+    if (!last || last.to <= word.from) {
+      merged.push({ ...word, edits: [ordered[i]] });
+      continue;
+    }
+    last.edits.push(ordered[i]);
+    last.to = Math.max(last.to, word.to);
+    let at = last.from;
+    last.newText = "";
+    for (const { range, newText } of last.edits) {
+      last.newText += lineText.slice(at, range.start.character) + newText;
+      at = range.end.character;
+    }
+    last.newText += lineText.slice(at, last.to);
+  }
+  return merged.map(({ from, to, newText }) => ({ from, to, newText }));
+}
+
+/** The start of `text`, on one line, for a label beside the code. */
+export function shorten(text, length = 60) {
+  const line = text.replaceAll(/\s+/g, " ").trim();
+  return line.length <= length ? line : `${line.slice(0, length - 1).trimEnd()}…`;
+}
+
 /** One-line label for a proposed edit, so the user can see what Tab will do. */
 export function describeEdit(edit) {
   const lines = edit.newText.split("\n");

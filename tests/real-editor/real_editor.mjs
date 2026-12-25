@@ -1,0 +1,101 @@
+/**
+ * Pointer as people meet it: the packaged extension in VS Code itself, with its TypeScript language
+ * server, driven with real keys. Only the model is a stand-in. VS Code decides whether ghost text is
+ * drawn, who gets the Tab key and when errors arrive, so that is what this is about.
+ *
+ *   (cd editors/vscode && npm run package)
+ *   cd tests/real-editor && npm ci && npm test
+ *
+ * It needs Node 24 and Google Chrome, or another Chromium named in `POINTER_CHROME`.
+ */
+
+import assert from "node:assert/strict";
+import { installExtension, openWindow, pause, startModel, stop, takePictures, until } from "./window.mjs";
+
+const PROJECT = {
+  "tsconfig.json": '{ "compilerOptions": { "strict": true, "target": "es2022", "module": "es2022" } }',
+  "src/types.ts": "export interface ButtonProps {\n  label: string;\n}\n",
+  "src/save.ts":
+    "import { ButtonProps } from './types';\n\nexport function save(): ButtonProps {\n  return {\n    label: 'Save',\n  };\n}\n",
+  "src/cancel.ts":
+    "import { ButtonProps } from './types';\n\nexport function cancel(): ButtonProps {\n  return {\n    label: 'Cancel',\n  };\n}\n",
+  "src/sum.ts": "export function sum(items: number[]) {\n  \n}\n",
+  "src/user.ts":
+    "export function getUser(userId: string, cache: Map<string, string>) {\n  const cached = cache.get(userId);\n  const path = '/users/';\n  return cached ?? path + userId;\n}\n",
+};
+
+async function suggestionsWhileTyping(editor, model) {
+  model.rules = [[/^ {2}const total = i?t?e?m?s?.*$/m, "  const total = items.reduce((a, b) => a + b, 0);\n  return total;"]];
+  await editor.open("sum.ts");
+  await editor.goTo(2, 3);
+  await editor.type("const total = it");
+  const rest = "ems.reduce((a, b) => a + b, 0);";
+  await until(async () => (await editor.ghost()).includes("return"), "ghost text of two lines");
+  assert.ok((await editor.lines())[1].startsWith(`  const total = it${rest}`), (await editor.lines()).join("\n"));
+  model.rules = [];
+  await editor.press("Tab");
+  await until(async () => (await editor.lines())[2] === "  return total;", "Tab to accept it");
+}
+
+async function aRenameIsDrawnInPlaceAndUndone(editor, model) {
+  model.rules = [[/cache\.get\(userId\)([^]*) \+ userId/, "cache.get(accountId)$1 + accountId"]];
+  await editor.open("user.ts");
+  await editor.goTo(1, 25);
+  for (let i = 0; i < "userId".length; i++) await editor.press("Shift+ArrowRight");
+  await editor.type("accountId");
+  await until(async () => (await editor.lines())[1].includes("(userIdaccountId)"), "the new name beside the old one");
+  assert.equal((await editor.lines())[3], "  return cached ?? path + userIdaccountId;");
+  await editor.press("Tab");
+  await until(async () => (await editor.lines())[3] === "  return cached ?? path + accountId;", "Tab to rename the rest");
+  await editor.press("Control+Z");
+  await until(async () => (await editor.lines())[3] === "  return cached ?? path + userId;", "undo to take that back");
+  assert.match((await editor.lines())[0], /getUser\(accountId/);
+  await pause(1_000);
+  assert.equal((await editor.lines())[1], "  const cached = cache.get(userId);", "what was undone is not offered again");
+}
+
+async function tabGoesThroughWhatAnEditBroke(editor, model) {
+  model.rules = ["Save", "Cancel"].map((label) => [
+    new RegExp(`label: '${label}',\\n(?! *aria)`),
+    `label: '${label}',\n    ariaLabel: '${label} changes',\n`,
+  ]);
+  await editor.open("save.ts"); // VS Code's TypeScript reports errors for open files only.
+  await editor.open("types.ts");
+  await editor.goTo(2, 17);
+  await editor.type("\nariaLabel: string;");
+  await until(async () => /Tab -> src\/save\.ts/.test(await editor.status()), "the jump that the errors show the way to");
+  for (const [file, label] of [["save.ts", "Save"], ["cancel.ts", "Cancel"]]) {
+    await editor.press("Tab");
+    await until(async () => (await editor.ghost()).includes(`ariaLabel: '${label} changes',`), `the new line in ${file}`);
+    await editor.press("Tab");
+    await until(async () => (await editor.lines())[5] === `    ariaLabel: '${label} changes',`, `Tab to add it to ${file}`);
+    await until(async () => file === "cancel.ts" || /Tab -> .*cancel\.ts/.test(await editor.status()), "the jump to the next file");
+  }
+}
+
+async function theFirstRunLeadsToAModel() {
+  const editor = await openWindow({ files: { "a.ts": "let a = 1;\n" } });
+  await until(async () => (await editor.messages()).some((text) => /needs a model/.test(text)), "the offer to choose a model");
+  assert.match(await editor.status(), /choose a model/);
+  await editor.page.click('.monaco-button:has-text("Choose a Model")');
+  await until(async () => (await editor.choices()).some((choice) => choice.includes("Claude Haiku")), "the list of models");
+}
+
+let failure;
+try {
+  installExtension();
+  const model = await startModel();
+  const editor = await openWindow({ files: PROJECT, settings: { "pointer.configPath": model.config } });
+  const steps = [suggestionsWhileTyping, aRenameIsDrawnInPlaceAndUndone, tabGoesThroughWhatAnEditBroke, theFirstRunLeadsToAModel];
+  for (const step of steps) {
+    await step(editor, model);
+    console.log(`ok   ${step.name.replaceAll(/([A-Z])/g, " $1").toLowerCase()}`);
+  }
+  model.stop();
+} catch (error) {
+  failure = error;
+  console.error(error);
+  await takePictures("pictures");
+}
+await stop();
+process.exit(failure ? 1 : 0);

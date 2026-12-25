@@ -10,6 +10,7 @@
 //!   a typo made on the way, needs no new request. Also holds the edit prefetched for `next_jump`.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range as StdRange;
 use std::sync::Arc;
 
 use crate::rebase::{Remaining, advance, apply_all, carry_over, carry_position, moved_by_all};
@@ -62,15 +63,23 @@ pub fn compute_region_edits(
     let (mut prev_old, mut prev_new) = (0usize, 0usize);
     for (anc_old, anc_new) in anchors {
         if prev_old < anc_old || prev_new < anc_new {
-            // The line above, if this reaches the end of the file: there is no line below to end at.
-            let above = (is_file_end && anc_old == n && prev_old > 0).then(|| old_lines[prev_old - 1].chars().count());
-            let hunk_start_line = region_start_line + prev_old;
-            if let Some(edit) =
-                build_hunk_edit(hunk_start_line, &old_lines[prev_old..anc_old], &new_lines[prev_new..anc_new], above)
-            {
+            let is_last = is_file_end && anc_old == n;
+            let hunks = paired_lines(&old_lines[prev_old..anc_old], &new_lines[prev_new..anc_new]);
+            for (old, new) in hunks {
+                // The line above, if this reaches the end of the file, where no line below is there
+                // to end at. New lines among changed ones go on from the line above as well.
+                let from = prev_old + old.start;
+                let is_among = old.is_empty() && !(prev_old..anc_old).is_empty();
+                let above = (((is_last && prev_old + old.end == n) || is_among) && from > 0)
+                    .then(|| old_lines[from - 1].chars().count());
+                let new = &new_lines[prev_new + new.start..prev_new + new.end];
+                let Some(edit) =
+                    build_hunk_edit(region_start_line + from, &old_lines[from..prev_old + old.end], new, above)
+                else {
+                    continue;
+                };
                 match edits.last_mut() {
-                    // Only at the end of the file, around an empty line. Which of two edits at the
-                    // same place goes first would be up to the editor.
+                    // Which of two edits at the same place goes first would be up to the editor.
                     Some(TextEdit { range, new_text }) if range.end == edit.range.start => {
                         range.end = edit.range.end;
                         new_text.push_str(&edit.new_text);
@@ -86,7 +95,32 @@ pub fn compute_region_edits(
     edits
 }
 
-/// `above` is the length of the line above, given only when the hunk ends the file.
+/// Split a hunk so that each line that became another one is a hunk of its own. An edit within a
+/// line shows what changed there, and an edit across lines does not.
+fn paired_lines(old: &[String], new: &[String]) -> Vec<(StdRange<usize>, StdRange<usize>)> {
+    let is_same_size = old.len() == new.len();
+    let pairs_up = |(o, n): &(&String, &String)| is_same_size || is_like(o, n);
+    let top = old.iter().zip(new).take_while(pairs_up).count();
+    let bottom = old[top..].iter().rev().zip(new[top..].iter().rev()).take_while(pairs_up).count();
+    let (old_end, new_end) = (old.len() - bottom, new.len() - bottom);
+    let mut hunks: Vec<_> = (0..top).map(|i| (i..i + 1, i..i + 1)).collect();
+    if top < old_end || top < new_end {
+        hunks.push((top..old_end, top..new_end));
+    }
+    hunks.extend((0..bottom).map(|i| (old_end + i..old_end + i + 1, new_end + i..new_end + i + 1)));
+    hunks
+}
+
+/// Whether one line is likely a new version of the other: most of the shorter one starts or ends it.
+fn is_like(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    let shorter = a.chars().count().min(b.chars().count());
+    let start = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let end = a.chars().rev().zip(b.chars().rev()).take_while(|(x, y)| x == y).count();
+    shorter > 0 && (start + end).min(shorter) * 2 > shorter
+}
+
+/// `above` is the length of the line above, given when the hunk goes on from its end.
 fn build_hunk_edit(
     start_line: usize,
     old_mid: &[String],

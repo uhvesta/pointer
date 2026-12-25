@@ -51,6 +51,11 @@ impl Breakage {
         }
     }
 
+    /// Whether `line` is a call or value of this kind, or has the new field.
+    pub fn is_mentioned_in(&self, line: &str) -> bool {
+        has_word(line, self.name()) || matches!(self, Self::Values { field, .. } if has_word(line, field))
+    }
+
     /// Whether `lines[at]` is one of the places that is broken.
     pub fn is_at(&self, lines: &[String], at: usize) -> bool {
         let Some(line) = lines.get(at) else { return false };

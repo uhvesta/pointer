@@ -41,6 +41,23 @@ function M.clear(bufnr)
   end
 end
 
+local function is_word(char) return char ~= "" and vim.fn.match(char, "\\k") == 0 end
+
+-- Restate a change within one line in whole words: `userId` becoming `accountId` reads better than
+-- `user` becoming `account`. Columns count characters.
+function M.in_whole_words(line, from, to, text)
+  local function at(col) return col >= 0 and vim.fn.strcharpart(line, col, 1) or "" end
+  local first, last = vim.fn.strcharpart(text, 0, 1), vim.fn.strcharpart(text, vim.fn.strchars(text) - 1, 1)
+  local start, stop = from, to
+  if is_word(first) or is_word(at(from)) then
+    while is_word(at(start - 1)) do start = start - 1 end
+  end
+  if is_word(last) or is_word(at(to - 1)) then
+    while is_word(at(stop)) do stop = stop + 1 end
+  end
+  return start, stop, vim.fn.strcharpart(line, start, from - start) .. text .. vim.fn.strcharpart(line, to, stop - to)
+end
+
 function M.render_prediction(bufnr, pred)
   M.clear(bufnr)
   if type(pred) ~= "table" or type(pred.action) ~= "table" then return end
@@ -85,12 +102,41 @@ function M.render_prediction(bufnr, pred)
             opts.virt_lines_above = false
           end
           vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, start_byte, opts)
+        elseif start_line == end_line and #new_lines == 1 and virt_pos == "inline" then
+          -- A change within a line is drawn where it happens, right after what it replaces.
+          local line = vim.api.nvim_buf_get_lines(bufnr, start_line, start_line + 1, false)[1] or ""
+          local from, to, text =
+            M.in_whole_words(line, edit.range.start.column or 0, edit.range["end"].column or 0, edit.new_text)
+          local from_byte, to_byte = vim.fn.byteidx(line, from), vim.fn.byteidx(line, to)
+          vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, from_byte, {
+            end_row = start_line,
+            end_col = to_byte,
+            hl_group = "PointerDiffDelete",
+          })
+          if text ~= "" then
+            vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, to_byte, {
+              virt_text = { { text, "PointerDiffAdd" } },
+              virt_text_pos = "inline",
+            })
+          end
+          if is_last and action.next_jump then
+            local j = action.next_jump
+            vim.api.nvim_buf_set_extmark(bufnr, ns, start_line, 0, {
+              virt_text = { { string.format("  ⇥ next: %s:%d", j.uri, j.position.line + 1), "PointerJumpHint" } },
+              virt_text_pos = "eol",
+            })
+          end
         else
           -- Replacement / deletion hunk: highlight replaced span and preview added lines below.
           local clamped_end_line = math.min(end_line, line_count - 1)
           local end_byte = M.char_to_byte_col(bufnr, clamped_end_line, edit.range["end"].column or 0)
           local virt_lines = {}
           if edit.new_text ~= "" then
+            if start_line == end_line and #new_lines == 1 then
+              -- Without inline text, show the line as it will be.
+              local line = vim.api.nvim_buf_get_lines(bufnr, start_line, start_line + 1, false)[1] or ""
+              new_lines = { line:sub(1, start_byte) .. edit.new_text .. line:sub(end_byte + 1) }
+            end
             for _, l in ipairs(new_lines) do
               table.insert(virt_lines, { { "+ " .. l, "PointerDiffAdd" } })
             end

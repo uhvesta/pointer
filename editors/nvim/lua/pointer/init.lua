@@ -37,6 +37,11 @@ local active_bufnr = nil
 -- was made for other text, so <Tab> must not apply it.
 local outdated = false
 local tidy_timer = nil
+local errors_timer = nil
+local last_edit_at = 0
+-- Set while the next step is on its way after an accept that is known to have one, and to
+-- "wanted" when <Tab> was pressed in the meantime.
+local next_step = nil
 local applying_edit = false
 local buf_versions = {}
 local last_synced_tick = {}
@@ -174,6 +179,8 @@ function M.trigger(kind)
     -- A newer request, or a cancel, means that nobody waits for this answer.
     if in_flight_req_id ~= my_id then return end
     in_flight_req_id = nil
+    local is_wanted = next_step == "wanted"
+    next_step = nil
     if err then
       -- Say it once, not on every key.
       local problem = type(err.data) == "table" and err.data.problem or err.message
@@ -194,6 +201,7 @@ function M.trigger(kind)
     end
     outdated = false
     if pred.action.kind == "keep" then
+      if kind == "diagnostics" then return end
       active_prediction = nil
       ui.clear(bufnr)
       return answer(kind, "No suggestion here.")
@@ -201,6 +209,7 @@ function M.trigger(kind)
     active_prediction = pred
     active_bufnr = bufnr
     ui.render_prediction(bufnr, pred)
+    if is_wanted then M.accept_or_jump() end
   end)
   in_flight_req_id = my_id
 end
@@ -216,6 +225,21 @@ local function mark_outdated(bufnr)
     outdated = false
     active_prediction = nil
     ui.clear(bufnr)
+  end))
+end
+
+-- Errors arrive well after the last key and the answer to it. When there was nothing to suggest,
+-- they may show where to go next, or a better place than the one on offer.
+local function errors_changed()
+  local since_edit = (vim.uv or vim.loop).now() - last_edit_at
+  if last_edit_at == 0 or since_edit > 30000 or not config.auto_trigger then return end
+  errors_timer = errors_timer or (vim.uv or vim.loop).new_timer()
+  errors_timer:stop()
+  errors_timer:start(math.max(200, 600 - since_edit), 0, vim.schedule_wrap(function()
+    if in_flight_req_id then return errors_changed() end
+    local mode = vim.api.nvim_get_mode().mode
+    local shows_edit = active_prediction and active_prediction.action.kind ~= "jump"
+    if not shows_edit and (mode == "n" or mode == "i") then M.trigger("diagnostics") end
   end))
 end
 
@@ -279,7 +303,9 @@ end
 
 function M.accept_or_jump()
   if not M.has_prediction() then
-    return false
+    -- A quick second <Tab> is meant for the next step, and must not type a tab.
+    if next_step then next_step = "wanted" end
+    return next_step ~= nil
   end
   local pred = active_prediction
   local bufnr = active_bufnr or vim.api.nvim_get_current_buf()
@@ -293,10 +319,12 @@ function M.accept_or_jump()
       return false
     end
     rpc.notify("pointer/feedback", { id = pred.id, outcome = "accepted" })
+    next_step = action.next_jump and "coming" or nil
     vim.schedule(function()
       if vim.api.nvim_get_current_buf() == bufnr then
         M.trigger("after_accept")
       end
+      if not in_flight_req_id then next_step = nil end
     end)
     return true
   elseif action.kind == "jump" and action.target then
@@ -558,6 +586,8 @@ function M.setup(opts)
       })
       names.look_up_soon(ev.buf, buf_uri(ev.buf), cursor_pos(ev.buf))
       if not applying_edit then
+        next_step = nil
+        last_edit_at = (vim.uv or vim.loop).now()
         mark_outdated(ev.buf)
         if config.auto_trigger then
           M.trigger("automatic")
@@ -625,6 +655,7 @@ function M.setup(opts)
     group = group,
     callback = function(ev)
       sync_diagnostics(ev.buf)
+      errors_changed()
     end,
   })
 
@@ -651,7 +682,7 @@ function M.setup(opts)
       if config.respect_pum and vim.fn.pumvisible() == 1 and not is_jump then
         return config.keymaps.accept_or_jump
       end
-      if M.has_prediction() then
+      if M.has_prediction() or next_step then
         -- Neovim allows no changes to the text while it works out what an `expr` mapping stands for.
         return '<Cmd>lua require("pointer").accept_or_jump()<CR>'
       end

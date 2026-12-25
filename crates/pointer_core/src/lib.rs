@@ -8,6 +8,7 @@ pub mod history;
 pub mod noise;
 pub mod project;
 pub mod prompt;
+pub mod prose;
 pub mod rebase;
 pub mod spans;
 pub mod speculative;

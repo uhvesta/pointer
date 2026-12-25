@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createPointerExtension } from "../src/extension.mjs";
+import { inWholeWords } from "../src/text.mjs";
 import { createHost } from "./host.mjs";
 
 const daemon = fileURLToPath(new URL("fake_pointerd.mjs", import.meta.url));
@@ -142,7 +143,7 @@ test("Tab accepts ghost text and the hunks shown with it, then offers the next j
   host.moveTo(0, 16);
   await host.type("p");
   assert.equal(host.ghost(), "ute(\n  x)");
-  assert.deepEqual(host.editor().labels(), ["  → new"]);
+  assert.deepEqual(host.editor().labels(), ["new"]);
   await host.tab();
   assert.equal(host.editor().document.text, "let total = comppute(\n  x)\nkeep\nnew\n");
   assert.match(host.editor().labels()[0], /Tab -> b\.rs:5 \(caller\)/);
@@ -157,9 +158,69 @@ test("an edit VS Code cannot draw as ghost text is labelled before Tab applies i
   host.moveTo(0, 8);
   await host.type(" ");
   assert.equal(host.ghost(), null);
-  assert.deepEqual(host.editor().labels(), ["  → id"]);
+  assert.deepEqual(host.editor().labels(), ["id"]);
   await host.tab();
   assert.match(host.editor().document.text, /get\(id\)/);
+});
+
+test("a change within a line is drawn in place and in whole words", () => {
+  const change = (from, to, newText) => ({ range: { start: { line: 0, character: from }, end: { line: 0, character: to } }, newText });
+  const drawn = (line, ...edits) => inWholeWords(line, edits).map(({ from, to, newText }) => [line.slice(from, to), newText]);
+  assert.deepEqual(drawn("get(userId)", change(4, 8, "account")), [["userId", "accountId"]]);
+  assert.deepEqual(drawn("a = oldName", change(4, 5, "n"), change(6, 7, "w")), [["oldName", "nlwName"]]);
+  assert.deepEqual(drawn("f(a, b)", change(2, 3, "x"), change(5, 6, "y")), [["a", "x"], ["b", "y"]]);
+  assert.deepEqual(drawn("f(a)", change(3, 3, ", b")), [["", ", b"]]);
+  assert.deepEqual(drawn("load(a)", change(4, 4, "All")), [["load", "loadAll"]]);
+  assert.deepEqual(drawn("x + y", change(1, 3, "")), [[" +", ""]]);
+});
+
+test("errors that arrive after the last key show where to go next", async () => {
+  const jump = { kind: "jump", target: { uri: "b.rs", position: at(3, 0), reason: "error: missing field" } };
+  const { host, messages } = await start({
+    files: { "a.rs": "a: u8,\n", "b.rs": "A {}\n" },
+    actions: [{ kind: "keep" }, jump],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 6);
+  await host.type(" ");
+  assert.deepEqual(host.editor().labels(), []);
+  host.setDiagnostics("b.rs", [{ from: [0, 0], to: [0, 1], severity: 0, message: "missing field" }]);
+  await waitFor(() => host.editor().labels().length > 0);
+  assert.match(host.editor().labels()[0], /Tab -> b\.rs:4 \(error: missing field\)/);
+  assert.deepEqual((await messages("pointer/predict")).map((p) => p.trigger), ["automatic", "diagnostics"]);
+});
+
+test("a quick second Tab waits for the next step instead of typing a tab", async () => {
+  const next = { uri: "b.rs", position: at(1, 0), reason: null };
+  const { host } = await start({
+    files: { "a.rs": "one\ntwo\n", "b.rs": "x\ny\n" },
+    actions: [editAction("a.rs", [edit(at(1, 0), at(1, 3), "2")], next), { kind: "jump", target: next }],
+  });
+  await host.open("a.rs");
+  host.moveTo(0, 3);
+  await host.type(" ");
+  const first = host.tab();
+  await waitFor(() => host.editor().document.text === "one \n2\n");
+  assert.notEqual(await host.tab(), "typed a tab");
+  await first;
+  assert.match(host.editor().document.uri.fsPath, /b\.rs$/);
+});
+
+test("after a jump, new lines are shown where they go", async () => {
+  const { host } = await start({
+    files: { "a.rs": "x\n", "b.rs": "fn b() {\n    one();\n}\n" },
+    actions: [
+      { kind: "jump", target: { uri: "b.rs", position: at(0, 3), reason: null } },
+      editAction("b.rs", [edit(at(1, 10), at(1, 10), "\n    two();")]),
+    ],
+  });
+  await host.open("a.rs");
+  await host.type("y");
+  await host.tab();
+  assert.equal(host.ghost(), "\n    two();");
+  assert.equal(host.editor().selection.active.line, 1);
+  await host.tab();
+  assert.equal(host.editor().document.text, "fn b() {\n    one();\n    two();\n}\n");
 });
 
 test("an edit off screen takes one Tab to reach and a second to apply", async () => {

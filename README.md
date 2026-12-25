@@ -59,6 +59,8 @@ Then click **Pointer** in the status bar and choose a model. Pointer asks for an
 | `Esc` | Turn the suggestion down |
 | `Alt+\` | Ask for a suggestion, or for a different one |
 
+When an edit breaks code elsewhere, such as a new field that two callers don't set, `Tab` goes to each place in turn and offers the repair there. In text for people, such as a README, Pointer carries a rename through and completes code and tables, but it leaves your sentences to you unless you ask with `Alt+\`.
+
 The status bar item is also where you change or test the model, and turn Pointer off everywhere or for one language.
 
 ### Neovim (0.9 or later)
@@ -120,6 +122,9 @@ A `fim` model behind a server that takes no `suffix` field (vLLM, for one) also 
 cargo test --workspace
 node tests/e2e/run_all.mjs           # Rust, headless Neovim and the VS Code extension against stand-in models
 node tests/bench/typing.mjs          # do suggestions come in time while someone types?
+
+# The packaged extension in VS Code itself, driven with real keys. Needs Node 24 and Google Chrome.
+(cd editors/vscode && npm run package) && cd tests/real-editor && npm ci && npm test
 pointer-tune bench --context         # does the prompt hold what each edit depends on? Needs no model
 ```
 

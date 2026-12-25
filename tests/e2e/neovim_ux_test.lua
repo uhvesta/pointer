@@ -138,6 +138,13 @@ record("nvim_tab_jumped_across_files", cur_file == "src/button.rs" and cur_pos[1
   line = cur_pos[1],
 })
 
+-- Changes within a line read in whole words.
+local ui = require("pointer.ui")
+local from, to, text = ui.in_whole_words("get(userId, é)", 4, 8, "account")
+assert(from == 4 and to == 10 and text == "accountId", vim.inspect({ from, to, text }))
+from, to, text = ui.in_whole_words("a + b", 2, 3, "-")
+assert(from == 2 and to == 3 and text == "-", vim.inspect({ from, to, text }))
+
 -- After jumping, pointer.nvim automatically triggers prediction at src/button.rs -> renders diff virt_lines!
 wait_for(function() return pointer.has_prediction() end, 4000, "edit prediction in button.rs")
 local marks2 = ns_extmarks(vim.api.nvim_get_current_buf())
@@ -154,9 +161,10 @@ record("nvim_tab_applied_edit_in_button_rs", button_after:find('aria_label: "Sav
   content = button_after,
 })
 
--- Chained after_accept jump to src/form.rs!
-wait_for(function() return pointer.has_prediction() end, 4000, "chained jump to form.rs")
+-- Chained after_accept jump to src/form.rs! A quick second <Tab> waits for it.
+assert(not pointer.has_prediction())
 press("<Tab>")
+wait_for(function() return vim.api.nvim_buf_get_name(0):find("form.rs", 1, true) end, 4000, "chained jump to form.rs")
 local cur_file2 = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
 record("nvim_tab_chain_jumped_to_form_rs", cur_file2 == "src/form.rs", { file = cur_file2 })
 
@@ -249,16 +257,23 @@ vim.wait(60)
 pointer.trigger("automatic")
 wait_for(function() return pointer.has_prediction() end, 4000, "multi-hunk rename prediction")
 local rename_marks = ns_extmarks(user_buf)
-local rename_mark_count = #rename_marks
+-- The new name stands right behind the old one, or below it where Neovim can't draw within a line.
+local drawn = {}
+for _, mark in ipairs(rename_marks) do
+  for _, chunk in ipairs(mark[4].virt_text or {}) do table.insert(drawn, chunk[1]) end
+  for _, line in ipairs(mark[4].virt_lines or {}) do table.insert(drawn, line[1][1]) end
+end
+local wanted_drawn = vim.fn.has("nvim-0.10") == 1 and { "accountId", "accountId" }
+  or { "+   const cached = cache.get(accountId);", "+   return cached ?? fetch(accountId);" }
 press("<Tab>")
 local user_after = vim.api.nvim_buf_get_lines(user_buf, 0, -1, false)
 record(
   "nvim_multi_hunk_surgical_rename",
-  rename_mark_count == 2
+  vim.deep_equal(drawn, wanted_drawn)
     and user_after[2] == "  const cached = cache.get(accountId);"
     and user_after[3] == '  const url = "/users/";'
     and user_after[4] == "  return cached ?? fetch(accountId);",
-  { marks = rename_mark_count, lines = user_after }
+  { drawn = drawn, lines = user_after }
 )
 
 -- === Scenario 10: UTF-8 multibyte inline completion (emoji prefix) ===
@@ -402,6 +417,33 @@ vim.cmd("PointerToggle")
 pointer.trigger("explicit")
 vim.cmd("PointerToggle")
 vim.notify = notify
+
+-- === Errors that arrive after the last key show where to go next, without asking the model ===
+local late = {}
+do
+  pointer.setup({ auto_trigger = true, cmd = { pointerd_bin, "--stdio", "--config", config_path }, backend = "copilot-sdk" })
+  vim.wait(300)
+  vim.fn.writefile({ "fn load() {}" }, work_dir .. "/src/late_a.rs")
+  vim.fn.writefile({ "fn main() {", "    open_it(load);", "}" }, work_dir .. "/src/late_b.rs")
+  vim.cmd.edit("src/late_b.rs")
+  local other = vim.api.nvim_get_current_buf()
+  vim.cmd.edit("src/late_a.rs")
+  local here = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(here, 0, -1, false, { "fn load() {}", "fn wanted_flag() {}" })
+  vim.api.nvim_win_set_cursor(0, { 2, 18 })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = here })
+  vim.wait(500)
+  late.before = pointer.has_prediction()
+  vim.diagnostic.set(diag_ns, other, {
+    { lnum = 1, col = 4, end_lnum = 1, end_col = 8, severity = 1, message = "`load` needs `wanted_flag`" },
+  })
+  vim.wait(2000, pointer.has_prediction, 20)
+  local marks = ns_extmarks(here)
+  late.hint = marks[1] and marks[1][4].virt_text and marks[1][4].virt_text[1][1] or ""
+  vim.diagnostic.reset(diag_ns, other)
+  pointer.dismiss()
+end
+record("nvim_late_errors_offer_the_jump", not late.before and late.hint:find("src/late_b.rs:2", 1, true) ~= nil, late)
 
 -- === Scenario 15: secrets stay here ===
 local sent = {}

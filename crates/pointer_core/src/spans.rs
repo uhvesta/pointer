@@ -69,11 +69,15 @@ pub fn block_of(bounds: &[usize], line: usize) -> usize {
 }
 
 /// Render `lines` with their tags and the cursor at `(line, column)`, column in characters.
-pub fn render(lines: &[String], bounds: &[usize], cursor: (usize, usize)) -> String {
+/// Chat models get tags on lines of their own (`own_lines`). Zeta was trained with the code right
+/// behind the tag, so that a line break there is an empty line.
+pub fn render(lines: &[String], bounds: &[usize], cursor: (usize, usize), own_lines: bool) -> String {
     let mut out = String::new();
     for (number, block) in bounds.windows(2).enumerate() {
         out.push_str(&tag(number + 1));
-        out.push('\n');
+        if own_lines {
+            out.push('\n');
+        }
         for (i, line) in lines.iter().enumerate().take(block[1]).skip(block[0]) {
             if i == cursor.0 {
                 let split = byte_index(line, cursor.1);
@@ -110,7 +114,8 @@ pub enum SpanReply {
     Unusable,
 }
 
-pub fn parse_reply(raw: &str) -> SpanReply {
+/// `own_lines` as in `render`.
+pub fn parse_reply(raw: &str, own_lines: bool) -> SpanReply {
     let raw = raw.replace("\r\n", "\n");
     let tags = find_tags(&raw);
     if tags.len() < 2 || !tags.is_sorted_by_key(|tag| tag.number) {
@@ -124,7 +129,7 @@ pub fn parse_reply(raw: &str) -> SpanReply {
     for (i, pair) in tags.windows(2).enumerate() {
         let (first, last) = (pair[0].number, pair[1].number);
         let text = raw[pair[0].end..pair[1].start].replace(USER_CURSOR, "");
-        let text = text.strip_prefix('\n').unwrap_or(&text);
+        let text = text.strip_prefix('\n').filter(|_| own_lines).unwrap_or(&text);
         let lines: Vec<String> = match text.strip_suffix('\n').unwrap_or(text) {
             "" if text.is_empty() => Vec::new(),
             text => text.split('\n').map(str::to_owned).collect(),
@@ -199,6 +204,10 @@ fn byte_index(line: &str, column: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn parse_reply(raw: &str) -> SpanReply {
+        super::parse_reply(raw, true)
+    }
+
     fn lines(text: &str) -> Vec<String> {
         text.split('\n').map(str::to_owned).collect()
     }
@@ -250,7 +259,7 @@ mod tests {
     #[test]
     fn renders_tags_and_cursor() {
         let region = lines("fn é() {\n}");
-        let text = render(&region, &block_bounds(&region), (0, 4));
+        let text = render(&region, &block_bounds(&region), (0, 4), true);
         assert_eq!(text, "<|marker_1|>\nfn é<|user_cursor|>() {\n}\n<|marker_2|>\n");
     }
 
@@ -264,6 +273,16 @@ mod tests {
         let after = apply_replace(&region, &bounds, spans).unwrap();
         assert_eq!(after[..16], region[..16]);
         assert_eq!(after[16..], ["new one", "", "two"]);
+    }
+
+    #[test]
+    fn zeta_writes_code_right_behind_a_tag() {
+        let region = lines("    a\n}");
+        assert_eq!(render(&region, &[0, 1, 2], (0, 5), false), "<|marker_1|>    a<|user_cursor|>\n<|marker_2|>}\n<|marker_3|>\n");
+        for (reply, wanted) in [("<|marker_1|>    b\n<|marker_2|>", "    b"), ("<|marker_1|>\n    b\n<|marker_2|>", "\n    b")] {
+            let SpanReply::Replace(spans) = super::parse_reply(reply, false) else { panic!("{reply}") };
+            assert_eq!(spans[0].lines, lines(wanted));
+        }
     }
 
     #[test]

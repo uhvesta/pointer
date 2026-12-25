@@ -60,7 +60,9 @@ export async function runVscodeUxSuite({ daemonPath, configPath, root }) {
 
     await host.tab();
     assert.equal(file(), "src/button.rs");
-    assert.equal(host.editor().selection.active.line, 3);
+    // At the end of the line that the new field goes after.
+    assert.equal(host.editor().selection.active.line, 4);
+    assert.equal(host.ghost().trim(), 'aria_label: "Save Changes".into(),');
     assert.equal(handle.getActivePrediction().action.kind, "edit");
     passed("vscode_tab_jumps_and_the_edit_is_ready");
 

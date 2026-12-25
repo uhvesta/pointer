@@ -7,7 +7,8 @@
 //! 2. An inverted identifier index (`symbol -> Vec<SymbolHit>`) for sub-millisecond
 //!    cross-file reference lookup when `EditHistory` detects a changed symbol.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::context::{parse_declaration_name, split_lines};
@@ -43,7 +44,27 @@ pub struct WorkspaceIndex {
     /// Maps identifier -> list of `(uri, 0-indexed line)` hits.
     inverted: HashMap<String, Vec<SymbolHit>>,
     /// Maps the name of a type or function to the places that declare it.
-    declarations: HashMap<String, Vec<SymbolHit>>,
+    /// Sorted, so that the names that begin with something are quick to find.
+    declarations: BTreeMap<String, Vec<SymbolHit>>,
+}
+
+/// What code calls the module in file `uri`. A file like `mod.rs` stands for its folder.
+pub(crate) fn module_name(uri: &str) -> String {
+    let mut parts = uri.rsplit(['/', '\\']);
+    let stem = |part: &str| part.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    let own = stem(parts.next().unwrap_or(uri));
+    match own.as_str() {
+        "mod" | "index" | "__init__" => parts.next().map_or(own, stem),
+        _ => own,
+    }
+}
+
+/// Take the hits that are `gone` out of `hits`, and say whether none are left.
+fn is_last(hits: Option<&mut Vec<SymbolHit>>, gone: impl Fn(&SymbolHit) -> bool) -> bool {
+    hits.is_some_and(|hits| {
+        hits.retain(|hit| !gone(hit));
+        hits.is_empty()
+    })
 }
 
 impl WorkspaceIndex {
@@ -105,25 +126,21 @@ impl WorkspaceIndex {
 
     fn replace_line(&mut self, uri: &str, line: usize, old: &str, new: &str) {
         let hit = SymbolHit { uri: uri.to_owned(), line };
-        let forget = |index: &mut HashMap<String, Vec<SymbolHit>>, name: &str| {
-            if let Some(hits) = index.get_mut(name) {
-                hits.retain(|h| *h != hit);
-                if hits.is_empty() {
-                    index.remove(name);
-                }
-            }
-        };
         // In the order of the lines, as if the whole file had been read again.
         let place = |hits: &[SymbolHit]| {
             let later = |h: &SymbolHit| h.uri == uri && h.line > line;
             hits.iter().position(later).unwrap_or(hits.len())
         };
-        if let Some(name) = declared_name(old) {
-            forget(&mut self.declarations, &name);
+        if let Some(name) = declared_name(old)
+            && is_last(self.declarations.get_mut(&name), |h| *h == hit)
+        {
+            self.declarations.remove(&name);
         }
         let (gone, come) = (extract_identifiers(&[old.to_owned()]), extract_identifiers(&[new.to_owned()]));
         for name in gone.difference(&come) {
-            forget(&mut self.inverted, name);
+            if is_last(self.inverted.get_mut(name), |h| *h == hit) {
+                self.inverted.remove(name);
+            }
         }
         let mut names: Vec<String> = Vec::new();
         for name in come.difference(&gone) {
@@ -154,20 +171,29 @@ impl WorkspaceIndex {
 
     fn forget_symbols(&mut self, uri: &str) {
         for symbol in self.file_symbols.remove(uri).unwrap_or_default() {
-            for index in [&mut self.inverted, &mut self.declarations] {
-                if let Some(hits) = index.get_mut(&symbol) {
-                    hits.retain(|h| h.uri != uri);
-                    if hits.is_empty() {
-                        index.remove(&symbol);
-                    }
-                }
+            if is_last(self.inverted.get_mut(&symbol), |h| h.uri == uri) {
+                self.inverted.remove(&symbol);
+            }
+            if is_last(self.declarations.get_mut(&symbol), |h| h.uri == uri) {
+                self.declarations.remove(&symbol);
             }
         }
+    }
+
+    pub fn is_known(&self, name: &str) -> bool {
+        self.inverted.contains_key(name)
     }
 
     /// Where `name` is declared as a type, a function or a constant.
     pub fn declarations_of(&self, name: &str) -> &[SymbolHit] {
         self.declarations.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Names that go on after `start`, with where they are declared, in alphabetical order.
+    pub fn declarations_after<'a>(&'a self, start: &'a str) -> impl Iterator<Item = (&'a String, &'a [SymbolHit])> {
+        let from = (Bound::Excluded(start), Bound::Unbounded);
+        let names = self.declarations.range::<str, _>(from).take_while(move |(name, _)| name.starts_with(start));
+        names.map(|(name, hits)| (name, hits.as_slice()))
     }
 
     /// Return deterministic compact outlines `(uri, outline)` for unopened files whose
@@ -188,14 +214,7 @@ impl WorkspaceIndex {
             if exclude_uris.contains(uri.as_str()) {
                 continue;
             }
-            let stem = uri
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(uri.as_str())
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let stem = module_name(uri);
             if stem.len() >= 3 && imports.contains(&stem) && let Some(outline) = self.format_outline(uri, 12) {
                 out.push((uri.clone(), outline));
                 if out.len() >= max_files {
@@ -204,6 +223,29 @@ impl WorkspaceIndex {
             }
         }
         out
+    }
+
+    /// What the modules that `names` stand for offer to an import: `(uri, lines)`.
+    pub fn find_exports(&self, names: &BTreeSet<String>, exclude: &str, max_files: usize) -> Vec<(String, String)> {
+        const MOST_EXPORTS: usize = 40;
+        let mut uris: Vec<&String> = self.files.keys().filter(|uri| uri.as_str() != exclude).collect();
+        uris.retain(|uri| names.contains(&module_name(uri)));
+        // A folder's own file, then those further in.
+        uris.sort_by_key(|uri| (uri.matches('/').count(), uri.as_str()));
+        let mut found = Vec::new();
+        for uri in uris.into_iter().take(max_files) {
+            let is_reexport = |line: &str| {
+                ["pub use ", "export {", "export *", "from "].iter().any(|start| line.starts_with(start))
+            };
+            let is_export = |line: &str| !line.starts_with(char::is_whitespace) && (is_reexport(line) || declared_name(line).is_some());
+            let lines = self.files[uri].lines.iter().enumerate().filter(|(_, line)| is_export(line)).take(MOST_EXPORTS);
+            let exports: String =
+                lines.map(|(i, line)| format!("{:>4} | {}\n", i + 1, line.trim_end().trim_end_matches('{').trim_end())).collect();
+            if !exports.is_empty() {
+                found.push((uri.clone(), exports));
+            }
+        }
+        found
     }
 
     /// Find occurrences of any symbol in `symbols`, excluding `exclude_uris`.
@@ -257,7 +299,7 @@ impl WorkspaceIndex {
 }
 
 /// The name that `line` gives to a type, a function or a constant that other code may use.
-fn declared_name(line: &str) -> Option<String> {
+pub(crate) fn declared_name(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.starts_with("impl") {
         return None;

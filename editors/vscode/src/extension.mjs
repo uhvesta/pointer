@@ -3,7 +3,9 @@ import { PointerClient } from "./client.mjs";
 import { askForKey, chooseModel, findDaemon, keyOfModel, modelLabel, storedKeys } from "./setup.mjs";
 import {
   describeEdit,
+  inWholeWords,
   isGhostText,
+  shorten,
   sortEditsDescending,
   toDaemonColumn,
   toDaemonUri,
@@ -17,6 +19,9 @@ const TRACKED_SCHEMES = new Set(["file", "untitled", "vscode-remote"]);
 const RESTART_DELAYS_MS = [500, 2_000, 10_000];
 const CURSOR_REST_MS = 250;
 const LOOK_UP_AFTER_MS = 150;
+/** A language server reports file after file, and mistakes while a line is still being typed. */
+const ERRORS_REST_MS = 200;
+const TYPING_REST_MS = 600;
 /** Only a recent edit makes the next cursor position worth a request. */
 const EDIT_SESSION_MS = 30_000;
 
@@ -47,6 +52,8 @@ export function createPointerExtension(vscode) {
   let restarts = 0;
   let restTimer = null;
   let lookUpTimer = null;
+  let errorsTimer = null;
+  let asking = 0;
   let lastEditAt = 0;
   let applyingEdit = false;
 
@@ -54,6 +61,8 @@ export function createPointerExtension(vscode) {
   let shown = null;
   /** The follow-up request made after accepting, shared with VS Code's own request. */
   let followUp = null;
+  /** Set while the next step is on its way after an accept that is known to have one. */
+  let nextStep = null;
 
   // --- Documents -------------------------------------------------------------------------------
 
@@ -164,7 +173,7 @@ export function createPointerExtension(vscode) {
     const language = vscode.window.activeTextEditor?.document.languageId;
     const isOff = !settings.enabled || settings.disabledLanguages.includes(language);
     if (isOff) statusBarItem.text = "$(circle-slash) Pointer";
-    else if (!isReady) statusBarItem.text = "$(warning) Pointer: choose a model";
+    else if (!isReady) statusBarItem.text = `$(warning) Pointer: ${problem ? "model not working" : "choose a model"}`;
     else if (problem) statusBarItem.text = "$(warning) Pointer";
     else if (jump) statusBarItem.text = `$(arrow-right) Tab -> ${jump.uri}:${jump.position.line + 1}`;
     else if (action?.next_jump) {
@@ -198,7 +207,24 @@ export function createPointerExtension(vscode) {
   function drawEdits(editor, edits) {
     const removed = [];
     const added = [];
+    const withinLine = new Map();
+    const others = [];
     for (const edit of edits) {
+      const { start, end } = edit.range;
+      if (start.line !== end.line || edit.newText.includes("\n")) others.push(edit);
+      else withinLine.set(start.line, [...(withinLine.get(start.line) ?? []), edit]);
+    }
+    // A change within a line is drawn where it happens, with what it replaces struck out.
+    for (const [line, changes] of withinLine) {
+      for (const { from, to, newText } of inWholeWords(lineText(editor.document, line), changes)) {
+        const range = new vscode.Range(new vscode.Position(line, from), new vscode.Position(line, to));
+        if (from !== to) removed.push({ range });
+        const contentText = newText.replaceAll(" ", "\u00a0");
+        const after = new vscode.Range(range.end, range.end);
+        if (newText) added.push({ range: after, renderOptions: { after: { contentText } } });
+      }
+    }
+    for (const edit of others) {
       if (!edit.range.isEmpty) removed.push({ range: edit.range });
       const line = edit.range.end.line;
       const eol = new vscode.Position(line, lineText(editor.document, line).length);
@@ -231,7 +257,7 @@ export function createPointerExtension(vscode) {
     if (action.kind === "jump") {
       shown = { pred, document, version: document.version, edits: [], cursorLine: cursor.line };
       const { uri, position, reason } = action.target;
-      drawHint(editor, `Tab -> ${uri}:${position.line + 1}${reason ? ` (${reason})` : ""}`);
+      drawHint(editor, `Tab -> ${uri}:${position.line + 1}${reason ? ` (${shorten(reason)})` : ""}`);
       setContext("pointer.hasPrediction", true);
       setContext("pointer.hasJumpOrMultiEdit", true);
       renderStatus();
@@ -263,7 +289,7 @@ export function createPointerExtension(vscode) {
         command: {
           command: "pointer._didAcceptInline",
           title: "Pointer: accepted",
-          arguments: [pred.id, drawn, ghost],
+          arguments: [pred.id, drawn, ghost, Boolean(action.next_jump)],
         },
       },
     ];
@@ -272,6 +298,7 @@ export function createPointerExtension(vscode) {
   // --- Requests --------------------------------------------------------------------------------
 
   async function predict(document, position, trigger, token = null) {
+    asking += 1;
     try {
       const pred = await client.requestWithCancel(
         "pointer/predict",
@@ -287,27 +314,56 @@ export function createPointerExtension(vscode) {
     } catch (err) {
       if (client.running) setProblem(err.problem ? `${err.problem}\n${err.message}` : err.message);
       return null;
+    } finally {
+      asking -= 1;
     }
   }
 
   /** Ask for a prediction and draw it, unless the user has moved on by the time it arrives. */
-  async function predictAndShow(editor, trigger) {
+  async function predictAndShow(editor, trigger, { mayMove = false } = {}) {
     const { document } = editor;
     if (!isEnabledFor(document)) return null;
     const { version } = document;
-    const cursor = editor.selection.active;
+    let cursor = editor.selection.active;
     const pred = await predict(document, cursor, trigger);
     const now = editor.selection.active;
     if (document.version !== version || now.line !== cursor.line || now.character !== cursor.character) {
       return null;
     }
+    const { action } = pred ?? {};
+    if (trigger === "diagnostics" && (shown?.pred.action.kind ?? action?.kind) !== action?.kind) return null;
+    if (mayMove && action?.kind === "edit" && action.uri === keyOf(document.uri)) {
+      // New text is best read where it goes, and that takes the cursor being there.
+      const [first] = toEditorEdits(document, action.edits);
+      if (first?.range.isEmpty) moveCursor(editor, (cursor = first.range.start));
+    }
+    draw(pred, document, cursor);
+    return pred;
+  }
+
+  /** Show a prediction that VS Code did not ask for. */
+  function draw(pred, document, cursor) {
     show(pred, document, cursor);
     // The stable API only draws ghost text that VS Code itself asked for.
-    if (shown && !isShownByUs()) {
-      followUp = { document, version, pred: Promise.resolve(pred) };
-      vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
-    }
-    return pred;
+    if (!shown || isShownByUs()) return;
+    followUp = { document, version: document.version, pred: Promise.resolve(pred) };
+    vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+  }
+
+  /**
+   * Errors arrive well after the last key and the answer to it. When there was nothing to suggest,
+   * they may show where to go next, or a better place than the one on offer.
+   */
+  function errorsChanged() {
+    clearTimeout(errorsTimer);
+    const sinceEdit = Date.now() - lastEditAt;
+    if (sinceEdit > EDIT_SESSION_MS) return;
+    errorsTimer = setTimeout(() => {
+      if (asking > 0) return errorsChanged();
+      const editor = vscode.window.activeTextEditor;
+      if ((shown && shown.pred.action.kind !== "jump") || !client?.running || !isReady || !editor?.selection.isEmpty) return;
+      void predictAndShow(editor, "diagnostics");
+    }, Math.max(ERRORS_REST_MS, TYPING_REST_MS - sinceEdit));
   }
 
   /** Someone who asks for a suggestion gets an answer, even when there is none. */
@@ -340,7 +396,19 @@ export function createPointerExtension(vscode) {
     );
 
   /** After an accept, look for the next step at once, and let VS Code's own request share it. */
-  function continueFrom(editor) {
+  function continueFrom(editor, { hasNext = false, apply = async () => true } = {}) {
+    // A quick second Tab is meant for the next step, and must not type a tab.
+    if (hasNext) setContext("pointer.hasJumpOrMultiEdit", true);
+    const step = apply().then((isDone) => (isDone ? lookForNext(editor) : null)).finally(() => {
+      if (nextStep !== step) return;
+      nextStep = null;
+      if (!shown) setContext("pointer.hasJumpOrMultiEdit", false);
+    });
+    nextStep = hasNext ? step : null;
+    return step;
+  }
+
+  function lookForNext(editor) {
     const { document } = editor;
     const cursor = editor.selection.active;
     const pred = predict(document, cursor, "after_accept");
@@ -394,6 +462,10 @@ export function createPointerExtension(vscode) {
 
   async function acceptOrJump() {
     const editor = vscode.window.activeTextEditor;
+    if (nextStep && !shown) {
+      await nextStep;
+      if (!shown) return vscode.commands.executeCommand("tab");
+    }
     if (!shown || !editor) return null;
     const { pred, document, version, edits } = shown;
     if (editor.document !== document || document.version !== version) {
@@ -404,23 +476,26 @@ export function createPointerExtension(vscode) {
     if (pred.action.kind === "jump") {
       clearShown();
       client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
-      return predictAndShow(await jumpTo(pred.action.target), "automatic");
+      return predictAndShow(await jumpTo(pred.action.target), "automatic", { mayMove: true });
     }
 
     const start = sortEditsDescending(edits).at(-1).range.start;
     if (!isOnScreen(editor, start.line)) {
       moveCursor(editor, start);
-      show(pred, document, start);
+      draw(pred, document, start);
       return pred;
     }
     clearShown();
-    if (!(await applyEdits(editor, edits))) return null;
-    moveCursor(editor, endOfEdits(edits));
-    client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
-    return continueFrom(editor);
+    const apply = async () => {
+      if (!(await applyEdits(editor, edits))) return false;
+      moveCursor(editor, endOfEdits(edits));
+      client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
+      return true;
+    };
+    return continueFrom(editor, { hasNext: Boolean(pred.action.next_jump), apply });
   }
 
-  async function didAcceptInline(predId, otherEdits, ghost) {
+  async function didAcceptInline(predId, otherEdits, ghost, hasNext) {
     const editor = vscode.window.activeTextEditor;
     clearShown();
     if (editor && otherEdits.length > 0) {
@@ -434,7 +509,7 @@ export function createPointerExtension(vscode) {
       await applyEdits(editor, moved);
     }
     client.notify("pointer/feedback", { id: predId, outcome: "accepted" });
-    return editor ? continueFrom(editor) : null;
+    return editor ? continueFrom(editor, { hasNext }) : null;
   }
 
   async function acceptPart(granularity) {
@@ -689,6 +764,7 @@ export function createPointerExtension(vscode) {
     decorations = {
       removed: vscode.window.createTextEditorDecorationType({
         backgroundColor: color("diffEditor.removedTextBackground"),
+        textDecoration: "line-through",
       }),
       added: vscode.window.createTextEditorDecorationType({
         after: { color: color("editorGhostText.foreground"), backgroundColor: color("diffEditor.insertedTextBackground") },
@@ -769,7 +845,10 @@ export function createPointerExtension(vscode) {
           end_line: visibleRanges[0].end.line + 1,
         });
       }),
-      vscode.languages.onDidChangeDiagnostics(({ uris }) => uris.forEach(sendDiagnostics)),
+      vscode.languages.onDidChangeDiagnostics(({ uris }) => {
+        uris.forEach(sendDiagnostics);
+        errorsChanged();
+      }),
       vscode.languages.registerInlineCompletionItemProvider({ pattern: "**" }, provider),
 
       command("pointer._didAcceptInline", didAcceptInline),
@@ -821,6 +900,7 @@ export function createPointerExtension(vscode) {
   async function deactivate() {
     clearTimeout(restTimer);
     clearTimeout(lookUpTimer);
+    clearTimeout(errorsTimer);
     const stopping = client;
     client = null;
     await stopping?.stop();

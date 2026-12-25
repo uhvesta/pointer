@@ -74,7 +74,7 @@ the Linux machine it was built on):
 ## What the model gets to see
 
 A model can't use a type or function that isn't in its prompt. `pointer-tune bench --context` builds
-the prompt for 17 edits whose right answer depends on code elsewhere, on something turned down, or on
+the prompt for 19 edits whose right answer depends on code elsewhere, on something turned down, or on
 something just deleted, and looks for it there. No model takes part, and where a language server is
 needed the case says what it would answer.
 
@@ -82,11 +82,27 @@ needed the case says what it would answer.
 | --- | --- |
 | `04a5db0` | 3 of the first 12 |
 | `398bf87` | 12 of the first 12, 13 of 17 |
-| now, in each of `edit_span`, `zeta2_1` and `fim` | 17 of 17 |
+| `545ac2b` | 17 of 17 |
+| now, in each of `edit_span`, `zeta2_1` and `fim` | 19 of 19 |
 
-The cases were written for this work, so 17 of 17 says that these gaps are closed, not that none are
+The cases were written for this work, so 19 of 19 says that these gaps are closed, not that none are
 left. Whether a model then gives the right answer is row 3 above. The cases are in
 `crates/pointer_tune/bench/context.txt`.
+
+### On code that wasn't written for this
+
+The same question for lines that people really added, taken from the last 20 to 25 releases of six
+public libraries. Two fifths of the line are typed. Of the names in the rest that occur in the
+project already, how many does the prompt hold? No language server takes part.
+
+| | Names held | Lines with all of them |
+| --- | --- | --- |
+| anyhow, indexmap, ureq (Rust) | 160 of 175 | 79 of 93 |
+| zod (TypeScript) | 44 of 46 | 17 of 19 |
+| httpx, requests (Python) | 100 of 118 | 41 of 54 |
+
+Most of what is missing belongs to the standard library (`is_empty`, `from __future__`) or is a word
+in a text, and a model knows or writes those without help.
 
 ## Running the model benchmark
 
@@ -96,10 +112,23 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY, GEMINI_API_KEY
 ./target/release/pointer-tune bench --backends claude-haiku,openai,gemini-flash --show
 ```
 
+The first line of the result is what a model scores that never suggests anything: no edits, all of the
+quiet cases, and all of the jumps, because pointer finds those by itself. Read a real score against it.
+
 For a local model, start it first and name `zeta` instead (see the README). One run is 33 requests
 of up to a few thousand tokens per backend. `--show` prints every answer that wasn't right, which is
 the place to start when a number is low. The cases are in `crates/pointer_tune/bench/cases.txt`; add
 one whenever pointer gets something wrong in real use.
+
+To see how a model does on edits that people really made, point it at any git repository:
+
+```sh
+./target/release/pointer-tune bench --commits ~/some/project --backends claude-haiku --cases 100 --show
+./target/release/pointer-tune bench --commits ~/some/project --context --show   # no model: names only
+```
+
+It sends parts of that project to the model, as Pointer does. A public project may have been in the
+model's training data, so your own recent commits say more.
 
 `pointer-tune eval` is older and answers a different question: its 12 cases are also written into
 the test simulators, so 100% there says that the plumbing works and nothing about a model.
