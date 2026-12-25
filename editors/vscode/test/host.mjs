@@ -72,6 +72,7 @@ export function createHost({ root, folders = [root], settings = {}, visibleLines
   let activeEditor = null;
   let ghost = null;
   let quickPick = null;
+  let listed = [];
   let fileSystem = null;
   let statusBarItem = null;
   const panels = [];
@@ -241,6 +242,34 @@ export function createHost({ root, folders = [root], settings = {}, visibleLines
         if (wanted) return items.find((item) => item.label.includes(wanted));
         return quickPick ?? items[0];
       },
+      /** What is picked comes from `pickLabels`, as soon as it is on the list. */
+      createQuickPick() {
+        const on = {};
+        let items = [];
+        const pick = {
+          selectedItems: [],
+          onDidAccept: (then) => (on.accept = then),
+          onDidHide: (then) => (on.hide = then),
+          show: () => (pick.isShown = true) && look(),
+          hide: () => (pick.isShown = false) || on.hide(),
+          dispose() {},
+          get items() {
+            return items;
+          },
+          set items(next) {
+            listed = items = next;
+            look();
+          },
+        };
+        const look = () => {
+          const wanted = items.find((item) => item.backend && picks[0] && item.label.includes(picks[0]));
+          if (!pick.isShown || !wanted) return;
+          picks.shift();
+          pick.selectedItems = [wanted];
+          on.accept();
+        };
+        return pick;
+      },
       async showTextDocument(document) {
         if (activeEditor?.document !== document) {
           activeEditor = createEditor(document);
@@ -312,6 +341,8 @@ export function createHost({ root, folders = [root], settings = {}, visibleLines
     pickLabels: (...labels) => picks.push(...labels),
     typeNext: (...texts) => typed.push(...texts),
     pressNext: (...buttons) => pressed.push(...buttons),
+    /** What the last list to choose from had on it. */
+    listed: () => listed.map((item) => item.label),
     pickNext: (value) => (quickPick = value),
     async open(name) {
       const document = documents.get(String(Uri.file(path.join(root, name))));

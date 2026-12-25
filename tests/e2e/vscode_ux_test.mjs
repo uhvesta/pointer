@@ -104,7 +104,8 @@ export async function runVscodeUxSuite({ daemonPath, configPath, root }) {
     passed("vscode_accept_by_word_and_line");
 
     // A rename changes two more lines, which are labelled before Tab applies all of it.
-    host.pickNext("copilot-sdk");
+    host.pickLabels("MAI Code (stand-in)", "GPT-4.1");
+    assert.equal((await run("pointer.switchBackend")).active_backend, "copilot/mai-code-sim");
     assert.equal((await run("pointer.switchBackend")).active_backend, "copilot-sdk");
     assert.equal((await run("pointer.doctor")).backends.length, 2);
     passed("vscode_backend_picker_and_doctor");

@@ -4,7 +4,7 @@
 //! before that), asks for JSON when the prompt format is `structured_json`, and can use a
 //! `cachedContent` resource for a large shared context.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -69,12 +69,14 @@ fn default_timeout_ms() -> u64 {
 pub struct GeminiBackend {
     config: GeminiConfig,
     http: Http,
+    /// The model turned down thinking so little, so it decides that itself.
+    must_think: AtomicBool,
 }
 
 impl GeminiBackend {
     pub fn new(config: GeminiConfig) -> Self {
         let http = Http::new(config.timeout_ms);
-        Self { config, http }
+        Self { config, http, must_think: AtomicBool::new(false) }
     }
 
     fn body(&self, prompt: &CompiledPrompt) -> Value {
@@ -92,6 +94,10 @@ impl GeminiBackend {
                 }
             })
         };
+        if self.must_think.load(Ordering::Relaxed) {
+            generation["maxOutputTokens"] = json!(prompt.max_tokens + 4 * THINKING_TOKENS);
+            generation.as_object_mut().map(|generation| generation.remove("thinkingConfig"));
+        }
         if prompt.format == PromptFormat::StructuredJson {
             generation["responseMimeType"] = json!("application/json");
         }
@@ -112,6 +118,19 @@ impl GeminiBackend {
     }
 
     fn send(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
+        let answer = self.ask(prompt, cancel);
+        // The Pro models don't let it be turned off.
+        let is_refused = |error: &anyhow::Error| {
+            let error = format!("{error:#}").to_lowercase();
+            error.contains("answered 400") && error.contains("thinking")
+        };
+        if answer.as_ref().is_err_and(is_refused) && !self.must_think.swap(true, Ordering::Relaxed) {
+            return self.ask(prompt, cancel);
+        }
+        answer
+    }
+
+    fn ask(&self, prompt: &CompiledPrompt, cancel: Option<&AtomicBool>) -> Result<BackendCompletion> {
         require_chat_format(&self.config.name, prompt)?;
         let started = Instant::now();
         // In a header, because an address ends up in logs and error messages.
@@ -180,6 +199,17 @@ mod tests {
         let sent = sent.recv().unwrap();
         assert_eq!(sent.path, "/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse");
         assert!(sent.headers.contains("x-goog-api-key: k"));
+    }
+
+    #[test]
+    fn a_model_that_has_to_think_is_asked_again() {
+        let refusal = r#"{"error":{"message":"Budget 0 is invalid. This model only works in thinking mode."}}"#;
+        let answer = sse(&[json!({ "candidates": [{ "content": { "parts": [{ "text": "a" }] } }] })]);
+        let (url, sent) = serve(vec![(400, refusal.into()), (200, answer)]);
+        let done = backend(&url, "gemini-2.5-pro").complete(&CompiledPrompt::new(PromptFormat::EditSpan, "p", 9)).unwrap();
+        assert_eq!(done.text, "a");
+        let configs: Vec<bool> = sent.iter().map(|sent| sent.body["generationConfig"]["thinkingConfig"].is_null()).collect();
+        assert_eq!(configs, [false, true]);
     }
 
     #[test]

@@ -52,6 +52,24 @@ pub fn lines_of_code(lines: &[String], uri: &str) -> Vec<String> {
     lines.iter().map(|line| code_only(line, uri, &mut open)).collect()
 }
 
+/// The length of the regular expression that `text` starts with in a script, unless its `/` divides
+/// what is `before` it.
+fn pattern_length(text: &str, before: &str) -> Option<usize> {
+    let before = before.trim_end();
+    let word = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
+    let divides = if word.is_empty() { before.ends_with([')', ']', '}', '"', '\'', '`']) } else { word != "return" && word != "typeof" };
+    if divides {
+        return None;
+    }
+    let (mut is_escaped, mut is_in_set) = (false, false);
+    text.char_indices().skip(1).find_map(|(at, c)| {
+        let is_end = c == '/' && !is_escaped && !is_in_set;
+        is_in_set = !is_escaped && (c == '[' || (is_in_set && c != ']')) || (is_escaped && is_in_set);
+        is_escaped = c == '\\' && !is_escaped;
+        is_end.then_some(at + 1)
+    })
+}
+
 /// `line` with what is in its strings and comments blanked out, so that columns stay the same.
 /// `open` says whether the line starts within one that began above it, and is kept current.
 pub fn code_only(line: &str, uri: &str, open: &mut OpenText) -> String {
@@ -117,6 +135,13 @@ pub fn code_only(line: &str, uri: &str, open: &mut OpenText) -> String {
             blank(&mut out, "/*");
             rest = &rest[2..];
             *open = Some("*/");
+        } else if is_script
+            && c == '/'
+            && let Some(length) = pattern_length(rest, &out)
+        {
+            // It may have quotes in it that end nowhere.
+            blank(&mut out, &rest[..length]);
+            rest = &rest[length..];
         } else if (c == '"' || (c == '\'' && extension != "rs"))
             && let Some(length) = quoted_length(rest, c)
         {
@@ -189,6 +214,9 @@ mod tests {
         assert_eq!(names("a.ts", "/* no\nway */ call(`one\ntwo ${three.four} five`, six1)"), ["call", "four", "six1", "three"]);
         assert_eq!(names("a.py", "\"\"\"Says\nhello()\n\"\"\"\nreal(1)"), ["real"]);
         assert_eq!(names("a.rs", "run(r#\"some \"json\" text\"#, more)"), ["more", "run"]);
+        // A pattern with a quote in it, and a division.
+        assert_eq!(names("a.ts", "text.replace(/[/`]\"\\/(ugly)/g, one);\nother()"), ["one", "other", "replace"]);
+        assert_eq!(names("a.ts", "half = (total) / two / three"), ["half", "three", "total", "two"]);
         // The end of a string that began further up.
         assert_eq!(names("a.go", "in todos`)\nother()"), ["other", "todos"]);
     }

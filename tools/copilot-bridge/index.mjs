@@ -11,9 +11,11 @@
  * - Supports mid-flight cancellation via `{ "cancel": <id> }`.
  *
  * Protocol (one JSON object per line):
- *   stdin  -> { "id"?: 1, "model": "gpt-6-luna", "system": "...", "prompt": "...", "max_tokens": 512, "timeout_ms": 30000 }
+ *   stdin  -> { "id"?: 1, "model": "gpt-6-luna", "system": "...", "prompt": "...", "max_tokens": 512, "timeout_ms": 30000,
+ *               "effort"?: "low" }   without one, the lowest that the model has; "default" leaves it to the model
+ *          -> { "id"?: 1, "list": "models" }
  *          -> { "cancel": 1 }
- *   stdout -> { "id"?: 1, "text": "..." } | { "id"?: 1, "error": "..." } | { "id": 1, "cancelled": true }
+ *   stdout -> { "id"?: 1, "text": "..." } | { "id"?: 1, "models": [...] } | { "id"?: 1, "error": "..." } | { "id": 1, "cancelled": true }
  */
 
 import crypto from "node:crypto";
@@ -31,40 +33,65 @@ async function getClient() {
       await client.start();
       return client;
     })();
+    // Someone who installs what was missing doesn't have to restart their editor for it.
+    clientPromise.catch(() => (clientPromise = null));
   }
   return clientPromise;
 }
 
-function sessionKey(model, system) {
+function sessionKey(model, system, effort) {
   const hash = crypto.createHash("sha256").update(system || "").digest("hex").slice(0, 12);
-  return `${model}:${hash}`;
+  return `${model}:${effort ?? ""}:${hash}`;
 }
 
-async function createFreshSession(model, system) {
+/** What the user's plan has. The SDK remembers it after the first time. */
+async function listModels() {
   const client = await getClient();
+  return client.listModels();
+}
+
+/** Copilot looks at who is signed in when it starts, so after that failed it has to start again. */
+async function startAgainNextTime() {
+  const client = await clientPromise?.catch(() => null);
+  clientPromise = null;
+  warmPool.clear();
+  await client?.stop().catch(() => {});
+}
+
+/** Someone who types can't wait for a model to think, so ask for as little of it as there is. */
+async function lowestEffort(model) {
+  const models = await listModels().catch(() => []);
+  const efforts = models.find((it) => it.id === model)?.supportedReasoningEfforts ?? [];
+  return ["none", "minimal", "low"].find((effort) => efforts.includes(effort));
+}
+
+async function createFreshSession(model, system, effort) {
+  const client = await getClient();
+  const reasoningEffort = effort === "default" ? undefined : (effort ?? (await lowestEffort(model)));
   return client.createSession({
     model,
+    ...(reasoningEffort && { reasoningEffort }),
     availableTools: [],
     systemMessage: system ? { mode: "replace", content: system } : undefined,
   });
 }
 
-function prewarmNext(key, model, system) {
+function prewarmNext(key, model, system, effort) {
   if (warmPool.has(key)) return;
-  const promise = createFreshSession(model, system).catch(() => null);
+  const promise = createFreshSession(model, system, effort).catch(() => null);
   warmPool.set(key, promise);
 }
 
-async function takeFreshSession(model, system) {
-  const key = sessionKey(model, system);
+async function takeFreshSession(model, system, effort) {
+  const key = sessionKey(model, system, effort);
   const existing = warmPool.get(key);
   warmPool.delete(key);
   let session = existing ? await existing : null;
   if (!session) {
-    session = await createFreshSession(model, system);
+    session = await createFreshSession(model, system, effort);
   }
   // Immediately warm the next single-turn session in the background.
-  prewarmNext(key, model, system);
+  prewarmNext(key, model, system, effort);
   return session;
 }
 
@@ -77,9 +104,13 @@ async function destroySession(session) {
 }
 
 async function handleRequest(req) {
-  const model = req.model || "gpt-6-luna";
   const reqId = req.id;
-  const session = await takeFreshSession(model, req.system);
+  if (req.list === "models") {
+    const models = await listModels();
+    return reqId !== undefined ? { id: reqId, models } : { models };
+  }
+  const model = req.model || "gpt-6-luna";
+  const session = await takeFreshSession(model, req.system, req.effort ?? undefined);
   if (reqId !== undefined) {
     activeRequests.set(reqId, session);
   }
@@ -130,6 +161,7 @@ rl.on("line", async (line) => {
     process.stdout.write(`${JSON.stringify(res)}\n`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (/authenticat|OAuth token/i.test(message)) await startAgainNextTime();
     const payload = req.id !== undefined ? { id: req.id, error: message } : { error: message };
     process.stdout.write(`${JSON.stringify(payload)}\n`);
   }

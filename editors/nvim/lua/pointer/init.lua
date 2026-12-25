@@ -36,6 +36,8 @@ local config = {
 local enabled = true
 local active_backend_name = "pointer"
 local available_backends = {}
+-- With every model of every provider, once those were asked.
+local offered_backends = {}
 -- The open project's own settings, while the user has not agreed to them.
 local untrusted_config = nil
 local told_of_config = {}
@@ -321,7 +323,7 @@ end
 function M.chat(said)
   if not rpc.is_running() then return answer("explicit", "pointerd isn't running. See :checkhealth pointer") end
   project.enter_project_of(vim.api.nvim_get_current_buf())
-  chat.open(said, config.chat_backend, write_first_draft)
+  chat.open(said, function() return config.chat_backend end, write_first_draft)
 end
 
 function M.has_prediction()
@@ -537,6 +539,35 @@ function M.stats(cb)
   end)
 end
 
+-- Choose among every model of every provider that can be used now, and call `done` with its name.
+-- The daemon asks the providers, which takes a moment. `chat` leaves out models that only complete.
+local function choose_model(prompt, chat, done)
+  local note = vim.defer_fn(function() vim.notify("[pointer.nvim] Looking for all the models that you can use…") end, 300)
+  rpc.request("pointer/models", {}, function(_, res)
+    if not note:is_closing() then note:close() end
+    local items, listed, problems = {}, {}, {}
+    for _, provider in ipairs(type(res) == "table" and res.providers or {}) do
+      for _, model in ipairs(provider.models) do
+        listed[model.backend] = true
+        if model.can_chat or not chat then
+          table.insert(items, { backend = model.backend, label = model.label .. " · " .. provider.label .. (model.note and " · " .. model.note or "") })
+        end
+      end
+      if type(provider.problem) == "string" then table.insert(problems, provider.label .. ": " .. provider.problem) end
+    end
+    local own = {}
+    for _, name in ipairs(available_backends) do
+      if not listed[name] and name ~= "mock" then table.insert(own, { backend = name, label = name }) end
+    end
+    vim.list_extend(own, items)
+    offered_backends = vim.tbl_map(function(item) return item.backend end, own)
+    if #problems > 0 then vim.notify("[pointer.nvim] " .. table.concat(problems, "\n"), vim.log.levels.WARN) end
+    vim.ui.select(own, { prompt = prompt, format_item = function(item) return item.label end }, function(item)
+      if item then done(item.backend) end
+    end)
+  end)
+end
+
 function M.switch_backend(name)
   rpc.request("pointer/switchBackend", { name = name }, function(err, res)
     if err then
@@ -544,7 +575,10 @@ function M.switch_backend(name)
     else
       active_backend_name = res.active_backend or name
       available_backends = res.available_backends or available_backends
-      vim.notify("[pointer.nvim] active backend: " .. active_backend_name, vim.log.levels.INFO)
+      vim.notify(
+        string.format('[pointer.nvim] active backend: %s. To keep it, put backend = "%s" in your setup()', active_backend_name, active_backend_name),
+        vim.log.levels.INFO
+      )
     end
   end)
 end
@@ -805,14 +839,12 @@ function M.setup(opts)
 
   vim.api.nvim_create_user_command("PointerBackend", function(args)
     if args.args ~= "" then return M.switch_backend(args.args) end
-    vim.ui.select(available_backends, { prompt = "Which model should Pointer use?" }, function(name)
-      if name then M.switch_backend(name) end
-    end)
+    choose_model("Which model should Pointer use?", false, M.switch_backend)
   end, {
     nargs = "?",
     complete = function(lead)
       local matches = {}
-      for _, name in ipairs(available_backends) do
+      for _, name in ipairs(#offered_backends > 0 and offered_backends or available_backends) do
         if name:find(lead, 1, true) == 1 then
           table.insert(matches, name)
         end
@@ -830,6 +862,14 @@ function M.setup(opts)
     if args.bang then chat.start_over() end
     M.chat(args.args ~= "" and args.args or nil)
   end, { nargs = "*", bang = true, desc = "Work the goal out with a model. With ! it starts over" })
+  vim.api.nvim_create_user_command("PointerChatModel", function(args)
+    local use = function(name)
+      config.chat_backend = name
+      vim.notify(string.format('[pointer.nvim] The chat goes on with %s. To keep it, put chat_backend = "%s" in your setup()', name, name))
+    end
+    if args.args ~= "" then return use(args.args) end
+    choose_model("Which model should you work out the goal with? A bigger one can take its time here.", true, use)
+  end, { nargs = "?", complete = function() return offered_backends end, desc = "Pick the model to work out the goal with" })
   vim.api.nvim_create_user_command("PointerToggle", M.toggle, { desc = "Turn Pointer's suggestions on or off" })
   vim.api.nvim_create_user_command("PointerTrust", M.trust_project, { desc = "Use this project's own Pointer settings" })
   vim.api.nvim_create_user_command("PointerStatus", M.status, { desc = "Show Pointer NEP status" })
