@@ -260,6 +260,8 @@ pub struct PointerEngine {
     removed: Option<Removed>,
     /// Newest last.
     taken: Vec<Taken>,
+    /// The number of edits until which not to bring up what is missing.
+    quiet_about_missing_until: u64,
     /// What was on screen when the user asked for something else.
     set_aside: Option<(Prediction, Arc<Vec<String>>)>,
     /// Predictions without a verdict from the user so far, newest last. Some were never on screen,
@@ -293,6 +295,7 @@ impl PointerEngine {
             turned_down: VecDeque::new(),
             removed: None,
             taken: Vec::new(),
+            quiet_about_missing_until: 0,
             set_aside: None,
             pending_trajectories: VecDeque::new(),
             trajectories: Vec::new(),
@@ -447,6 +450,7 @@ impl PointerEngine {
         if let Some(position) = self.workspace.left_unwritten(uri) {
             let target = JumpTarget { uri: uri.to_owned(), position, reason: None, preview: None, is_new: true };
             self.cache.reject_action(&PredictionAction::Jump { target }, &[]);
+            self.quiet_about_missing_until = self.request_epoch + EDITS_UNTIL_FORGIVEN;
         }
         self.workspace.close_document(uri);
     }
@@ -478,9 +482,11 @@ impl PointerEngine {
             t.uri == uri && region.contains(&t.line) && self.request_epoch - t.after_edits <= EDITS_UNTIL_FORGIVEN
         };
         if !matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing) {
+            // One no means that they are busy with something else.
+            let is_quiet = self.request_epoch < self.quiet_about_missing_until;
             ctx.jump_candidates.retain(|c| {
                 let action = PredictionAction::Jump { target: c.target.clone() };
-                !c.is_missing || !self.cache.was_rejected(&action, &[])
+                !c.is_missing || !(is_quiet || self.cache.was_rejected(&action, &[]))
             });
         }
         ctx.turned_down = self.turned_down.iter().filter(is_near).map(|t| t.code.clone()).collect();
@@ -595,6 +601,7 @@ impl PointerEngine {
                     self.cache.shown_as(prediction_id)
                 {
                     self.workspace.go_to(&target.uri, &self.history);
+                    self.quiet_about_missing_until = 0;
                 }
                 if let Some(taken) = self.taken.iter_mut().rev().find(|t| t.id == prediction_id) {
                     taken.is_accepted = true;
@@ -609,6 +616,12 @@ impl PointerEngine {
                     && let PredictionAction::Edit { uri, .. } = &action
                 {
                     self.turn_down(uri, &action, &text);
+                }
+                if let Some((Prediction { action: PredictionAction::Jump { target }, .. }, _)) =
+                    self.cache.shown_as(prediction_id)
+                    && self.workspace.is_missing(&target.uri, &self.history)
+                {
+                    self.quiet_about_missing_until = self.request_epoch + EDITS_UNTIL_FORGIVEN;
                 }
                 self.dismissed_at = asked_in.and_then(|uri| self.place(&uri));
                 self.cache.reject(prediction_id);

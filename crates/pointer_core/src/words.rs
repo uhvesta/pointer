@@ -39,56 +39,116 @@ pub fn is_everyday(word: &str) -> bool {
     is_keyword(word) || EVERYDAY.contains(&word)
 }
 
+/// What a string or comment that goes on over several lines ends with.
+pub type OpenText = Option<&'static str>;
+
+pub(crate) fn is_script(extension: &str) -> bool {
+    ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "vue", "svelte"].contains(&extension)
+}
+
 /// `line` with what is in its strings and comments blanked out, so that columns stay the same.
-/// `in_raw` says whether the line starts within a Go string that spans lines, and is kept current.
-pub fn code_only(line: &str, uri: &str, in_raw: &mut bool) -> String {
+/// `open` says whether the line starts within one that began above it, and is kept current.
+pub fn code_only(line: &str, uri: &str, open: &mut OpenText) -> String {
+    if open.is_none() && !line.contains(['"', '\'', '`', '/', '#', '*', '-']) {
+        return line.to_owned();
+    }
     let extension = uri.rsplit('.').next().unwrap_or_default();
     let has_hash_comments = ["py", "rb", "sh", "yaml", "yml", "toml"].contains(&extension);
     let has_dash_comments = ["lua", "sql", "hs"].contains(&extension);
-    let is_go = extension == "go";
-    let chars: Vec<char> = line.chars().collect();
+    let has_slash_comments = !has_hash_comments && !has_dash_comments;
+    let is_script = is_script(extension);
+    if open.is_none() && has_slash_comments && line.trim_start().starts_with("* ") {
+        return " ".repeat(line.chars().count());
+    }
     let mut out = String::with_capacity(line.len());
-    let mut quote = in_raw.then_some('`');
-    let mut i = 0;
-    if !*in_raw && ["*", "/*"].iter().any(|start| line.trim_start().starts_with(start)) {
-        return " ".repeat(chars.len());
-    }
-    while i < chars.len() {
-        let (c, next) = (chars[i], chars.get(i + 1));
-        if let Some(open) = quote {
-            let is_escape = c == '\\' && open != '`';
-            if c == open {
-                quote = None;
+    let mut rest = line;
+    let blank = |out: &mut String, text: &str| out.extend(text.chars().map(|_| ' '));
+    while let Some(c) = rest.chars().next() {
+        if let Some(end) = *open {
+            // Up to where the text ends, or where a template has code in it.
+            let ends = rest.find(end).unwrap_or(rest.len());
+            let code = if is_script && end == "`" { rest.find("${").filter(|at| *at < ends) } else { None };
+            if let Some(at) = code {
+                blank(&mut out, &rest[..at + 2]);
+                rest = &rest[at + 2..];
+                let mut depth = 0;
+                let is_end = |c: char| {
+                    depth += i32::from(c == '{') - i32::from(c == '}');
+                    depth < 0
+                };
+                let inside = rest.find(is_end).unwrap_or(rest.len());
+                out.push_str(&code_only(&rest[..inside], uri, &mut None));
+                rest = &rest[inside..];
+                continue;
             }
-            out.push(if c == open { c } else { ' ' });
-            if is_escape && next.is_some() {
-                out.push(' ');
-                i += 1;
+            blank(&mut out, &rest[..ends]);
+            rest = &rest[ends..];
+            if let Some(after) = rest.strip_prefix(end) {
+                // Quotes stay, so that it is clear that something was there.
+                if end == "*/" { blank(&mut out, end) } else { out.push_str(end) }
+                rest = after;
+                *open = None;
             }
-        } else if (c == '/' && next == Some(&'/') && !has_hash_comments)
-            || (c == '#' && has_hash_comments)
-            || (c == '-' && next == Some(&'-') && has_dash_comments)
-        {
-            out.extend(std::iter::repeat_n(' ', chars.len() - i));
-            break;
-        } else {
-            // A lone ' is a Rust lifetime, and a template in JavaScript has code in it.
-            let closes = || chars[i + 1..].contains(&c);
-            if (c == '"' && closes()) || (c == '\'' && closes() && extension != "rs") || (c == '`' && is_go) {
-                quote = Some(c);
-            }
-            out.push(c);
+            continue;
         }
-        i += 1;
+        let starts = |text: &str| rest.starts_with(text);
+        if (has_slash_comments && starts("//")) || (has_hash_comments && c == '#') || (has_dash_comments && starts("--")) {
+            blank(&mut out, rest);
+            break;
+        }
+        let long = match extension {
+            "py" => [("\"\"\"", "\"\"\""), ("'''", "'''")].as_slice(),
+            "java" | "kt" => &[("\"\"\"", "\"\"\"")],
+            "rs" => &[("r#\"", "\"#")],
+            _ if is_script || extension == "go" => &[("`", "`")],
+            _ => &[],
+        };
+        if let Some((start, end)) = long.iter().find(|(start, _)| starts(start)) {
+            out.push_str(start);
+            rest = &rest[start.len()..];
+            *open = Some(end);
+        } else if has_slash_comments && starts("/*") {
+            blank(&mut out, "/*");
+            rest = &rest[2..];
+            *open = Some("*/");
+        } else if (c == '"' || (c == '\'' && extension != "rs"))
+            && let Some(length) = quoted_length(rest, c)
+        {
+            // A lone ' is a Rust lifetime, or an apostrophe in text between tags.
+            out.push(c);
+            blank(&mut out, &rest[1..length - 1]);
+            out.push(c);
+            rest = &rest[length..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
     }
-    *in_raw = is_go && quote == Some('`');
     out
+}
+
+/// The length of the string that `text` begins with, its quotes included, if it ends on this line.
+fn quoted_length(text: &str, quote: char) -> Option<usize> {
+    let mut is_escaped = false;
+    for (i, c) in text.char_indices().skip(1) {
+        match c {
+            _ if is_escaped => is_escaped = false,
+            '\\' => is_escaped = true,
+            _ if c == quote => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The names in the code of `lines`, which are part of file `uri`.
 pub fn names_in_code(lines: &[String], uri: &str) -> BTreeSet<String> {
-    let mut in_raw = false;
-    let code: Vec<String> = lines.iter().map(|line| code_only(line, uri, &mut in_raw)).collect();
+    let mut open = None;
+    let mut code: Vec<String> = lines.iter().map(|line| code_only(line, uri, &mut open)).collect();
+    if open.is_some() {
+        // The first quote may have been the end of something, with all the rest the wrong way round.
+        code = lines.iter().map(|line| code_only(line, uri, &mut None)).collect();
+    }
     let mut names = crate::history::extract_identifiers(&code);
     names.retain(|name| !is_everyday(name));
     names
@@ -120,12 +180,17 @@ mod tests {
         assert_eq!(names("a.rs", "fn keep<'a>(it: &'a Holder) { println!(\"kept it\") }"), ["Holder", "keep"]);
         assert_eq!(names("a.ts", "const label = `Hi ${userName}`;"), ["label", "userName"]);
         assert_eq!(names("a.ts", " * the best way"), Vec::<String>::new());
+        assert_eq!(names("a.ts", "/* no\nway */ call(`one\ntwo ${three.four} five`, six1)"), ["call", "four", "six1", "three"]);
+        assert_eq!(names("a.py", "\"\"\"Says\nhello()\n\"\"\"\nreal(1)"), ["real"]);
+        assert_eq!(names("a.rs", "run(r#\"some \"json\" text\"#, more)"), ["more", "run"]);
+        // The end of a string that began further up.
+        assert_eq!(names("a.go", "in todos`)\nother()"), ["other", "todos"]);
     }
 
     #[test]
     fn columns_stay_the_same() {
         let line = "call(\"é, x\", other) // note";
-        let code = code_only(line, "a.ts", &mut false);
+        let code = code_only(line, "a.ts", &mut None);
         assert_eq!(code, "call(\"    \", other)        ");
     }
 

@@ -4,7 +4,7 @@
 //! Offering to create a file that should not be there is worse than offering nothing. So whatever
 //! may come from a library, be generated, or be a typo is left alone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -12,7 +12,7 @@ use crate::context::parse_declaration_name;
 use crate::known::{is_function_everywhere, is_go_package, is_python_library};
 use crate::manifest::{Manifest, covers};
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, Position};
-use crate::words::{code_only, is_keyword};
+use crate::words::{code_only, is_keyword, is_script};
 use crate::workspace_index::WorkspaceIndex;
 
 /// Code that something else in the project waits for.
@@ -41,6 +41,8 @@ impl Missing {
         self.first_use = self.first_use.min(other.first_use);
     }
 }
+
+const MOST_CALLS: usize = 20;
 
 /// What there is to look in.
 pub struct Project<'a> {
@@ -72,6 +74,11 @@ fn places_of<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 
     text.match_indices(word).map(|(at, _)| at).filter(move |&at| {
         !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
     })
+}
+
+/// Where the word at the end of `text` begins.
+fn last_word_start(text: &str) -> usize {
+    text.trim_end_matches(is_word).len()
 }
 
 fn word_at(text: &str) -> &str {
@@ -113,6 +120,9 @@ fn camel_case(name: &str) -> String {
 
 /// Whether one slip of the finger turns `a` into `b`. A plural or another number is no slip.
 fn is_typo_of(a: &str, b: &str) -> bool {
+    if a.len().abs_diff(b.len()) > 4 || a.get(..1) != b.get(..1) && a.get(1..) != b.get(1..) && a.get(2..) != b.get(2..) {
+        return false;
+    }
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a == b || a.len().min(b.len()) < 4 || a.len().abs_diff(b.len()) > 1 {
         return false;
@@ -153,6 +163,16 @@ impl<'a> Project<'a> {
         self.index.root().map(|root| root.join(at)).is_some_and(|at| at.exists())
     }
 
+    /// Whether there is source code of the kind `end` right in `folder`, known or not.
+    fn has_on_disk(&self, folder: &str, end: &str) -> bool {
+        let entries = self.index.root().map(|root| std::fs::read_dir(root.join(folder)));
+        let mut entries = entries.into_iter().flatten().flatten().flatten();
+        entries.any(|entry| {
+            let is_empty = entry.metadata().is_ok_and(|meta| meta.len() == 0);
+            entry.file_name().to_string_lossy().ends_with(end) && !is_empty
+        })
+    }
+
     fn manifest_for(&self, uri: &str) -> Option<(&str, &Manifest)> {
         let above = self.manifests.iter().filter(|(at, _)| covers(at, uri));
         above.max_by_key(|(at, _)| at.len()).map(|(at, manifest)| (at.as_str(), manifest))
@@ -163,8 +183,8 @@ impl<'a> Project<'a> {
 /// `errors` are those that the editor shows in that file.
 pub fn find_missing(project: &Project, uri: &str, errors: &[Diagnostic]) -> Vec<Missing> {
     let Some(lines) = project.lines(uri) else { return Vec::new() };
-    let mut in_raw = false;
-    let code: Vec<String> = lines.iter().map(|line| code_only(line, uri, &mut in_raw)).collect();
+    let mut in_text = None;
+    let code: Vec<String> = lines.iter().map(|line| code_only(line, uri, &mut in_text)).collect();
     let wanted = match extension(uri) {
         "go" => go_imports(project, uri, lines, &code),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => script_imports(project, uri, lines),
@@ -185,7 +205,7 @@ pub fn find_missing(project: &Project, uri: &str, errors: &[Diagnostic]) -> Vec<
             add(missing);
         }
     }
-    if ["go", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs"].contains(&extension(uri)) {
+    if ["go", "py", "rs"].contains(&extension(uri)) || is_script(extension(uri)) {
         for (name, uses) in undeclared_calls(project, uri, &code) {
             add(in_file(project, uri, name, uri, uses));
         }
@@ -318,7 +338,7 @@ fn members(line: &str, qualifier: &str) -> Vec<String> {
             found.push(word_at(rest).to_owned());
         }
     }
-    found.retain(|name| !name.is_empty() && name != "self");
+    found.retain(|name| !name.is_empty() && name != "self" && !name.starts_with("__"));
     found
 }
 
@@ -328,6 +348,7 @@ fn go_imports(project: &Project, uri: &str, lines: &[String], code: &[String]) -
     let root = folder(at);
     let mut wanted = Vec::new();
     let mut imported = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut in_block = false;
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim();
@@ -343,16 +364,16 @@ fn go_imports(project: &Project, uri: &str, lines: &[String], code: &[String]) -
         if name == "_" || name == "." {
             continue;
         }
-        wanted.push(go_package(project, join(root, below), name, i..i + 1));
+        wanted.extend(go_package(project, join(root, below), name, i..i + 1));
     }
     // `config.Load()` before anyone thought of the import, which Go's tools add on saving.
     for (i, line) in code.iter().enumerate() {
         for (at, _) in line.match_indices('.') {
-            let start = line[..at].rfind(|c| !is_word(c)).map_or(0, |i| i + 1);
+            let start = last_word_start(&line[..at]);
             let name = &line[start..at];
             let is_exported = line[at + 1..].starts_with(|c: char| c.is_ascii_uppercase());
             let is_plain = name.starts_with(|c: char| c.is_ascii_lowercase()) && !line[..start].ends_with(['.', ')', ']']);
-            if !is_exported || !is_plain || name.len() < 2 || imported.contains(name) || is_go_package(name) || is_keyword(name) {
+            if !is_exported || !is_plain || name.len() < 2 || imported.contains(name) || is_go_package(name) || is_keyword(name) || !seen.insert(name) {
                 continue;
             }
             // Anything else it can be is mentioned without a dot somewhere, such as where it gets its value.
@@ -369,20 +390,22 @@ fn go_imports(project: &Project, uri: &str, lines: &[String], code: &[String]) -
             let there = project.index.uris().map(|uri| folder(uri)).find(|folder| is_it(folder));
             let has_internal = project.index.uris().any(|uri| uri.starts_with(&join(root, "internal/")));
             let new = if has_internal { join(root, &format!("internal/{name}")) } else { join(root, name) };
-            wanted.push(go_package(project, there.map_or(new, str::to_owned), name, i..i));
+            wanted.extend(go_package(project, there.map_or(new, str::to_owned), name, i..i));
         }
     }
     wanted
 }
 
-fn go_package(project: &Project, folder: String, name: &str, import: Range<usize>) -> Wanted {
+fn go_package(project: &Project, folder: String, name: &str, import: Range<usize>) -> Option<Wanted> {
     let mut found = project.files_in(&folder, ".go");
     found.retain(|uri| !uri.ends_with("_test.go"));
     let last = folder.rsplit('/').next().unwrap_or(name).to_owned();
     let own = join(&folder, &format!("{last}.go"));
     // The file that the package is named after comes last, which is where to add things.
     found.sort_by_key(|uri| *uri == own);
-    Wanted { import, found, create: own, qualifier: Some(format!("{name}.")), names: Vec::new() }
+    let is_elsewhere = found.is_empty() && project.has_on_disk(&folder, ".go");
+    let qualifier = Some(format!("{name}."));
+    (!is_elsewhere).then_some(Wanted { import, found, create: own, qualifier, names: Vec::new() })
 }
 
 /// JavaScript and TypeScript: `import … from "./store"` and `require("./store")`.
@@ -476,22 +499,29 @@ fn python_imports(project: &Project, uri: &str, code: &[String]) -> Vec<Wanted> 
             base
         } else {
             let first = path.split('/').next().unwrap_or_default();
+            if is_python_library(first) {
+                return;
+            }
+            // Python looks from where the outermost package is, not from the folder of the file.
+            let mut top = own;
+            while project.lines(&join(top, "__init__.py")).is_some() {
+                top = folder(top);
+            }
             let is_there = |base: &&str| {
                 let at = join(base, first);
                 let is_part = |uri: &String| uri.strip_prefix(&at).is_some_and(|rest| rest.starts_with('/') || rest == ".py");
                 project.index.uris().any(is_part) || project.is_on_disk(&at) || project.is_on_disk(&format!("{at}.py"))
             };
-            if let Some(base) = [own, "", "src"].iter().find(|base| is_there(base)) {
+            if let Some(base) = [top, own, "", "src"].iter().find(|base| is_there(base)) {
                 (*base).to_owned()
             } else {
-                let is_declared = project
-                    .manifest_for(uri)
-                    .is_some_and(|(_, manifest)| manifest.imported_names().any(|name| name.contains(&first.to_lowercase())));
-                if is_python_library(first) || is_declared || is_installed(project, first) {
+                let name = first.to_lowercase();
+                let is_declared = project.manifests.values().any(|manifest| manifest.imported_names().any(|n| n.contains(&name)));
+                if is_declared || is_installed(project, first) {
                     return;
                 }
                 let is_test = ["test", "tests"].contains(&own.rsplit('/').next().unwrap_or_default());
-                if is_test { String::new() } else { own.to_owned() }
+                if is_test { String::new() } else { top.to_owned() }
             }
         };
         if path.is_empty() {
@@ -524,6 +554,10 @@ fn python_imports(project: &Project, uri: &str, code: &[String]) -> Vec<Wanted> 
         if !statement.starts_with("from ") && !statement.starts_with("import ") {
             continue;
         }
+        // Someone who tries an import has another way in mind.
+        let indent = |line: &String| line.len() - line.trim_start().len();
+        let above = code[..start].iter().rev().find(|line| !line.trim().is_empty() && indent(line) < indent(&code[start]));
+        let is_try = above.is_some_and(|line| line.trim().starts_with("try:") || line.trim().starts_with("except"));
         while statement.contains('(') && !statement.contains(')') && i < code.len() && i - start < 40 {
             statement.push_str(code[i].trim());
             i += 1;
@@ -534,11 +568,11 @@ fn python_imports(project: &Project, uri: &str, code: &[String]) -> Vec<Wanted> 
                 .map(|item| item.split_once(" as ").unwrap_or((item, item)))
                 .map(|(name, local)| (name.trim().to_owned(), local.trim().to_owned()))
                 .collect();
-            if !names.iter().any(|(name, _)| name == "*") {
+            if !is_try && !names.iter().any(|(name, _)| name == "*") {
                 want(module.trim(), start..i, None, names);
             }
         } else if let Some(modules) = statement.strip_prefix("import ") {
-            for item in modules.split(',') {
+            for item in modules.split(',').filter(|_| !is_try) {
                 let (module, local) = item.trim().split_once(" as ").unwrap_or((item.trim(), item.trim()));
                 want(module, start..i, Some(format!("{}.", local.trim())), Vec::new());
             }
@@ -561,7 +595,8 @@ fn is_installed(project: &Project, name: &str) -> bool {
 /// Rust: `mod store;`, and `crate::store::…` for a module that is there.
 fn rust_modules(project: &Project, uri: &str, code: &[String]) -> Vec<Wanted> {
     let name_of_file = uri.rsplit('/').next().unwrap_or(uri);
-    let own = if ["main.rs", "lib.rs", "mod.rs"].contains(&name_of_file) || folder(uri).ends_with("bin") {
+    let is_root = ["bin", "tests", "examples", "benches"].contains(&folder(uri).rsplit('/').next().unwrap_or_default());
+    let own = if ["main.rs", "lib.rs", "mod.rs"].contains(&name_of_file) || is_root {
         folder(uri).to_owned()
     } else {
         uri.trim_end_matches(".rs").to_owned()
@@ -569,6 +604,15 @@ fn rust_modules(project: &Project, uri: &str, code: &[String]) -> Vec<Wanted> {
     let mut wanted = Vec::new();
     let mut want = |folder: &str, name: &str, import: Range<usize>| {
         let (file, module) = (join(folder, &format!("{name}.rs")), join(folder, &format!("{name}/mod.rs")));
+        // `core::fmt` is another one than `mod fmt`, and `fmt::Result` may be either.
+        let is_other = |line: &String| {
+            let line = line.trim_start().trim_start_matches("pub ");
+            let path = line.strip_prefix("use ").filter(|path| !["crate::", "self::", "super::"].iter().any(|s| path.starts_with(s)));
+            path.is_some_and(|path| places_of(path, name).any(|at| at > 0))
+        };
+        if code.iter().any(is_other) {
+            return;
+        }
         let is_elsewhere = [&file, &module].iter().any(|at| project.lines(at).is_none() && project.is_on_disk(at));
         let found = project.having([file.clone(), module]);
         if !is_elsewhere {
@@ -679,57 +723,120 @@ fn undeclared_calls(project: &Project, uri: &str, code: &[String]) -> Vec<(Strin
     if code.iter().any(is_open_to_all) {
         return Vec::new();
     }
+    let in_interface = if own == "go" { lines_of_interfaces(code) } else { BTreeSet::new() };
     let mut found: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, line) in code.iter().enumerate() {
+    let mut place: HashMap<&str, usize> = HashMap::new();
+    for (i, line) in code.iter().enumerate().filter(|(i, _)| !in_interface.contains(i)) {
         for (open, _) in line.match_indices('(') {
-            let start = line[..open].rfind(|c| !is_word(c)).map_or(0, |i| i + 1);
+            let start = last_word_start(&line[..open]);
             let name = &line[start..open];
-            let is_called = is_call(line, start, name);
-            if !is_called || name.len() < 2 || is_keyword(name) || is_function_everywhere(name, own) {
+            let is_called = is_call(line, start, name, own) && !(own == "rs" && line.trim_start().starts_with('#'));
+            if !is_called || name.len() < 2 || name.starts_with("__") || is_keyword(name) || is_function_everywhere(name, own) {
                 continue;
             }
-            if own == "rs" && !name.starts_with(|c: char| c.is_ascii_lowercase()) {
-                continue; // A variant of an enum, or a struct without field names.
+            // In Rust that is a variant of an enum, or a struct without field names. In a script there
+            // are many that come with it.
+            if (own == "rs" || is_script(own)) && !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                continue;
             }
-            match found.iter_mut().find(|(known, _)| known == name) {
-                Some((_, uses)) => uses.push(i),
-                None => found.push((name.to_owned(), vec![i])),
+            match place.get(name) {
+                Some(&at) => found[at].1.push(i),
+                None => {
+                    place.insert(name, found.len());
+                    found.push((name.to_owned(), vec![i]));
+                }
             }
         }
     }
-    found.retain(|(name, _)| {
-        // A parameter, an import, a variable: whatever it is, it is mentioned without being called.
-        let is_only_called = |line: &String| places_of(line, name).all(|at| is_call(line, at, name) || line[..at].ends_with('.'));
+    if found.is_empty() {
+        return found;
+    }
+    // A parameter, an import, a variable: whatever it is, it is mentioned without being called.
+    let mut mentioned: HashSet<&str> = HashSet::new();
+    for (i, line) in code.iter().enumerate() {
+        let mut at = 0;
+        while let Some(start) = line[at..].find(is_word).map(|start| at + start) {
+            let word = word_at(&line[start..]);
+            at = start + word.len();
+            if in_interface.contains(&i) || !(is_call(line, start, word, own) || line[..start].ends_with('.')) {
+                mentioned.insert(word);
+            }
+        }
+    }
+    let is_undeclared = |(name, _): &(String, Vec<usize>)| {
+        let is_only_called = |line: &String| places_of(line, name).all(|at| is_call(line, at, name, own) || line[..at].ends_with('.'));
         let is_related = |other: &str| {
             let other = extension(other);
-            other == own || ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&own) == ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&other)
+            other == own || (is_script(own) && is_script(other))
         };
         let elsewhere = project.index.places_of(name).iter().filter(|hit| hit.uri != uri && is_related(&hit.uri));
         let is_used_like_this = |hit: &crate::workspace_index::SymbolHit| {
             project.lines(&hit.uri).and_then(|lines| lines.get(hit.line)).is_none_or(|line| {
-                is_only_called(&code_only(line, &hit.uri, &mut false))
+                is_only_called(&code_only(line, &hit.uri, &mut None))
             })
         };
         project.index.declarations_of(name).is_empty()
-            && code.iter().all(is_only_called)
+            && !mentioned.contains(name.as_str())
             && elsewhere.into_iter().all(is_used_like_this)
             && !is_near_known(project, name)
-    });
+    };
+    // Nobody writes more than this at once, and a file of generated code can have thousands.
+    found.into_iter().filter(is_undeclared).take(MOST_CALLS).collect()
+}
+
+
+/// The lines of Go interfaces, where methods are declared that look like calls.
+fn lines_of_interfaces(code: &[String]) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut depth = 0;
+    for (i, line) in code.iter().enumerate() {
+        if depth > 0 {
+            found.insert(i);
+        }
+        if depth > 0 || line.trim_end().ends_with("interface {") {
+            let starts = if depth > 0 { line.as_str() } else { "{" };
+            depth += starts.matches('{').count() as i32 - starts.matches('}').count() as i32;
+        }
+    }
     found
 }
 
+/// What follows the brackets that `text` begins with, as far as they are closed on the same line.
+fn behind_brackets(text: &str) -> &str {
+    let mut open = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return &text[i + c.len_utf8()..];
+        }
+    }
+    ""
+}
+
 /// Whether the `name` at `at` in `line` is called there, rather than declared or part of something.
-fn is_call(line: &str, at: usize, name: &str) -> bool {
+fn is_call(line: &str, at: usize, name: &str, extension: &str) -> bool {
     let (before, after) = (&line[..at], &line[at + name.len()..]);
+    if !after.starts_with('(') {
+        return false;
+    }
     let is_member = before.ends_with(['.', ':', '@', '$', '#', '!']);
     let word_before = before.trim_end().rsplit(|c| !is_word(c)).next().unwrap_or_default();
     let is_declared = before.ends_with(char::is_whitespace)
         && ["def", "func", "fn", "function", "class", "new", "get", "set", "static", "async", "macro_rules"].contains(&word_before)
         && word_before != "new";
+    if extension == "go" && line.starts_with("func (") && before.trim_end().ends_with(')') {
+        return false; // The name of a method, behind its receiver.
+    }
     // `render() {` in a class, or `render(): void;` in an interface.
-    let is_method = before.trim().is_empty()
-        && (after.trim_end().ends_with('{') && !after.contains("=>") && !after.contains("function") || after.contains("):"));
-    after.starts_with('(') && !is_member && !is_declared && !is_method && parse_declaration_name(line.trim()).as_deref() != Some(name)
+    let is_method = is_script(extension) && {
+        let behind = behind_brackets(after).trim_start();
+        behind.starts_with('{') || (behind.starts_with(':') && (before.trim().is_empty() || before.trim_end().ends_with(['{', ';', ','])))
+    };
+    !is_member && !is_declared && !is_method && parse_declaration_name(line.trim()).as_deref() != Some(name)
 }
 
 /// The name that an error says does not exist, its line, and the type that should have it.

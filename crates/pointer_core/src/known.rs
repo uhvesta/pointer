@@ -55,13 +55,13 @@ const PYTHON_LIBRARIES: &[&str] = &[
     "asyncpg", "attr", "attrs", "azure", "babel", "bcrypt", "bokeh", "boto3", "botocore", "bottle",
     "bs4", "cachetools", "catboost", "celery", "certifi", "chardet", "charset_normalizer",
     "chromadb", "click", "cloudpickle", "colorama", "confluent_kafka", "cryptography", "cv2",
-    "cython", "dash", "dask", "databases", "dateutil", "decouple", "deepdiff", "discord", "django",
+    "cython", "dash", "dask", "databases", "dateutil", "decouple", "deepdiff", "discord", "distutils", "django",
     "django_filters", "docker", "docutils", "docx", "dotenv", "duckdb", "elasticsearch",
     "email_validator", "environ", "eventlet", "factory", "faiss", "faker", "fastapi", "fastmcp",
     "filelock", "flask", "flask_cors", "flask_login", "flask_migrate", "flask_sqlalchemy", "flax",
     "fsspec", "gensim", "geopandas", "gevent", "git", "github", "gitlab", "google",
     "googleapiclient", "gradio", "grpc", "gunicorn", "h5py", "httpcore", "httplib2", "httpx",
-    "huggingface_hub", "humanize", "hypercorn", "hypothesis", "idna", "ijson", "imageio",
+    "huggingface_hub", "humanize", "hypercorn", "hypothesis", "idna", "ijson", "IPython", "imageio",
     "imblearn", "influxdb", "ipywidgets", "isort", "jax", "jinja2", "joblib", "jose", "jsonschema",
     "jwt", "kafka", "keras", "kivy", "kombu", "kubernetes", "langchain", "langchain_core",
     "langchain_openai", "langgraph", "levenshtein", "lightgbm", "litellm", "llama_index", "loguru",
@@ -69,7 +69,7 @@ const PYTHON_LIBRARIES: &[&str] = &[
     "mcp", "mlflow", "mock", "mongoengine", "more_itertools", "moto", "motor", "msgpack",
     "multidict", "mypy", "mysql", "mysqlclient", "MySQLdb", "nacl", "nats", "neo4j", "networkx",
     "nltk", "nose", "notion_client", "nox", "numba", "numpy", "oauthlib", "ollama", "onnx",
-    "onnxruntime", "openai", "openpyxl", "opentelemetry", "orjson", "packaging", "pandas",
+    "onnxruntime", "OpenSSL", "openai", "openpyxl", "opentelemetry", "orjson", "packaging", "pandas",
     "paramiko", "parso", "passlib", "pathspec", "peewee", "pendulum", "pexpect", "pika", "PIL",
     "pinecone", "pkg_resources", "playwright", "plotly", "pluggy", "polars", "prettytable",
     "prometheus_client", "prompt_toolkit", "protobuf", "psutil", "psycopg", "psycopg2", "pyarrow",
@@ -83,7 +83,7 @@ const PYTHON_LIBRARIES: &[&str] = &[
     "socketio", "sortedcontainers", "soupsieve", "spacy", "sqlalchemy", "sqlmodel", "sqlparse",
     "starlette", "statsmodels", "streamlit", "stripe", "structlog", "supabase", "sympy", "tabulate",
     "telegram", "tenacity", "tensorflow", "tiktoken", "tinydb", "tokenizers", "toml", "tomlkit",
-    "toolz", "torch", "torchaudio", "torchvision", "tornado", "tox", "tqdm", "transformers", "trio",
+    "toolz", "torch", "torchaudio", "torchvision", "tornado", "tox", "tqdm", "transformers", "trio", "trustme",
     "twilio", "twisted", "typer", "typing_extensions", "tzlocal", "ujson", "unidecode", "urllib3",
     "uvicorn", "uvloop", "validators", "virtualenv", "wandb", "watchdog", "watchfiles",
     "weasyprint", "websocket", "websockets", "werkzeug", "wheel", "whoosh", "win32api", "win32con",
@@ -120,7 +120,7 @@ const SCRIPT_GLOBALS: &[&str] = &[
 
 /// Functions of Rust that need no `use`.
 const RUST_PRELUDE: &[&str] = &[
-    "align_of", "align_of_val", "drop", "size_of", "size_of_val",
+    "align_of", "align_of_val", "allow", "cfg", "cfg_attr", "deny", "derive", "drop", "expect", "forbid", "repr", "size_of", "size_of_val", "warn",
 ];
 
 pub fn is_go_package(name: &str) -> bool {
@@ -128,6 +128,10 @@ pub fn is_go_package(name: &str) -> bool {
 }
 
 pub fn is_python_library(name: &str) -> bool {
+    // Python 2 had some in capitals, and those with an underscore are Python's own as well.
+    if name.starts_with('_') || name.ends_with("HTTPServer") || ["StringIO", "cStringIO", "urllib2", "urlparse"].contains(&name) {
+        return true;
+    }
     PYTHON_MODULES.contains(&name) || PYTHON_LIBRARIES.contains(&name)
 }
 
@@ -136,7 +140,7 @@ pub fn is_function_everywhere(name: &str, extension: &str) -> bool {
     match extension {
         "py" => PYTHON_BUILTINS.contains(&name) || ["Error", "Exception", "Warning"].iter().any(|end| name.ends_with(end)),
         "rs" => RUST_PRELUDE.contains(&name),
-        "go" => ["clear", "imag", "max", "min", "real"].contains(&name),
+        "go" => ["clear", "imag", "max", "min", "print", "println", "real"].contains(&name),
         _ => SCRIPT_GLOBALS.contains(&name),
     }
 }

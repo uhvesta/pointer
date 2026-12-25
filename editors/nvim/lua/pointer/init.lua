@@ -169,6 +169,10 @@ function M.trigger(kind)
 
   local uri = buf_uri(bufnr)
   local pos = cursor_pos(bufnr)
+  -- In Normal mode the cursor can't go behind the last character, so there it is at the end.
+  local line = vim.api.nvim_get_current_line()
+  local length = ui.byte_to_char_col(bufnr, pos.line, #line)
+  if vim.api.nvim_get_mode().mode == "n" and pos.column + 1 == length then pos.column = length end
   local my_id
   my_id = rpc.request("pointer/predict", {
     uri = uri,

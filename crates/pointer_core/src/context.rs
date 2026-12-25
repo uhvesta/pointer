@@ -342,12 +342,19 @@ impl WorkspaceContext {
             .or_else(|| self.index.file(uri).map(|f| f.lines.len()))
     }
 
+    /// The names of all files that it knows.
+    pub fn files(&self) -> impl Iterator<Item = &DocumentUri> {
+        self.index.uris()
+    }
+
     pub fn indexed_file_count(&self) -> usize {
         self.index.file_count()
     }
 
     pub fn open_document(&mut self, uri: DocumentUri, language_id: String, text: &str, version: u64) {
         self.touch_clock += 1;
+        // An editor may not have worked it out yet for a file that is new.
+        let language_id = if language_id.is_empty() { infer_language_from_uri(&uri).to_owned() } else { language_id };
         let state = DocumentState::from_text(uri.clone(), language_id, text, version, self.touch_clock);
         self.index.index_file_content(uri.clone(), text);
         self.documents.insert(uri, state);
@@ -636,7 +643,13 @@ impl WorkspaceContext {
         );
 
         let is_asked = matches!(trigger, TriggerKind::Explicit | TriggerKind::Missing);
-        let mut missing = self.missing(uri, is_asked, history);
+        // In the middle of a line this would change nothing, and in a long file it takes a while.
+        let is_blank = doc.lines.iter().all(|line| line.trim().is_empty());
+        let is_worth_a_look = is_at_rest(doc, clamped_cursor, trigger)
+            || is_blank
+            || self.filled_in.contains_key(uri)
+            || jump_candidates.iter().any(|c| c.broken_by_edit);
+        let mut missing = if is_worth_a_look { self.missing(uri, is_asked, history) } else { Vec::new() };
         if !self.documents.contains_key(uri) && !missing.iter().any(|m| m.uri == uri) {
             missing = self.missing(uri, true, history);
         }
@@ -725,7 +738,7 @@ impl WorkspaceContext {
     /// What the user's code uses and nobody has written yet, that of file `uri` first. Unless they
     /// asked, only what they have written since they opened a file counts: what is missing for
     /// longer may be missing for a reason.
-    fn missing(&self, uri: &str, is_asked: bool, history: &EditHistory) -> Vec<Missing> {
+    pub fn missing(&self, uri: &str, is_asked: bool, history: &EditHistory) -> Vec<Missing> {
         const MOST_FILES: usize = 5;
         // In the middle of something else they needn't hear about other files.
         let is_filling_in = self.filled_in.contains_key(uri) || !self.documents.contains_key(uri);
@@ -752,6 +765,11 @@ impl WorkspaceContext {
             }
         }
         found
+    }
+
+    /// Whether something that code uses is yet to be written in `uri`.
+    pub(crate) fn is_missing(&self, uri: &str, history: &EditHistory) -> bool {
+        self.missing(uri, true, history).iter().any(|missing| missing.uri == uri)
     }
 
     /// The user follows a jump to `uri`.
@@ -1007,7 +1025,7 @@ impl WorkspaceContext {
                 if idx >= editable_start && idx < editable_end {
                     continue;
                 }
-                if let Some(sym) = first_matching_symbol(&code_only(line, &active.uri, &mut false), &same_file_query) {
+                if let Some(sym) = first_matching_symbol(&code_only(line, &active.uri, &mut None), &same_file_query) {
                     let is_direct = broken.affected.contains(&sym);
                     let dist = idx.abs_diff(cursor.line);
                     let proximity_bonus = 40u32.saturating_sub((dist / 10) as u32);
@@ -1274,10 +1292,10 @@ fn is_at_rest(doc: &DocumentState, cursor: Position, trigger: TriggerKind) -> bo
     let Some(line) = doc.lines.get(cursor.line) else { return false };
     let is_line_end = cursor.column == line.chars().count();
     let is_finished = line.ends_with([')', '}', ']', ';', '"', '\'', '`', '>']) || line.ends_with(char::is_alphanumeric);
-    let mut in_raw = false;
+    let mut in_text = None;
     let mut open = 0;
     is_line_end && is_finished && {
-        for c in doc.lines.iter().flat_map(|line| code_only(line, &doc.uri, &mut in_raw).chars().collect::<Vec<_>>()) {
+        for c in doc.lines.iter().flat_map(|line| code_only(line, &doc.uri, &mut in_text).chars().collect::<Vec<_>>()) {
             open += match c {
                 '(' | '[' | '{' => 1,
                 ')' | ']' | '}' => -1,
@@ -1421,7 +1439,7 @@ impl Broken {
     /// name was used in an edit is none.
     fn is_reason_to_go(&self, symbol: &str, line: &str, uri: &str) -> bool {
         let is_affected = self.affected.contains(symbol) || self.breakages.iter().any(|b| b.name() == symbol);
-        is_affected && code_only(line, uri, &mut false).contains(symbol)
+        is_affected && code_only(line, uri, &mut None).contains(symbol)
     }
 
     fn is_at(&self, symbol: &str, lines: &[String], line: usize) -> bool {

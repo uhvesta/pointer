@@ -21,8 +21,14 @@ fn file_name(uri: &str) -> &str {
     uri.rsplit(['/', '\\']).next().unwrap_or(uri)
 }
 
+/// `requirements-dev.txt` is one more `requirements.txt`.
+fn kind(uri: &str) -> &str {
+    let name = file_name(uri);
+    if name.starts_with("requirements") && name.ends_with(".txt") { "requirements.txt" } else { name }
+}
+
 pub fn is_manifest(uri: &str) -> bool {
-    MANIFESTS.iter().any(|(name, _)| *name == file_name(uri))
+    MANIFESTS.iter().any(|(name, _)| *name == kind(uri))
 }
 
 /// Whether the manifest at `manifest` is about the source file at `source`: the same language, and in
@@ -30,13 +36,13 @@ pub fn is_manifest(uri: &str) -> bool {
 pub fn covers(manifest: &str, source: &str) -> bool {
     let extension = source.rsplit('.').next().unwrap_or_default();
     let folder = &manifest[..manifest.len() - file_name(manifest).len()];
-    let is_for_it = |(name, extensions): &(&str, &[&str])| *name == file_name(manifest) && extensions.contains(&extension);
+    let is_for_it = |(name, extensions): &(&str, &[&str])| *name == kind(manifest) && extensions.contains(&extension);
     source.starts_with(folder) && MANIFESTS.iter().any(is_for_it)
 }
 
 impl Manifest {
     pub fn parse(uri: &str, text: &str) -> Self {
-        let mut found = match file_name(uri) {
+        let mut found = match kind(uri) {
             "go.mod" => go_mod(text),
             "package.json" => package_json(text),
             "requirements.txt" => Self { name: None, dependencies: text.lines().filter_map(requirement).collect() },
@@ -130,7 +136,9 @@ fn toml(text: &str) -> Manifest {
         let (key, value) = (key.trim(), value.trim());
         if key == "name" && ["package", "project", "tool.poetry"].contains(&section.as_str()) {
             found.name = Some(value.trim_matches(['"', '\'']).to_owned());
-        } else if key == "dependencies" && section == "project" {
+        } else if (key == "dependencies" && section == "project")
+            || (value.starts_with('[') && ["project.optional-dependencies", "dependency-groups"].contains(&section.as_str()))
+        {
             in_list = !value.contains(']');
             let entries = value.trim_matches(['[', ']']).split("\",").map(|entry| entry.trim_matches(['"', '\'', ' ', ',']));
             found.dependencies.extend(entries.filter(|entry| !entry.is_empty()).map(str::to_owned));

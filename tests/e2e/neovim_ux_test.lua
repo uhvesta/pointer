@@ -533,6 +533,40 @@ record(
 )
 vim.lsp.stop_client(client_id)
 
+-- === Scenario 19: main.go first, then the files that it needs ===
+vim.fn.writefile({ "module todo" }, work_dir .. "/go.mod")
+vim.fn.writefile({ "package main" }, work_dir .. "/main.go")
+vim.cmd.edit("main.go")
+vim.api.nvim_buf_set_lines(0, 1, -1, false, {
+  "", 'import "todo/store"', "", "func main() {", '\tstore.Open("todo.db")', "}",
+})
+vim.cmd("silent write")
+vim.api.nvim_win_set_cursor(0, { 7, 1 })
+vim.api.nvim_exec_autocmds("TextChanged", {})
+local offer
+vim.wait(8000, function()
+  pointer.trigger("diagnostics")
+  vim.wait(150)
+  for _, mark in ipairs(ns_extmarks(0)) do
+    for _, chunk in ipairs(mark[4].virt_text or {}) do
+      if chunk[1]:find("new file", 1, true) then offer = chunk[1] end
+    end
+  end
+  return offer ~= nil
+end, 100)
+pointer.accept_or_jump()
+vim.wait(100)
+local created = { name = vim.fn.expand("%:."), on_disk = vim.fn.isdirectory("store") }
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "package store" })
+local wrote = pcall(vim.cmd, "silent write")
+record(
+  "nvim_tab_makes_the_file_that_main_needs",
+  offer ~= nil and offer:find("Tab -> new file store/store.go (write `Open` for main.go)", 1, true) ~= nil
+    and created.name == "store/store.go" and created.on_disk == 0
+    and wrote and vim.fn.filereadable("store/store.go") == 1,
+  { offer = offer, created = created, wrote = wrote }
+)
+
 rpc.stop()
 io.stdout:write("POINTER_NVIM_E2E_JSON:" .. vim.json.encode(results) .. "\n")
 vim.cmd("qa!")
