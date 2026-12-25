@@ -123,6 +123,8 @@ pub enum Cause {
     Missing,
     /// They left code out there on purpose.
     Blank,
+    /// Only the model says so, and it has not seen the code around there.
+    Guess,
     #[default]
     Other,
 }

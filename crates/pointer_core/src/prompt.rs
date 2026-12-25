@@ -28,6 +28,8 @@ pub const EDITABLE_REGION_END: &str = "<|editable_region_end|>";
 pub const CURSOR_MARKER: &str = "<|user_cursor_is_here|>";
 pub const KEEP_SENTINEL: &str = "<|keep|>";
 const JUMP_TAG: &str = "<|jump_";
+/// Goes with the number of a line in the same file.
+const LINE_TAG: &str = "<|line_";
 
 /// Zeta 2.1 is built on Seed-Coder, and uses its control tokens.
 const SEED_SUFFIX: &str = "<[fim-suffix]>";
@@ -74,7 +76,9 @@ the new lines of that block, complete, with their original indentation
 - Match the surrounding style. Add no comments and nothing they gave no sign of wanting.
 - If no edit is clearly needed, repeat one tag: <|marker_1|><|marker_1|>
 - If the next edit belongs at a place listed under Other Places instead, reply with only its tag, \
-such as <|jump_1|>. After an edit, you may add one jump tag for a needed follow-up.
+such as <|jump_1|>. If their latest edit calls for a change on or just below a line that has a \
+tag of its own, reply with that tag, such as <|line_120|>. Go there only for an edit that is clearly due.
+- After an edit, you may add one such tag for a needed follow-up.
 - No explanation and no code fences.";
 
 /// The editable region without the empty last "line" that a trailing newline leaves, unless the
@@ -104,7 +108,7 @@ fn render_span_region(ctx: &PredictionContext, format: PromptFormat) -> String {
 fn compile_edit_span(ctx: &PredictionContext) -> CompiledPrompt {
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
-    append_stable_active_file_context(&mut prompt, ctx);
+    append_stable_active_file_context(&mut prompt, ctx, JumpList::Tagged);
     append_volatile_signals(&mut prompt, ctx, JumpList::Tagged);
     if ctx.trigger == TriggerKind::Explicit {
         prompt.push_str("\nThey have just asked for a suggestion, so make your best guess.\n");
@@ -251,7 +255,7 @@ fn compile_edit_region(ctx: &PredictionContext) -> CompiledPrompt {
 
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
-    append_stable_active_file_context(&mut prompt, ctx);
+    append_stable_active_file_context(&mut prompt, ctx, JumpList::Coordinates);
     append_volatile_signals(&mut prompt, ctx, JumpList::Coordinates);
     append_editable_region(&mut prompt, ctx, true);
 
@@ -289,7 +293,7 @@ fn compile_structured_json(ctx: &PredictionContext) -> CompiledPrompt {
 
     let mut prompt = String::with_capacity(4096);
     append_stable_cross_file_section(&mut prompt, ctx);
-    append_stable_active_file_context(&mut prompt, ctx);
+    append_stable_active_file_context(&mut prompt, ctx, JumpList::Coordinates);
     append_volatile_signals(&mut prompt, ctx, JumpList::Coordinates);
     append_editable_region(&mut prompt, ctx, true);
 
@@ -426,7 +430,7 @@ fn append_stable_cross_file_section(out: &mut String, ctx: &PredictionContext) {
     }
 }
 
-fn append_stable_active_file_context(out: &mut String, ctx: &PredictionContext) {
+fn append_stable_active_file_context(out: &mut String, ctx: &PredictionContext, jumps: JumpList) {
     // Keep header free of volatile line ranges so KV-cache prefixes stay identical across keystrokes.
     out.push_str(&format!(
         "\n### Active File: {} (language: {})\n",
@@ -441,6 +445,20 @@ fn append_stable_active_file_context(out: &mut String, ctx: &PredictionContext) 
         out.push_str("### File Suffix (read-only)\n");
         out.push_str(&ctx.file_suffix);
         out.push('\n');
+    }
+    append_lines(out, "Outline of This File", ctx, &ctx.far_lines.outline, jumps);
+}
+
+fn append_lines(out: &mut String, heading: &str, ctx: &PredictionContext, lines: &[(usize, String)], jumps: JumpList) {
+    if lines.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n### {heading}\n"));
+    for (line, text) in lines {
+        out.push_str(&match jumps {
+            JumpList::Coordinates => format!("- {}:{} (0-indexed line {line}): {text}\n", ctx.uri, line + 1),
+            JumpList::Tagged => format!("{LINE_TAG}{}|> {text}\n", line + 1),
+        });
     }
 }
 
@@ -511,6 +529,7 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
              Carry a rename or correction through, and complete code, tables and lists of names.\n",
         );
     }
+    append_lines(out, "Elsewhere in This File, With Names They Just Edited", ctx, &ctx.far_lines.mentions, jumps);
     if ctx.jump_candidates.is_empty() {
         return;
     }
@@ -732,9 +751,20 @@ fn parse_spans(ctx: &PredictionContext, format: PromptFormat, raw: &str) -> Pred
 
 /// The listed place whose tag the model repeated.
 fn chosen_jump(ctx: &PredictionContext, raw: &str) -> Option<JumpTarget> {
-    let (_, rest) = raw.split_once(JUMP_TAG)?;
-    let number: usize = rest.split_once("|>")?.0.parse().ok()?;
-    Some(ctx.jump_candidates.get(number.checked_sub(1)?)?.target.clone())
+    let number_after = |tag: &str| raw.split_once(tag)?.1.split_once("|>")?.0.parse::<usize>().ok()?.checked_sub(1);
+    if let Some(line) = number_after(LINE_TAG) {
+        let text = ctx.document.get(line).filter(|_| !(ctx.editable_start_line..ctx.editable_end_line).contains(&line))?;
+        return Some(JumpTarget {
+            uri: ctx.uri.clone(),
+            position: Position::new(line, text.chars().take_while(|c| c.is_whitespace()).count()),
+            reason: Some("goes with your last change".to_owned()),
+            preview: Some(text.trim().to_owned()),
+            is_new: false,
+            cause: Cause::Guess,
+        });
+    }
+    let number = number_after(JUMP_TAG)?;
+    Some(ctx.jump_candidates.get(number)?.target.clone())
 }
 
 /// The best place that the user's own edit left broken.

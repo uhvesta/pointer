@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use pointer_core::{
-    BackendCompletion, JumpTarget, Position, Prediction, PredictionAction, PreparedPrediction, TriggerKind,
+    BackendCompletion, JumpTarget, PointerEngine, Position, Prediction, PredictionAction,
+    PreparedPrediction, TriggerKind,
 };
 use serde_json::Value;
 
@@ -65,6 +66,8 @@ struct Waiting {
     request: Request,
     /// The model request made for this one, once there is one.
     ticket: Option<u64>,
+    /// The answer, if the edit that it leads to turns out to be one. Then `ticket` is for that.
+    held: Option<Prediction>,
     error: Option<anyhow::Error>,
 }
 
@@ -174,7 +177,7 @@ impl<W: Write> Dispatcher<W> {
             }
         }
         self.drop_flights(|flight| flight.prefetch.is_some() || flight.uri != request.uri);
-        self.waiting = Some(Waiting { request, ticket, error: None });
+        self.waiting = Some(Waiting { request, ticket, held: None, error: None });
     }
 
     /// Nobody waits for the current request any more: its editor cancelled it or asked anew.
@@ -187,6 +190,9 @@ impl<W: Write> Dispatcher<W> {
             let keep = {
                 let mut state = self.state.lock().expect("daemon mutex");
                 state.engine.record_cancelled();
+                if let Some(PredictionAction::Jump { target }) = waiting.held.map(|held| held.action) {
+                    state.engine.withdraw_guess(&target);
+                }
                 state.engine.keep_prediction(0, 0)
             };
             self.answer(waiting.request, Ok(keep));
@@ -259,8 +265,19 @@ impl<W: Write> Dispatcher<W> {
         let state = Arc::clone(&self.state);
         let mut state = state.lock().expect("daemon mutex");
         if let Some(target) = flight.prefetch {
-            if let Ok((completion, _)) = result {
-                state.engine.finalize_prefetch(target, prepared, completion);
+            let is_ready = match result {
+                Ok((completion, _)) => state.engine.finalize_prefetch(target, prepared, completion),
+                Err(_) => {
+                    state.engine.withdraw_guess(&target);
+                    false
+                }
+            };
+            if let Some(mut waiting) = self.waiting.take_if(|waiting| waiting.ticket == Some(ticket))
+                && let Some(held) = waiting.held.take()
+            {
+                let answer = if is_ready { held } else { state.engine.keep_prediction(0, 0) };
+                drop(state);
+                self.answer(waiting.request, Ok(answer));
             }
             return;
         }
@@ -305,6 +322,12 @@ impl<W: Write> Dispatcher<W> {
         let next = if has_answer { state.engine.prepare_prefetch() } else { None };
         drop(state);
         self.drop_flights(|_| true);
+        if PointerEngine::is_guess(&prediction) && let Some((target, prepared)) = next {
+            waiting.ticket = Some(self.launch(prepared, Some(target)));
+            waiting.held = Some(prediction);
+            self.waiting = Some(waiting);
+            return;
+        }
         self.answer(waiting.request, match waiting.error {
             Some(error) if !has_answer => Err(error),
             _ => Ok(prediction),
@@ -607,6 +630,21 @@ mod tests {
         editor.send(json!({ "id": 2, "method": "pointer/setGoal", "params": { "text": "add up the bill" } }));
         assert_eq!(editor.answer_to(1)["kind"], "edit");
         assert_eq!(editor.asked(), 2);
+    }
+
+    #[test]
+    fn a_place_that_the_model_only_guessed_is_offered_once_there_is_an_edit() {
+        let gap = (0..60).map(|i| format!("    step({i});\n")).collect::<String>();
+        let text = |name: &str| format!("fn {name}() {{\n{gap}}}\n\nfn caller() {{\n    run();\n}}\n");
+        for (there, offered) in [("<here>\nfn caller() {\n    walk();\n<below>", "jump"), ("<|marker_1|><|marker_1|>", "keep")] {
+            let mut editor = Editor::start(50, &[("caller", there), ("walk", "<|line_64|>")]);
+            editor.set_text("a.rs", &text("run"));
+            editor.set_text("a.rs", &text("walk"));
+            editor.ask(1, "a.rs", 0, 7, 0);
+            let answer = editor.answer_to(1);
+            assert_eq!(answer["kind"], offered, "{answer}");
+            assert_eq!(editor.asked(), 2);
+        }
     }
 
     #[test]
