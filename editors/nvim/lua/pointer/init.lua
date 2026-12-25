@@ -196,6 +196,7 @@ function M.trigger(kind)
     end
     outdated = false
     if pred.action.kind == "keep" then
+      if kind == "diagnostics" then return end
       active_prediction = nil
       ui.clear(bufnr)
       return answer(kind, "No suggestion here.")
@@ -222,7 +223,7 @@ local function mark_outdated(bufnr)
 end
 
 -- Errors arrive well after the last key and the answer to it. When there was nothing to suggest,
--- they may show where to go next.
+-- they may show where to go next, or a better place than the one on offer.
 local function errors_changed()
   local since_edit = (vim.uv or vim.loop).now() - last_edit_at
   if last_edit_at == 0 or since_edit > 30000 or not config.auto_trigger then return end
@@ -231,7 +232,8 @@ local function errors_changed()
   errors_timer:start(math.max(200, 600 - since_edit), 0, vim.schedule_wrap(function()
     if in_flight_req_id then return errors_changed() end
     local mode = vim.api.nvim_get_mode().mode
-    if not active_prediction and (mode == "n" or mode == "i") then M.trigger("diagnostics") end
+    local shows_edit = active_prediction and active_prediction.action.kind ~= "jump"
+    if not shows_edit and (mode == "n" or mode == "i") then M.trigger("diagnostics") end
   end))
 end
 

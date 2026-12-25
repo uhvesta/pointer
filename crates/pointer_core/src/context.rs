@@ -22,7 +22,7 @@ use crate::noise::LastEdit;
 use crate::project::{FileChange, GitState, ProjectFiles, SECRET_FILES, read_source};
 use crate::rebase::text_between;
 use crate::types::{Diagnostic, DiagnosticSeverity, DocumentUri, JumpTarget, Position, Range, TriggerKind};
-use crate::workspace_index::WorkspaceIndex;
+use crate::workspace_index::{SymbolHit, WorkspaceIndex, declared_name};
 
 /// Snapshot of an open document tracked by Pointer.
 #[derive(Clone, Debug)]
@@ -515,14 +515,25 @@ impl WorkspaceContext {
 
         let changed_symbols = history.recent_changed_symbols(config.history_hunks);
         let removed_symbols = history.recent_removed_symbols(config.history_hunks);
+        let breakages: Vec<Breakage> = history
+            .recent_hunks(config.history_hunks)
+            .into_iter()
+            .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
+            .flatten()
+            .collect();
+        // What the last edit is about, which may be repairing what one before it broke. That comes
+        // before what is left from earlier.
+        let mut latest = history.recent_changed_symbols(1);
+        if let Some(last) = history.recent_hunks(1).pop() {
+            let lines = || last.old_lines.iter().chain(&last.new_lines);
+            let own = self.documents.get(&last.uri).map(|doc| find_breakages(last, &doc.lines)).unwrap_or_default();
+            let is_about = |b: &&Breakage| own.contains(b) || lines().any(|line| b.is_mentioned_in(line));
+            latest.extend(breakages.iter().filter(is_about).map(|b| b.name().to_owned()));
+        }
         let broken = Broken {
+            latest,
             names: history.recent_removed_declarations(config.history_hunks),
-            breakages: history
-                .recent_hunks(config.history_hunks)
-                .into_iter()
-                .filter_map(|hunk| Some(find_breakages(hunk, &self.documents.get(&hunk.uri)?.lines)))
-                .flatten()
-                .collect(),
+            breakages,
             written: history.lines_with_later_changes(config.history_hunks),
         };
         // Adding a parameter called `id` changes no name long enough to search for, but it does
@@ -623,8 +634,20 @@ impl WorkspaceContext {
     ) -> Vec<ContextSnippet> {
         let mut found: Vec<ContextSnippet> = Vec::new();
         let mut budget = MAX_DEFINITION_CHARS;
+        for (uri, line) in self.names_being_typed(active, cursor, imports) {
+            let Some(lines) = self.lines_of(&uri) else { continue };
+            // What it is called and takes is enough to choose by.
+            let snippet = make_snippet(&uri, lines, line..line + 1, "begins like what is being typed".into(), 0);
+            let is_visible = uri == active.uri && visible.contains(&line);
+            let is_part = |s: &ContextSnippet| s.uri == uri && (s.start_line..s.end_line).contains(&line);
+            if !is_visible && !shown.iter().any(is_part) {
+                budget = budget.saturating_sub(snippet.content.len());
+                found.push(snippet);
+            }
+        }
+        let most = found.len() + MAX_DEFINITIONS;
         for name in names_near(&active.lines, cursor) {
-            if found.len() >= MAX_DEFINITIONS {
+            if found.len() >= most {
                 break;
             }
             let covers = |snippet: &ContextSnippet| {
@@ -677,6 +700,44 @@ impl WorkspaceContext {
             }
         }
         found
+    }
+
+    /// Where the names are declared that the word in front of the cursor may become, the likeliest
+    /// first. Nothing if it is a name already.
+    fn names_being_typed(
+        &self,
+        active: &DocumentState,
+        cursor: Position,
+        imports: &BTreeSet<String>,
+    ) -> Vec<(DocumentUri, usize)> {
+        const LEAST_TYPED: usize = 3;
+        const MOST_OFFERED: usize = 4;
+        const MOST_LOOKED_AT: usize = 400;
+        let Some(line) = active.lines.get(cursor.line) else { return Vec::new() };
+        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+        let before: Vec<char> = line.chars().take(cursor.column).collect();
+        let typed: String = before[before.iter().rposition(|c| !is_word(c)).map_or(0, |i| i + 1)..].iter().collect();
+        let is_done = line.chars().nth(cursor.column).as_ref().is_some_and(is_word)
+            || !self.index.declarations_of(&typed).iter().all(|hit| hit.uri == active.uri && hit.line == cursor.line);
+        // The name of something new is up to them.
+        let is_new = declared_name(line).is_some_and(|name| name == typed);
+        if typed.chars().count() < LEAST_TYPED || is_done || is_new {
+            return Vec::new();
+        }
+        let extension = |uri: &str| uri.rsplit('.').next().unwrap_or_default().to_owned();
+        let mut offered: Vec<((bool, bool, usize), &SymbolHit)> = self
+            .index
+            .declarations_after(&typed)
+            .flat_map(|(name, hits)| hits.iter().map(move |hit| (name, hit)))
+            .take(MOST_LOOKED_AT)
+            .filter(|(_, hit)| related(&extension(&hit.uri), &extension(&active.uri)))
+            .map(|(name, hit)| {
+                let is_near = hit.uri == active.uri || uri_matches_imports(&hit.uri, imports);
+                ((!is_near, !self.documents.contains_key(&hit.uri), name.len()), hit)
+            })
+            .collect();
+        offered.sort_by_key(|(order, _)| *order);
+        offered.into_iter().take(MOST_OFFERED).map(|(_, hit)| (hit.uri.clone(), hit.line)).collect()
     }
 
     #[allow(clippy::too_many_arguments, reason = "internal context gathering helper with explicit signals")]
@@ -946,7 +1007,10 @@ impl WorkspaceContext {
         // the import of it, unless the name itself is gone.
         for candidate in &mut candidates {
             if candidate.broken_by_edit {
-                candidate.score += 30;
+                let JumpTarget { reason, preview, .. } = &candidate.target;
+                let is_about_it = |text: &String| first_matching_symbol(text, &broken.latest).is_some();
+                let is_latest = [reason, preview].into_iter().flatten().any(is_about_it);
+                candidate.score += if is_latest { 200 } else { 30 };
             }
             let preview = candidate.target.preview.as_deref().unwrap_or_default().trim_start();
             if !candidate.broken_by_edit && ["import ", "use ", "from ", "#include"].iter().any(|s| preview.starts_with(s)) {
@@ -1061,6 +1125,8 @@ struct Broken {
     /// Names that are gone. Every use of one is broken.
     names: BTreeSet<String>,
     breakages: Vec<Breakage>,
+    /// What the last edit was about.
+    latest: BTreeSet<String>,
     /// What the user wrote lately, newest first, with the names they have changed since.
     written: Vec<(DocumentUri, Vec<String>, BTreeSet<String>)>,
 }

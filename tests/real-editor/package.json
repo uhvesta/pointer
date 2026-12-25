@@ -1,0 +1,17 @@
+{
+  "name": "pointer-real-editor-test",
+  "private": true,
+  "description": "Runs the packaged extension in VS Code itself (code-server) and presses real keys.",
+  "type": "module",
+  "scripts": {
+    "test": "node real_editor.mjs"
+  },
+  "devDependencies": {
+    "code-server": "4.151.0",
+    "playwright-core": "1.66.1"
+  },
+  "allowScripts": {
+    "code-server@4.151.0": true,
+    "argon2@0.45.3": true
+  }
+}

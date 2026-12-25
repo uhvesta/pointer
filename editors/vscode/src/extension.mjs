@@ -171,7 +171,7 @@ export function createPointerExtension(vscode) {
     const language = vscode.window.activeTextEditor?.document.languageId;
     const isOff = !settings.enabled || settings.disabledLanguages.includes(language);
     if (isOff) statusBarItem.text = "$(circle-slash) Pointer";
-    else if (!isReady) statusBarItem.text = "$(warning) Pointer: choose a model";
+    else if (!isReady) statusBarItem.text = `$(warning) Pointer: ${problem ? "model not working" : "choose a model"}`;
     else if (problem) statusBarItem.text = "$(warning) Pointer";
     else if (jump) statusBarItem.text = `$(arrow-right) Tab -> ${jump.uri}:${jump.position.line + 1}`;
     else if (action?.next_jump) {
@@ -329,6 +329,7 @@ export function createPointerExtension(vscode) {
       return null;
     }
     const { action } = pred ?? {};
+    if (trigger === "diagnostics" && (shown?.pred.action.kind ?? action?.kind) !== action?.kind) return null;
     if (mayMove && action?.kind === "edit" && action.uri === keyOf(document.uri)) {
       // New text is best read where it goes, and that takes the cursor being there.
       const [first] = toEditorEdits(document, action.edits);
@@ -349,7 +350,7 @@ export function createPointerExtension(vscode) {
 
   /**
    * Errors arrive well after the last key and the answer to it. When there was nothing to suggest,
-   * they may show where to go next.
+   * they may show where to go next, or a better place than the one on offer.
    */
   function errorsChanged() {
     clearTimeout(errorsTimer);
@@ -358,7 +359,7 @@ export function createPointerExtension(vscode) {
     errorsTimer = setTimeout(() => {
       if (asking > 0) return errorsChanged();
       const editor = vscode.window.activeTextEditor;
-      if (shown || !client?.running || !isReady || !editor?.selection.isEmpty) return;
+      if ((shown && shown.pred.action.kind !== "jump") || !client?.running || !isReady || !editor?.selection.isEmpty) return;
       void predictAndShow(editor, "diagnostics");
     }, Math.max(ERRORS_REST_MS, TYPING_REST_MS - sinceEdit));
   }

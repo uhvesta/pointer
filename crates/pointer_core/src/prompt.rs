@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::context::{ContextSnippet, PredictionContext, split_lines};
 use crate::history::EditHunk;
 use crate::noise::find_noise;
+use crate::prose::{is_prose_file, writes_for_them};
 use crate::spans::{self, SpanReply};
 use crate::speculative::compute_region_edits;
 use crate::types::{
@@ -455,6 +456,12 @@ fn append_volatile_signals(out: &mut String, ctx: &PredictionContext, jumps: Jum
             out.push_str(&format!("```\n{code}\n```\n"));
         }
     }
+    if is_prose_file(&ctx.uri) && ctx.trigger != TriggerKind::Explicit {
+        out.push_str(
+            "\n### Prose\nThis is text for people, not code. Leave their sentences to them: don't finish or add any. \
+             Carry a rename or correction through, and complete code, tables and lists of names.\n",
+        );
+    }
     if ctx.jump_candidates.is_empty() {
         return;
     }
@@ -598,6 +605,20 @@ pub fn parse_reply(
     raw: &str,
     truncated: bool,
 ) -> PredictionAction {
+    let mut action = parse_any(ctx, format, raw, truncated);
+    if let PredictionAction::Edit { edits, .. } = &mut action
+        && ctx.trigger != TriggerKind::Explicit
+        && is_prose_file(&ctx.uri)
+    {
+        edits.retain(|edit| !writes_for_them(&ctx.document, ctx.cursor.line, edit));
+        if edits.is_empty() {
+            return idle_jump(ctx).map_or(PredictionAction::Keep, |target| PredictionAction::Jump { target });
+        }
+    }
+    action
+}
+
+fn parse_any(ctx: &PredictionContext, format: PromptFormat, raw: &str, truncated: bool) -> PredictionAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == KEEP_SENTINEL {
         // Nothing to change here, but there may be somewhere to go.

@@ -508,3 +508,37 @@ class Player:
         self.‸
 --- needs
 def fade_out(self, seconds, *, curve="linear"):
+
+=== constant-of-which-half-is-typed | src/parse.rs
+--- before
+fn port(raw: Result<u16, ParseIntError>) -> u16 {
+    match raw {
+        Ok(port) => port,
+    }
+}
+--- now
+fn port(raw: Result<u16, ParseIntError>) -> u16 {
+    match raw {
+        Ok(port) => port,
+        Err(_) => DEFAULT‸
+    }
+}
+--- file src/lib.rs
+pub const DEFAULT_PORT: u16 = 8080;
+--- needs
+pub const DEFAULT_PORT: u16 = 8080;
+
+=== function-of-which-half-is-typed | src/cart.ts
+--- before
+export function total(cart: Cart) {
+}
+--- now
+export function total(cart: Cart) {
+  return apply‸
+}
+--- disk src/discounts.ts
+export function applyDiscounts(cart: Cart, code?: string): number {
+  return cart.sum;
+}
+--- needs
+export function applyDiscounts(cart: Cart, code?: string): number {

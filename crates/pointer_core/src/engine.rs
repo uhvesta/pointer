@@ -1405,6 +1405,51 @@ mod tests {
     }
 
     #[test]
+    fn what_the_last_edit_broke_comes_before_what_is_left_from_earlier() {
+        let mut engine = engine("never asked", "a: u8,");
+        for name in ["b.rs", "c.rs", "d.rs"] {
+            engine.did_open(name.into(), "rust".into(), "fn b() {\n    make(Thing)\n}", 1);
+        }
+        engine.did_change("d.rs", "fn earlier_one() {\n    make(Thing)\n}", 2);
+        engine.did_change("a.rs", "a: u8,\nwanted: u8,", 2);
+        engine.did_update_diagnostics("b.rs", vec![error_at(1, "cannot find `earlier_one`")]);
+        engine.did_update_diagnostics("c.rs", vec![error_at(1, "missing field `wanted`")]);
+        let offered = engine.predict("a.rs", Position::new(1, 11), TriggerKind::Diagnostics).unwrap();
+        let PredictionAction::Jump { target } = &offered.action else { panic!("{offered:?}") };
+        assert_eq!(target.uri, "c.rs");
+    }
+
+    #[test]
+    fn a_sentence_is_not_finished_for_them_unless_they_ask() {
+        let reply = "<|marker_1|>\nI met with the team and we agreed on a plan for the year.\n<|marker_2|>";
+        let mut engine = engine(reply, "");
+        engine.did_open("notes.md".into(), "markdown".into(), "", 1);
+        engine.did_change("notes.md", "I met with the team and ", 2);
+        let ask = |engine: &mut PointerEngine, trigger| engine.predict("notes.md", Position::new(0, 24), trigger).unwrap();
+        assert_eq!(ask(&mut engine, TriggerKind::Automatic).action, PredictionAction::Keep);
+        let ctx = engine.build_context("notes.md", Position::new(0, 24), TriggerKind::Automatic).unwrap();
+        assert!(ctx.changed_symbols.is_empty(), "{:?}", ctx.changed_symbols);
+        assert!(matches!(ask(&mut engine, TriggerKind::Explicit).action, PredictionAction::Edit { .. }));
+    }
+
+    #[test]
+    fn after_one_repair_comes_the_next_of_the_same_kind() {
+        let mut engine = engine("never asked", "struct Props {\n    label: u8,\n}");
+        let made = |f: &str| format!("fn {f}() {{\n    Props {{\n        label: 1,\n    }}\n}}");
+        engine.did_open("b.rs".into(), "rust".into(), &made("b"), 1);
+        engine.did_open("d.rs".into(), "rust".into(), &made("d"), 1);
+        engine.did_open("c.rs".into(), "rust".into(), "fn old_name() {\n    make(Thing)\n}", 1);
+        engine.did_change("c.rs", "fn earlier_one() {\n    make(Thing)\n}", 2);
+        engine.did_change("a.rs", "struct Props {\n    label: u8,\n    wanted: u8,\n}", 2);
+        engine.did_change("b.rs", "fn b() {\n    Props {\n        label: 1,\n        wanted: 2,\n    }\n}", 2);
+        engine.did_open("e.rs".into(), "rust".into(), "x", 1);
+        engine.did_update_diagnostics("e.rs", vec![error_at(0, "cannot find `earlier_one`")]);
+        let offered = engine.predict("b.rs", Position::new(3, 18), TriggerKind::Diagnostics).unwrap();
+        let PredictionAction::Jump { target } = &offered.action else { panic!("{offered:?}") };
+        assert_eq!((target.uri.as_str(), target.position.line), ("d.rs", 1));
+    }
+
+    #[test]
     fn an_error_in_a_line_the_user_just_wrote_is_not_news_to_them() {
         let mut engine = engine("never asked", "one();\n");
         engine.did_open("b.rs".into(), "rust".into(), "fn b() {\n}\n", 1);

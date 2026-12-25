@@ -74,7 +74,7 @@ the Linux machine it was built on):
 ## What the model gets to see
 
 A model can't use a type or function that isn't in its prompt. `pointer-tune bench --context` builds
-the prompt for 17 edits whose right answer depends on code elsewhere, on something turned down, or on
+the prompt for 19 edits whose right answer depends on code elsewhere, on something turned down, or on
 something just deleted, and looks for it there. No model takes part, and where a language server is
 needed the case says what it would answer.
 
@@ -82,9 +82,10 @@ needed the case says what it would answer.
 | --- | --- |
 | `04a5db0` | 3 of the first 12 |
 | `398bf87` | 12 of the first 12, 13 of 17 |
-| now, in each of `edit_span`, `zeta2_1` and `fim` | 17 of 17 |
+| `545ac2b` | 17 of 17 |
+| now, in each of `edit_span`, `zeta2_1` and `fim` | 19 of 19 |
 
-The cases were written for this work, so 17 of 17 says that these gaps are closed, not that none are
+The cases were written for this work, so 19 of 19 says that these gaps are closed, not that none are
 left. Whether a model then gives the right answer is row 3 above. The cases are in
 `crates/pointer_tune/bench/context.txt`.
 

@@ -33,7 +33,7 @@ export const MODELS = [
     backend: "copilot-sdk",
     label: "GitHub Copilot",
     description: "with your Copilot plan",
-    detail: "Slower than the others. Run `npm install` in tools/copilot-bridge first.",
+    detail: "Slower than the others. Needs a checkout of Pointer: run `npm install` in tools/copilot-bridge there.",
   },
 ];
 

@@ -7,3 +7,4 @@ node_modules/
 /editors/vscode/bin
 /editors/vscode/LICENSE.txt
 *.vsix
+/tests/real-editor/pictures
