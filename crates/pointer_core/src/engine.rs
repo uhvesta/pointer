@@ -17,8 +17,8 @@ use crate::history::{EditHistory, EditHistoryConfig};
 use crate::prompt::{compile_prompt, idle_jump, missing_place, parse_reply};
 use crate::rebase::{apply_all, carry_position, moved_by, text_between};
 use crate::speculative::{
-    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, lines_after, restated, split_off_declaration,
-    split_partial_accept,
+    Made, PartialAcceptGranularity, SpeculativeCache, after_edits, compute_region_edits, end_of_edits, lines_after, restated, split_off_declaration,
+    split_off_next_lines, split_off_next_piece, split_partial_accept,
 };
 use crate::types::{
     BackendCompletion, Cause, CompiledPrompt, Diagnostic, DocumentUri, FeedbackOutcome, JumpTarget,
@@ -250,6 +250,32 @@ struct Quiet {
     until: u64,
     /// The files that lacked something.
     about: Vec<DocumentUri>,
+}
+
+/// Cut `action` down to the first of several steps that the model wrote at once, and return the rest,
+/// for the text with that step made.
+fn one_step(action: &mut PredictionAction, ctx: &PredictionContext) -> Option<PredictionAction> {
+    let PredictionAction::Edit { uri, edits, next_jump } = action else { return None };
+    // The rest of this file comes before what others lack.
+    next_jump.take_if(|_| has_pieces_left(ctx));
+    let next = match &ctx.to_write {
+        Some(to_write) if to_write.is_here => {
+            if to_write.is_blank {
+                return None;
+            }
+            vec![split_off_next_piece(edits, &[&to_write.names[..], &to_write.later].concat())?]
+        }
+        // Someone who asks wants to see all of it.
+        _ if ctx.trigger == TriggerKind::Explicit || ctx.blank.is_some() => return None,
+        _ => split_off_next_lines(edits, &ctx.document, ctx.cursor)?,
+    };
+    let next_jump = next_jump.take().map(|target| after_edits(uri, edits, target));
+    Some(PredictionAction::Edit { uri: uri.clone(), edits: next, next_jump })
+}
+
+/// Whether the file still lacks something once what is asked for here has been written.
+fn has_pieces_left(ctx: &PredictionContext) -> bool {
+    ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_here && !to_write.later.is_empty())
 }
 
 /// The main Pointer Next Edit Prediction engine.
@@ -721,7 +747,9 @@ impl PointerEngine {
         if !self.config.enable_prefetch {
             return None;
         }
-        let (target, ctx) = match &self.cache.shown()?.action {
+        let shown = self.cache.shown()?;
+        let has_more = shown.has_more;
+        let (target, ctx) = match &shown.action {
             PredictionAction::Keep => return None,
             PredictionAction::Jump { target } => {
                 let target = target.clone();
@@ -732,10 +760,21 @@ impl PointerEngine {
                 (target, ctx)
             }
             PredictionAction::Edit { uri, edits, next_jump } => {
-                let target = after_edits(uri, edits, next_jump.clone()?);
                 let uri = uri.clone();
                 let now = &self.workspace.document(&uri)?.lines;
                 let then = apply_all(now, edits);
+                let target = match next_jump {
+                    Some(target) => after_edits(&uri, edits, target.clone()),
+                    // They go on right where this ends.
+                    None if has_more => {
+                        let position = end_of_edits(edits)?;
+                        if self.cache.recall(&uri, &then, position, 0).is_some() {
+                            return None;
+                        }
+                        JumpTarget { uri: uri.clone(), position, reason: None, preview: None, is_new: false, cause: Cause::Other }
+                    }
+                    None => return None,
+                };
                 if self.cache.is_ready_for(&target.uri, &then) {
                     return None;
                 }
@@ -763,6 +802,45 @@ impl PointerEngine {
             backend: Arc::clone(&self.backend),
         };
         Some((target, prepared))
+    }
+
+    /// Have the rest of an answer ready, step by step, for when `first` has been accepted or typed.
+    fn keep_next_steps(
+        &mut self,
+        mut next: PredictionAction,
+        first: &PredictionAction,
+        ctx: &PredictionContext,
+        confidence: f32,
+        backend: &str,
+    ) {
+        let PredictionAction::Edit { edits, .. } = first else { return };
+        let mut document = apply_all(&ctx.document, edits);
+        let mut cursor = end_of_edits(edits);
+        let pieces = ctx.to_write.as_ref().filter(|to_write| to_write.is_here);
+        let pieces: Vec<String> = pieces.map(|to_write| to_write.later.clone()).unwrap_or_default();
+        loop {
+            let PredictionAction::Edit { uri, edits, next_jump } = &mut next else { return };
+            let further = split_off_next_piece(edits, &pieces).map(|further| PredictionAction::Edit {
+                uri: uri.clone(),
+                edits: vec![further],
+                next_jump: next_jump.take(),
+            });
+            let after = apply_all(&document, edits);
+            let end = end_of_edits(edits);
+            let made = Made { cursor: cursor.unwrap_or_default(), document: Arc::new(document), written_for: Vec::new(), prediction: Prediction {
+                id: self.alloc_id(),
+                action: next,
+                confidence,
+                backend: backend.to_owned(),
+                document_version: ctx.document_version,
+                latency_ms: 0,
+                from_cache: true,
+                has_more: further.is_some(),
+            } };
+            self.cache.remember(made);
+            let Some(further) = further else { return };
+            (next, document, cursor) = (further, after, end);
+        }
     }
 
     /// Whether `prediction` leads to a place that the model named without seeing the code there. That
@@ -799,9 +877,14 @@ impl PointerEngine {
         if let PredictionAction::Edit { next_jump, .. } = &mut action {
             next_jump.take_if(|target| self.cache.was_rejected(&PredictionAction::Jump { target: target.clone() }, &[]));
         }
+        let next = one_step(&mut action, &prepared.ctx);
+        let has_more = next.is_some() || has_pieces_left(&prepared.ctx);
         let id = self.alloc_id();
         let backend = completion.backend_name.clone();
         let confidence = self.calibrator.score_and_track_with_backend(&id, &prepared.ctx, &action, &backend);
+        if let Some(next) = next {
+            self.keep_next_steps(next, &action, &prepared.ctx, confidence, &backend);
+        }
         let pred = Prediction {
             id: id.clone(),
             action: action.clone(),
@@ -810,6 +893,7 @@ impl PointerEngine {
             document_version: prepared.ctx.document_version,
             latency_ms: 0,
             from_cache: true,
+            has_more,
         };
         self.await_verdict(id, &prepared, completion, action, confidence, 0);
         let PredictionContext { document, cursor, to_write, .. } = prepared.ctx;
@@ -845,7 +929,12 @@ impl PointerEngine {
             return Some(self.point_at_breakage(uri, cursor));
         }
         if trigger == TriggerKind::Missing {
-            let target = self.build_context(uri, cursor, trigger).and_then(|ctx| missing_place(&ctx));
+            let ctx = self.build_context(uri, cursor, trigger);
+            if ctx.as_ref().is_some_and(|ctx| ctx.to_write.as_ref().is_some_and(|to_write| to_write.is_here)) {
+                // They are there already, so it is for the model to write.
+                return None;
+            }
+            let target = ctx.and_then(|ctx| missing_place(&ctx));
             return Some(self.offer_jump(uri, target, true));
         }
 
@@ -867,6 +956,7 @@ impl PointerEngine {
                 document_version: doc_version,
                 latency_ms: 0,
                 from_cache: true,
+                has_more: false,
             };
             self.cache.set_shown(Some(pred.clone()), self.text_of(uri));
             return Some(pred);
@@ -1104,7 +1194,7 @@ impl PointerEngine {
         };
 
         let version = self.workspace.document(&prepared.ctx.uri).map_or(0, |d| d.version);
-        let is_unwanted = if prepared.ctx.trigger == TriggerKind::Explicit {
+        let is_unwanted = if matches!(prepared.ctx.trigger, TriggerKind::Explicit | TriggerKind::Missing) {
             self.cache.forgive(&action, &prepared.ctx.document);
             false
         } else {
@@ -1135,6 +1225,9 @@ impl PointerEngine {
             rest = Some((to, next, Arc::new(text)));
         }
 
+        let next = one_step(&mut action, &prepared.ctx);
+        let has_more = next.is_some() || has_pieces_left(&prepared.ctx);
+
         let id = self.alloc_id();
         let confidence = self.calibrator.score_and_track_with_backend(
             &id,
@@ -1161,8 +1254,12 @@ impl PointerEngine {
                 document_version: prepared.ctx.document_version,
                 latency_ms: 0,
                 from_cache: true,
+                has_more: false,
             };
             self.cache.store_prefetched(&to, Made { prediction, document, cursor: to.position, written_for: Vec::new() });
+        }
+        if let Some(next) = next {
+            self.keep_next_steps(next, &action, &prepared.ctx, confidence, &completion.backend_name);
         }
         let mut prediction = Prediction {
             id: id.clone(),
@@ -1172,6 +1269,7 @@ impl PointerEngine {
             document_version: prepared.ctx.document_version,
             latency_ms,
             from_cache: false,
+            has_more,
         };
         self.cache.remember(Made {
             prediction: prediction.clone(),
@@ -1267,6 +1365,7 @@ impl PointerEngine {
             document_version: version,
             latency_ms,
             from_cache: false,
+            has_more: false,
         }
     }
 
@@ -1847,6 +1946,65 @@ mod tests {
         engine.record_feedback(&asked.id, FeedbackOutcome::Rejected);
         assert_eq!(jump(&engine.predict("main.go", Position::new(10, 27), TriggerKind::Diagnostics).unwrap()), None);
         assert!(jump(&ask(&mut engine, TriggerKind::Missing)).is_some());
+    }
+
+    #[test]
+    fn a_line_is_finished_first_and_the_lines_below_it_are_the_next_step() {
+        let mut engine = engine("<|marker_1|>\nlet total = compute(items);\nprint(total);\nlog();\n<|marker_2|>", "let total = c()");
+        let cursor = Position::new(0, 13);
+        let first = engine.predict("a.rs", cursor, TriggerKind::Automatic).unwrap();
+        // It takes the bracket with it that the editor put behind the cursor.
+        assert_eq!((inserted(&first), first.has_more), (Some("ompute(items);"), true));
+        assert!(engine.prepare_prefetch().is_none(), "the rest is there already");
+        engine.did_change("a.rs", "let total = compute(items);", 2);
+        engine.record_feedback(&first.id, FeedbackOutcome::Accepted);
+        let second = engine.predict("a.rs", Position::new(0, 27), TriggerKind::AfterAccept).unwrap();
+        assert_eq!((inserted(&second), second.has_more), (Some("\nprint(total);\nlog();"), false));
+
+        // So are changes further down that came with it.
+        let changes = "<|marker_1|>\nlet total = compute(items);\n<|marker_2|>\n<|marker_3|>\nprint(total);\n<|marker_4|>";
+        let mut both = self::engine(changes, "let total = \nkeep();\nprint(1);");
+        let first = both.predict("a.rs", Position::new(0, 12), TriggerKind::Automatic).unwrap();
+        assert_eq!((inserted(&first), first.has_more), (Some("compute(items);"), true));
+        both.did_change("a.rs", "let total = compute(items);\nkeep();\nprint(1);", 2);
+        both.record_feedback(&first.id, FeedbackOutcome::Accepted);
+        let second = both.predict("a.rs", Position::new(0, 27), TriggerKind::AfterAccept).unwrap();
+        assert_eq!((inserted(&second), second.from_cache), (Some("total"), true));
+
+        // Someone who asks sees all of it, and a block stays in one piece.
+        engine.did_change("a.rs", "let total = c()", 3);
+        let asked = engine.predict("a.rs", cursor, TriggerKind::Explicit).unwrap();
+        assert!(inserted(&asked).unwrap().ends_with("log();"), "{asked:?}");
+        let mut engine = self::engine("<|marker_1|>\nif ready {\n    go();\n} else {\n    wait();\n}\nlater();\n<|marker_2|>", "if re");
+        let block = engine.predict("a.rs", Position::new(0, 5), TriggerKind::Automatic).unwrap();
+        assert_eq!(inserted(&block), Some("ady {\n    go();\n} else {\n    wait();\n}"));
+    }
+
+    #[test]
+    fn a_file_that_lacks_several_functions_gets_them_one_by_one() {
+        const MAIN: &str = "package main\n\nfunc main() {\n\tlinks := readLinks()\n\tprintReport(links)\n}\n";
+        const READ: &str = "func readLinks() []string {\n\treturn nil\n}";
+        const PRINT: &str = "// printReport is last.\nfunc printReport(links []string) {\n}";
+        let reply: &'static str = format!("<|marker_1|>\n// Prints links.\npackage main\n<|marker_2|>\n<|marker_6|>\n}}\n\n{READ}\n\n{PRINT}\n<|marker_7|>").leak();
+        let mut engine = PointerEngine::new(Arc::new(Canned(reply)), EngineConfig::default());
+        engine.did_open("main.go".into(), "go".into(), "", 1);
+        engine.did_change("main.go", MAIN, 2);
+        let end = Position::new(5, 1);
+        let prompt = engine.prepare_prediction("main.go", end, TriggerKind::Automatic).unwrap().prompt.prompt;
+        assert!(prompt.contains("already uses `readLinks`, which") && prompt.contains("`printReport` come after it"), "{prompt}");
+
+        // Asking for what is missing does the same as waiting for it.
+        let first = engine.predict("main.go", end, TriggerKind::Missing).unwrap();
+        let made = |engine: &PointerEngine, prediction: &Prediction| {
+            let PredictionAction::Edit { edits, .. } = &prediction.action else { panic!("{prediction:?}") };
+            apply_all(&engine.text_of("main.go"), edits).join("\n")
+        };
+        let text = made(&engine, &first);
+        assert_eq!((text.as_str(), first.has_more), (&*format!("// Prints links.\n{MAIN}\n{READ}\n"), true));
+        engine.did_change("main.go", &text, 3);
+        engine.record_feedback(&first.id, FeedbackOutcome::Accepted);
+        let second = engine.predict("main.go", Position::new(10, 1), TriggerKind::AfterAccept).unwrap();
+        assert_eq!((made(&engine, &second), second.has_more), (format!("{text}\n{PRINT}\n"), false));
     }
 
     #[test]

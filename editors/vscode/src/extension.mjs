@@ -426,7 +426,7 @@ export function createPointerExtension(vscode) {
         command: {
           command: "pointer._didAcceptInline",
           title: "Pointer: accepted",
-          arguments: [pred.id, drawn, ghost, Boolean(action.next_jump)],
+          arguments: [pred.id, drawn, ghost, hasNext(pred)],
         },
       },
     ];
@@ -529,11 +529,13 @@ export function createPointerExtension(vscode) {
   async function goToMissing() {
     const editor = vscode.window.activeTextEditor;
     if (!editor || !isTracked(editor.document)) return null;
-    const pred = await predict(editor.document, editor.selection.active, "missing");
-    if (pred?.action.kind !== "jump") {
+    // Where the cursor is at the place for it already, this is the code itself.
+    const pred = await predictAndShow(editor, "missing");
+    if (pred?.action.kind === "keep") {
       vscode.window.setStatusBarMessage("Pointer: everything that your open files use is there", 4000);
-      return pred;
     }
+    if (pred?.action.kind !== "jump") return pred;
+    clearShown();
     client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
     return predictAndShow(await jumpTo(pred.action.target), "automatic", { mayMove: true });
   }
@@ -566,6 +568,8 @@ export function createPointerExtension(vscode) {
         vscode.window.activeTextEditor.selection.active
       )
     );
+
+  const hasNext = (pred) => Boolean(pred.action.next_jump || pred.has_more);
 
   /** After an accept, look for the next step at once, and let VS Code's own request share it. */
   function continueFrom(editor, { hasNext = false, apply = async () => true } = {}) {
@@ -701,10 +705,10 @@ export function createPointerExtension(vscode) {
       client.notify("pointer/feedback", { id: pred.id, outcome: "accepted" });
       return true;
     };
-    return continueFrom(editor, { hasNext: Boolean(pred.action.next_jump), apply });
+    return continueFrom(editor, { hasNext: hasNext(pred), apply });
   }
 
-  async function didAcceptInline(predId, otherEdits, ghost, hasNext) {
+  async function didAcceptInline(predId, otherEdits, ghost, isNotLast) {
     const editor = vscode.window.activeTextEditor;
     clearShown();
     if (editor && otherEdits.length > 0) {
@@ -718,7 +722,7 @@ export function createPointerExtension(vscode) {
       await applyEdits(editor, moved);
     }
     client.notify("pointer/feedback", { id: predId, outcome: "accepted" });
-    return editor ? continueFrom(editor, { hasNext }) : null;
+    return editor ? continueFrom(editor, { hasNext: isNotLast }) : null;
   }
 
   async function acceptPart(granularity) {

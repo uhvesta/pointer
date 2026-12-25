@@ -829,6 +829,10 @@ fn describe_draft(to_write: &ToWrite, uri: &str) -> String {
              not a small edit",
             if to_write.is_here { "at the cursor" } else { "when they get to it" }
         ));
+        if !to_write.later.is_empty() {
+            let later = to_write.later.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!(" and nothing else yet: they write one piece at a time, and {later} come after it"));
+        }
     }
     out.push_str(
         ", so that the code that uses it works as it stands: the same names, arguments, results and error handling, \

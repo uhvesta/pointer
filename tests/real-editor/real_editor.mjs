@@ -32,15 +32,21 @@ async function suggestionsWhileTyping(editor, model) {
   await editor.goTo(2, 3);
   await editor.type("const total = it");
   const rest = "ems.reduce((a, b) => a + b, 0);";
-  await until(async () => (await editor.ghost()).includes("return"), "ghost text of two lines");
+  await until(async () => (await editor.ghost()).includes(rest), "ghost text for the rest of the line");
   assert.ok((await editor.lines())[1].startsWith(`  const total = it${rest}`), (await editor.lines()).join("\n"));
+  assert.ok(!(await editor.ghost()).includes("return"), "the line below is a step of its own");
   await editor.press("Tab");
   await until(async () => {
-    const isAccepted = (await editor.lines())[2] === "  return total;" && !(await editor.ghost());
+    const ghost = await editor.ghost();
     // On a slow machine VS Code's own list may open just then, and take that Tab to finish `items`.
-    if (!isAccepted && (await editor.ghost()).includes(";.reduce")) await editor.press("Tab");
-    return isAccepted;
-  }, "Tab to accept it");
+    if (ghost.includes(";.reduce")) await editor.press("Tab");
+    return ghost.includes("return total;");
+  }, "Tab to accept it, and the line below to follow");
+  await editor.press("Tab");
+  await until(
+    async () => (await editor.lines())[2] === "  return total;" && !(await editor.ghost()),
+    "a second Tab for that"
+  );
 }
 
 async function aRenameIsDrawnInPlaceAndUndone(editor, model) {
