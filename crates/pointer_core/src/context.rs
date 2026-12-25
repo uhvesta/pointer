@@ -1145,7 +1145,10 @@ impl WorkspaceContext {
             }
         }
         let most = found.len() + MAX_DEFINITIONS;
-        for name in names_near(&active.lines, cursor) {
+        let near = names_near(&active.lines, cursor);
+        // What the goal calls by its name in the code matters wherever they are.
+        let in_goal: Vec<String> = self.goal.iter().flat_map(|goal| names_in_text(goal)).filter(|name| !near.contains(name)).collect();
+        for name in near.into_iter().chain(in_goal) {
             if found.len() >= most {
                 break;
             }
@@ -1638,6 +1641,21 @@ fn is_at_rest(doc: &DocumentState, cursor: Position, trigger: TriggerKind) -> bo
         }
         open == 0
     }
+}
+
+/// Words in a text for people that can only be names from code: `parse_url`, `parseUrl` and whatever
+/// stands between backticks.
+fn names_in_text(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (i, part) in text.split('`').enumerate() {
+        for word in part.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            let is_mixed = word.contains('_') || word.chars().skip(1).any(char::is_uppercase) && word.chars().any(char::is_lowercase);
+            if word.len() >= 3 && (i % 2 == 1 || is_mixed) && !names.iter().any(|name| name == word) {
+                names.push(word.to_owned());
+            }
+        }
+    }
+    names
 }
 
 /// As much of a file as goes into the instructions for a draft.

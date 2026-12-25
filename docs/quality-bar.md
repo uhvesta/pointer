@@ -183,6 +183,10 @@ settles what is right, such as a status code or a default that was decided. In t
 part in the goal or is finished, and nothing should be shown. In one the work has moved on, and the
 latest edit has to win. No real model has run them yet, so whether a goal helps is still open.
 
+With `--commits <repo>` as well, every edit from that project's history runs twice too, the second time
+with the commit's message as the goal. People write that once they are done, so it says more than a
+goal would, and what it gains is the most that a goal can.
+
 The real editor test sets a goal, and lets Tab write an empty `main.go` and then the file that it
 needs. The model there is a stand-in, so this shows that the goal arrives, not what a model makes of
 it.

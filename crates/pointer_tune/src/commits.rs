@@ -9,6 +9,10 @@
 //! - **line**: a line that the commit adds is typed for two fifths. What is the rest?
 //! - **next**: a change has just been made. Where and what is the next one in that file? Going to
 //!   any place that the commit changes, in this file or another, counts as close.
+//!
+//! With `--goals` each case runs a second time with the commit's message as the goal that the user
+//! set. People write that once they are done, so it says more than a goal would. What it gains is the
+//! most that a goal can.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -50,6 +54,7 @@ struct Hunk {
 #[derive(Clone, Debug)]
 struct Case {
     commit: String,
+    message: Arc<str>,
     /// The project as it was before the commit.
     project: Arc<Checkout>,
     path: String,
@@ -161,6 +166,16 @@ fn join(lines: &[String]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// What the commit is for, without the lines at the end that name people and issues.
+fn message_of(text: &str) -> String {
+    const MOST_CHARS: usize = 600;
+    let is_trailer = |line: &&str| {
+        line.split_once(": ").is_some_and(|(name, _)| name.contains('-') && !name.contains(' ')) || line.starts_with("---")
+    };
+    let lines: Vec<&str> = text.lines().filter(|line| !is_trailer(line)).collect();
+    lines.join("\n").trim().chars().take(MOST_CHARS).collect()
+}
+
 fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
     let parent = format!("{commit}^");
     let files = parse_diff(&git(repo, &["diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", &parent, commit])?);
@@ -168,6 +183,7 @@ fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
         return Ok(Vec::new());
     }
     let project = Arc::new(check_out(repo, &parent)?);
+    let message: Arc<str> = message_of(&git(repo, &["log", "-1", "--format=%B", commit])?).into();
     let mut cases = Vec::new();
     let mut history: Vec<(String, String)> = Vec::new();
     for (at, (path, hunks)) in files.iter().enumerate() {
@@ -184,6 +200,7 @@ fn cases_of(repo: &Path, commit: &str) -> Result<Vec<Case>> {
             let start = start_after(&hunks[..k], hunk);
             let case = |kind, lines: &[String], cursor, wanted, places| Case {
                 commit: commit[..commit.len().min(10)].to_owned(),
+                message: Arc::clone(&message),
                 project: Arc::clone(&project),
                 path: path.clone(),
                 kind,
@@ -309,9 +326,26 @@ fn changed(now: &str, got: &str, wanted: &str) -> (String, String) {
 }
 
 /// Ask `backend` for each case, and count how it does.
-pub fn run_commits(backend: &Arc<dyn PredictionBackend>, repo: &Path, limit: usize, show: bool) -> Result<String> {
+pub fn run_commits(
+    backend: &Arc<dyn PredictionBackend>,
+    repo: &Path,
+    limit: usize,
+    show: bool,
+    with_goals: bool,
+) -> Result<String> {
     let cases = collect(repo, limit)?;
     let mut out = format!("{} edits from the history of {}\n", cases.len(), repo.display());
+    if !with_goals {
+        return Ok(out + &run_cases(backend, &cases, show, false));
+    }
+    for (heading, with_goal) in [("without a goal", false), ("with the commit's message as the goal", true)] {
+        out.push_str(&format!("\n{heading}\n{}", run_cases(backend, &cases, show, with_goal)));
+    }
+    Ok(out)
+}
+
+fn run_cases(backend: &Arc<dyn PredictionBackend>, cases: &[Case], show: bool, with_goal: bool) -> String {
+    let mut out = String::new();
     let mut details = String::new();
     let mut waits = Vec::new();
     for (kind, name) in [(Kind::Line, "rest of a line"), (Kind::Next, "next change")] {
@@ -319,6 +353,7 @@ pub fn run_commits(backend: &Arc<dyn PredictionBackend>, repo: &Path, limit: usi
         let of_kind: Vec<&Case> = cases.iter().filter(|case| case.kind == kind).collect();
         for case in &of_kind {
             let mut engine = set_up(backend, case);
+            engine.set_goal(with_goal.then_some(&*case.message));
             let (outcome, got) = match engine.predict(&case.path, case.cursor, TriggerKind::Automatic) {
                 Ok(prediction) => {
                     waits.push(prediction.latency_ms);
@@ -341,7 +376,7 @@ pub fn run_commits(backend: &Arc<dyn PredictionBackend>, repo: &Path, limit: usi
     }
     waits.sort_unstable();
     out.push_str(&format!("median wait {} ms\n", waits.get(waits.len() / 2).copied().unwrap_or(0)));
-    Ok(out + &details)
+    out + &details
 }
 
 /// Without a model: does the prompt hold the names that the rest of the line needs? Names that are
@@ -446,12 +481,20 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_from_a_commit_names_no_one() {
+        let message = "Take a list: fix #12\n\nIt took one.\n\nSigned-off-by: Ann <a@example.invalid>\nCo-authored-by: Bo\n";
+        assert_eq!(message_of(message), "Take a list: fix #12\n\nIt took one.");
+    }
+
+    #[test]
     fn the_prompt_is_checked_for_the_names_of_the_line() {
         let repo = repo("names");
         let found = missing_names(&repo.0, 10, true).unwrap();
         assert!(found.starts_with("1 of 1 prompts (100%)"), "{found}");
         let silent: Arc<dyn PredictionBackend> =
             Arc::new(MockBackend::new("silent", PromptFormat::EditSpan, "<|marker_1|><|marker_1|>"));
-        assert!(run_commits(&silent, &repo.0, 10, true).unwrap().contains("rest of a line    1:   0% exactly right"));
+        assert!(run_commits(&silent, &repo.0, 10, true, false).unwrap().contains("rest of a line    1:   0% exactly right"));
+        let both = run_commits(&silent, &repo.0, 10, false, true).unwrap();
+        assert!(both.contains("without a goal") && both.contains("as the goal"), "{both}");
     }
 }
